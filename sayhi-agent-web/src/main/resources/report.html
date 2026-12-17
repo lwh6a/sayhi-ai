@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>SayHi AI · 任务记录</title>
+<style>
+:root{color-scheme:light;--ink:#192d3b;--hint:#526674;--line:#dae3e5;--paper:#fff;--base:#f2f6f6;--a:#006e66}
+*{box-sizing:border-box}
+body{margin:0;background:var(--base);color:var(--ink);font:15px/1.72 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;-webkit-font-smoothing:antialiased}
+main,.bar,.content{width:min(1080px,92%);margin:auto}
+header{background:#122d36;color:#f7fbfc;padding:30px 0 33px}
+.eyebrow{letter-spacing:.12em;color:#93dacd;font-size:12px;font-weight:650;display:flex;align-items:center;gap:10px}
+.eyebrow svg{height:23px;width:32px}
+h1,h2,p,pre{margin:0}
+h1{font-size:clamp(25px,3vw,34px);letter-spacing:-.03em;margin:15px 0 5px}
+header p{font-size:14px;color:#c3d5dc;overflow-wrap:anywhere}
+nav{position:sticky;top:0;background:var(--paper);border-bottom:1px solid var(--line);z-index:5}
+.bar,.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.bar{padding:12px 0}
+button,input{font:inherit;font-size:14px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:6px 13px;color:var(--ink)}
+button,summary{cursor:pointer}
+button:hover{background:#edf6f4}
+button[aria-pressed=true]{background:var(--ink);color:white;border-color:var(--ink)}
+button:focus-visible,summary:focus-visible,input:focus-visible{outline:3px solid #3e898a;outline-offset:2px}
+input{margin-left:auto;min-width:0;width:280px}
+#notice{padding:22px 0 15px;color:var(--hint);font-size:14px}
+article{margin-bottom:24px;border:1px solid var(--line);border-radius:16px;background:var(--paper);border-top:4px solid var(--role);box-shadow:0 3px 10px #18374806;overflow:hidden;scroll-margin-top:100px}
+
+.heading{padding:19px 26px 14px;border-bottom:1px solid var(--line)}
+h2{font-size:20px;color:var(--role);letter-spacing:-.02em}
+.number{font:600 14px ui-monospace,monospace;color:var(--role);border-radius:7px;background:var(--tint);padding:6px 8px}
+.info,small{font-size:13px;color:var(--hint);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.info{margin-top:7px}
+.meta{margin-left:auto;font-size:13px;color:var(--role);font-weight:600}
+.area{padding:19px 26px}
+.label{font-size:14px;font-weight:650;display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.label small{font-weight:400}
+.answer{background:var(--tint);border-top:1px solid var(--line)}
+.answer .label{color:var(--role)}
+.message,pre{white-space:pre-wrap;overflow-wrap:anywhere}
+.message{line-height:1.82}
+pre{font:13px/1.65 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;padding:12px 15px;background:#f5f7f8;border-radius:7px;color:#263946;margin:6px 0 12px}
+code{font-size:.92em;color:var(--role);background:#152b3509;padding:.1em .2em;border-radius:3px}
+details{border-top:1px solid var(--line);min-width:0;scroll-margin-top:100px}
+summary{padding:12px 0;color:var(--hint);overflow-wrap:anywhere;font-size:14px}
+summary::marker{color:var(--role)}
+summary:hover{color:var(--role)}
+.notes,.trace{padding:0 26px}
+.trace>summary{font-weight:600;color:var(--role)}
+.step{margin-left:8px;padding:0 0 0 14px;border-left:2px solid var(--line)}
+.step .stat{padding:0 0 12px}
+.tool{padding:0 12px;border-top:1px dashed var(--line)}
+.tool summary{font:13px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace;padding:10px 0}
+.tool .name{display:inline-block;color:var(--role);font-weight:650;min-width:38px}
+mark{color:#302503;background:#ffe28b;border-radius:2px}
+footer{color:var(--hint);font-size:13px;padding:5px 0 35px}
+@media(max-width:720px){.heading,.area{padding:14px 16px}.trace,.notes{padding:0 16px}.tool{padding:0}.step{margin-left:0;padding-left:8px}.meta{margin-left:0}.bar{gap:6px}input{width:100%;order:3}button{font-size:13px;padding:6px 9px}.info{font-size:12px}nav{position:static}body{font-size:14px}}
+@media print{nav,.notes:not([open]){display:none}body{background:white}header{background:transparent;padding:0}header p,header h1,header .eyebrow{color:#222}article{break-before:auto;box-shadow:none}.heading,.label,summary{break-after:avoid}.area,.tool{break-inside:auto}}
+#question{margin-bottom:14px;padding:17px 20px;background:#fff;border:1px solid var(--line);border-radius:12px;white-space:pre-wrap;overflow-wrap:anywhere}
+#versions{font:12px/1.75 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;margin-bottom:18px}
+article{--role:#087767;--tint:#f2faf7}
+article.backend{--role:#31599c;--tint:#f3f7fd}article.qa{--role:#865191;--tint:#faf5fc}
+</style>
+</head>
+<body>
+<header><div class="content">
+<div class="eyebrow"><svg viewBox="0 0 36 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><rect x="1" y="1" width="13" height="10" rx="3"/><rect x="22" y="13" width="13" height="10" rx="3"/><path d="M7 12v6h11M14 6h14v6m-13 3 3 3-3 3"/></svg> SayHi AI　/　HUB</div>
+<h1 id="title">任务记录</h1><p id="headline"></p><p id="scope"></p>
+</div></header>
+<nav><div class="bar" id="bar"><input id="search" type="search" aria-label="查找会话、工具或代码" placeholder="查找原文、工具或文件名…"><button type="button" id="print">打印 / PDF</button></div></nav>
+<main>
+<noscript>请在浏览器中打开此文件，或直接阅读同目录下的 dialogue.md。</noscript>
+<p id="notice" role="status"></p>
+<div id="question"></div><div class="info" id="versions"></div><section id="thread"></section>
+<footer>北京时间 · 来自 Hub 记录的本次 Pi RPC 事件。工具参数、返回与用量按每次模型响应归组。只展示已记录的可见消息，不含模型内部推理。记录含项目资料和代码片段，请在获准范围内使用。</footer>
+</main>
+<script id="data" type="application/json"><!--RUN--></script>
+<script>
+"use strict";
+const source=JSON.parse(document.getElementById("data").textContent);
+const {run,events}=source;
+const names={pm:"产品经理",backend:"后端工程师",qa:"QA 工程师"};
+const byId=id=>document.getElementById(id);
+const num=n=>n.toLocaleString("zh-CN");
+const time=value=>new Date(value).toLocaleString('sv-SE',{timeZone:"Asia/Shanghai"});
+const pretty=obj=>JSON.stringify(obj,null,2);
+const usage=u=>"输入 "+num(u.input)+"　输出 "+num(u.output)+"　缓存读 "+num(u.cacheRead)+"　缓存写 "+num(u.cacheWrite);
+const sum=key=>run.steps.reduce((n,s)=>n+s[key],0);
+let selected="all",query="";
+byId("title").textContent=(run.type==="REVIEW"?"三方需求评审":"单角色问答")+"  ·  "+run.projectId;
+byId("headline").textContent=time(run.createdAt)+"　/　"+run.status+"　/　"+sum("modelCalls")+" 次模型响应　/　"+sum("toolCalls")+" 次工具调用";
+byId("scope").textContent=num(run.usage.total)+" token　·　"+usage(run.usage);
+byId("question").textContent=run.message+(run.error?"\n\n"+run.error:"");
+if(run.attachments.length){
+  byId("question").textContent+="\n\n本轮附件\n"+run.attachments.map(f=>f.name+" · "+num(f.characters)+" 字符").join("\n");
+}
+byId("versions").textContent=["话题 "+run.threadId+"　任务 "+run.runId,"代码 "+run.codeSha+"　角色 "+run.agentSha,"Pi "+run.piVersion+"　环境 "+run.environment].join("\n");
+function turnsFor(step){
+  const turns=[], tools=new Map();
+  for(const e of events.filter(e=>e.step===step.stepNo)){
+    const d=e.data;
+    if(e.event==="model") turns.push({...d,time:time(e.time),tools:[]});
+    if(e.event==="tool_start" && turns.length){
+      const t={tool:d.name,args:d.arguments};
+      try{t.args=JSON.parse(d.arguments)}catch{t.args={raw:d.arguments}}
+      turns.at(-1).tools.push(t);
+      tools.set(d.id,t);
+    }
+    if(e.event==="tool_end"&&tools.has(d.id)){
+      Object.assign(tools.get(d.id),{result:d.text,error:d.failed,durationMs:d.durationMs,time:time(e.time)});
+    }
+  }
+  return turns;
+}
+function add(parent,tag,cls,text){
+  const node=document.createElement(tag);
+  if(cls)node.className=cls;
+  if(text!==undefined)node.textContent=text;
+  parent.append(node);
+  return node;
+}
+function matches(text){return query!=="" && text.toLowerCase().includes(query)}
+function show(parent,value,format=false){
+  if(query){
+    const lower=value.toLowerCase();
+    let begin=0;
+    for(let pos=lower.indexOf(query);pos>=0;pos=lower.indexOf(query,begin)){
+      parent.append(value.slice(begin,pos));
+      add(parent,"mark","",value.slice(pos,pos+query.length));
+      begin=pos+query.length;
+    }
+    parent.append(value.slice(begin));
+  }else if(format){
+    for(const chunk of value.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/g)){
+      if(chunk.startsWith("**")&&chunk.endsWith("**"))add(parent,"strong","",chunk.slice(2,-2));
+      else if(chunk.startsWith(String.fromCharCode(96))&&chunk.endsWith(String.fromCharCode(96)))add(parent,"code","",chunk.slice(1,-1));
+      else parent.append(chunk);
+    }
+  }else parent.textContent=value;
+}
+function details(parent,cls,title,open){
+  const d=add(parent,"details",cls);
+  d.open=open;
+  add(d,"summary","",title);
+  return d;
+}
+function message(parent,title,time,body,answer){
+  const section=add(parent,"div",answer?"area answer":"area");
+  const label=add(section,"div","label",title);
+  add(label,"small","",time.slice(11,19));
+  show(add(section,"div","message"),body,answer);
+}
+function displayTool(step,t){
+  const arg=pretty(t.args), output=t.result ?? "未见工具返回";
+  const d=details(step,"tool","",matches(t.tool+" "+arg+" "+output));
+  const title=d.firstElementChild;
+  add(title,"span","name",t.tool);
+  const path=(t.args.path||"").split("/").pop();
+  const hint=t.tool==="read" ? path+" · L"+(t.args.offset||1) : (t.args.pattern || path || "工作目录");
+  title.append(" "+hint+"　");
+  add(title,"small","",t.error?"调用失败":(t.durationMs??"—")+" ms");
+  add(d,"small","","请求参数");
+  show(add(d,"pre"),arg);
+  add(d,"small","","工具返回　"+(t.time||""));
+  show(add(d,"pre"),output);
+}
+function draw(){
+  const host=byId("thread");
+  host.replaceChildren();
+  document.querySelectorAll("[data-role]").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.role===selected)));
+  let shown=0;
+  for(const s of run.steps){
+    if(selected!=="all"&&selected!==s.role) continue;
+    const role=s.role,name=names[role]||role,turns=turnsFor(s);
+    const visible=turns.map(t=>matches(t.text)||t.tools.some(tool=>matches(tool.tool+" "+pretty(tool.args)+" "+tool.result)));
+    if(query&&!matches(name+s.sessionId+s.prompt+s.answer)&&!visible.some(Boolean)) continue;
+    shown++;
+    const article=add(host,"article",role);
+    const heading=add(article,"div","heading");
+    const row=add(heading,"div","row");
+    add(row,"span","number",String(s.stepNo).padStart(2,"0"));
+    add(row,"h2","",name);
+    add(row,"span","meta",s.modelCalls+" 轮　·　"+s.toolCalls+" 次工具　·　"+num(s.usage.total)+" token");
+    add(heading,"div","info",s.sessionId+"　/　"+(s.model||s.status)+"　/　"+time(s.startedAt).slice(11)+" – "+(s.finishedAt?time(s.finishedAt).slice(11):"执行中"));
+    add(heading,"div","info",usage(s.usage)+"　·　会话累计 "+num(s.previousTokens)+" → "+num(s.sessionTokens));
+    if(s.answer) message(article,name+"回复",time(s.finishedAt),s.answer,true);
+    if(s.error) add(article,"div","area",s.error);
+    const prompt=details(article,"notes","Java → "+name+"　·　实际发送的消息",matches(s.prompt));
+    show(add(prompt,"pre"),s.prompt);
+    const trace=details(article,"trace","逐轮查看模型响应与工具调用",visible.some(Boolean));
+    turns.forEach((t,i)=>{
+      const label="第 "+(i+1)+" 轮　"+t.time.slice(11)+"　·　"+num(t.usage.total)+" token　·　"+(t.tools.length?t.tools.length+" 个工具":t.stopReason);
+      const d=details(trace,"step",label,visible[i]);
+      add(d,"div","info stat",usage(t.usage)+"　模型耗时 "+t.durationMs+" ms");
+      if(t.text) show(add(d,"p","message"),t.text,true);
+      for(const tool of t.tools) displayTool(d,tool);
+    });
+  }
+  byId("notice").textContent=query?"匹配 "+shown+" 组对话，已展开命中的记录。":"本次提交的消息与可见回复。用量按本次增量计算，包含缓存。";
+}
+for(const role of ["all",...new Set(run.steps.map(s=>s.role))]){
+  const b=document.createElement("button");
+  b.type="button";b.textContent=role==="all"?"全部对话":names[role]||role;b.dataset.role=role;
+  b.onclick=()=>{selected=role;draw();window.scrollTo(0,0)};
+  byId("bar").insertBefore(b,byId("search"));
+}
+byId("search").addEventListener("input",e=>{query=e.target.value.trim().toLowerCase();draw()});
+byId("print").onclick=()=>window.print();
+draw();
+</script>
+</body></html>

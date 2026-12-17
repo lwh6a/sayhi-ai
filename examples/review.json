@@ -1,0 +1,5 @@
+{
+  "requestId": "notes-favorites-001",
+  "type": "REVIEW",
+  "message": "笔记列表增加「只看收藏」开关。请评审它如何与关键词搜索、归档状态和排序配合，并给出验收场景。"
+}

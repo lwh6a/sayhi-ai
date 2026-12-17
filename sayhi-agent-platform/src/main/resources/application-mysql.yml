@@ -1,0 +1,5 @@
+spring:
+  datasource:
+    url: ${SAYHI_PLATFORM_DB_URL}
+    username: ${SAYHI_PLATFORM_DB_USER}
+    password: ${SAYHI_PLATFORM_DB_PASSWORD}

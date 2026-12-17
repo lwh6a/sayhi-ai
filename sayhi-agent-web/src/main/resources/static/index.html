@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+    <title>SayHi AI · 项目会话</title>
+    <link rel="stylesheet" href="/hub.css">
+    <script src="/hub.js" defer></script>
+</head>
+<body>
+<aside>
+    <div class="brand">
+        <svg viewBox="0 0 32 32" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M10 8h12M9 11l6 11m8-11-6 11"/>
+            <circle cx="7" cy="8" r="4"/><circle cx="25" cy="8" r="4"/><circle cx="16" cy="24" r="4"/>
+        </svg>
+        SayHi AI
+    </div>
+    <div id="project"></div>
+    <a id="platformBack" href="/" hidden>← 返回管理平台</a>
+    <button id="new" class="primary">＋ 新建话题</button>
+    <h2>历史话题</h2>
+    <nav id="threads" aria-label="历史话题"></nav>
+    <p class="local">本机运行 · 只读评审</p>
+</aside>
+<main>
+    <header>
+        <div class="line">
+            <h1 id="title">新建话题</h1>
+            <a id="dialogue" download hidden>下载整段对话</a>
+            <button id="close" hidden>关闭话题</button>
+        </div>
+        <div id="sessions" class="line"></div>
+    </header>
+    <section id="body" aria-label="话题内容">
+        <div id="intro" hidden>
+            <h2>一起看看这份需求</h2>
+            <p id="introText">上传 PRD 或直接输入问题。产品经理梳理验收条件，后端工程师检查源码，QA 独立复核。也可以选择一个角色单独聊。</p>
+            <button id="sample" type="button">填入「只看收藏」示例</button>
+        </div>
+        <button id="older" type="button" hidden>查看更早的对话</button>
+        <div id="history" aria-label="对话记录"></div>
+    </section>
+    <p id="error" role="alert" hidden></p>
+    <form id="composer" hidden>
+        <div id="attachments" class="line" aria-live="polite"></div>
+        <textarea id="prompt" aria-label="需求或问题" maxlength="12000" rows="3"
+                  placeholder="输入需求或拖入 PRD，勿提交密钥和个人信息"></textarea>
+        <div class="line">
+            <input id="files" type="file" hidden multiple accept=".docx,.pdf,.md,.markdown,.txt,.csv">
+            <button type="button" id="attach" title="上传 DOCX、PDF、MD、TXT 或 CSV" aria-describedby="hint">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                    <path d="M20.5 11.5 12 20a6 6 0 0 1-8.5-8.5L13 2a4 4 0 0 1 5.7 5.7L9.1 17.3a2 2 0 0 1-2.8-2.8L15 5.8"/>
+                </svg>附件
+            </button>
+            <select id="mode" aria-label="选择评审或提问角色"><option value="REVIEW">三角色评审</option></select>
+            <button id="submit" class="primary" type="submit">发送</button>
+        </div>
+        <small id="hint">DOCX、文字型 PDF、MD、TXT、CSV · 最多 5 个，单个 10 MB，共 20 MB</small>
+    </form>
+    <p id="privacy" hidden>本话题可继续引用附件正文 · 发送会调用模型并消耗额度</p>
+    <dialog id="preview" aria-labelledby="filename">
+        <div class="line">
+            <h2 id="filename"></h2>
+            <button type="button" id="dismiss">关闭</button>
+        </div>
+        <p id="previewInfo">本机解析中…</p>
+        <pre id="text"></pre>
+    </dialog>
+</main>
+</body>
+</html>

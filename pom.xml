@@ -1,0 +1,30 @@
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>3.3.7</version>
+        <relativePath/>
+    </parent>
+    <groupId>dev.sayhi</groupId>
+    <artifactId>sayhi-ai</artifactId>
+    <version>0.1.0-SNAPSHOT</version>
+    <packaging>pom</packaging>
+    <name>sayhi-ai</name>
+    <description>Local multi-agent reviews with Spring Boot and Pi</description>
+    <modules>
+        <module>sayhi-agent-api</module>
+        <module>sayhi-agent-spring-boot-starter</module>
+        <module>sayhi-agent-tools</module>
+        <module>sayhi-agent-worker</module>
+        <module>sayhi-agent-bot</module>
+        <module>sayhi-agent-web</module>
+        <module>sayhi-agent-hub</module>
+        <module>sayhi-agent-platform</module>
+    </modules>
+    <properties>
+        <java.version>21</java.version>
+        <maven-compiler-plugin.version>3.13.0</maven-compiler-plugin.version>
+    </properties>
+</project>
