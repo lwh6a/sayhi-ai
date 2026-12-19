@@ -17,6 +17,7 @@ public record BotCommand(Action action, RunType type, String role, String prompt
             /新话题 + 需求 → 另开一轮独立讨论
             /顺序 + 需求 → 三人依次评审
             /状态、/汇总 → 查看进度、提前结束答疑
+            /开发帮助 → 查看独立开发任务、版本审批与 PR 跟踪命令
             每次请 @我。直接发言延续群内最近话题，回复原话题可回到对应讨论。支持文本和富文本中的文字。""";
 
     public static BotCommand parse(String text) {

@@ -1,6 +1,8 @@
-# 用飞书群聊评审需求
+# 用飞书群评审和开发需求
 
 一个项目、一个环境使用一个飞书企业自建应用和一个常驻 Hub。群成员看到一个机器人，回复前缀标明产品、后端和 QA。每个角色有独立的 Pi 会话，Hub 负责交接问题和收尾。默认使用独立模式，全程可关闭 Platform。
+
+已有普通评审机器人，可直接看[从群聊发起自动开发](#从群聊发起自动开发)。开发指令沿用同一个应用和两项消息权限，不需要再开通全群消息读取、审批应用或卡片回调。
 
 ```text
 飞书群 @项目机器人
@@ -95,3 +97,53 @@ sayhi-agent-bot → 本项目 Hub → 任务队列 → Worker → Pi
 | 能看帮助，但任务失败 | 在 Hub 对应话题检查 Pi 登录、所选模型、角色资料、额度和执行记录 |
 
 实现入口包括 [FeishuChannel](../sayhi-agent-bot/src/main/java/dev/sayhi/agent/bot/feishu/FeishuChannel.java)、[BotCommand](../sayhi-agent-bot/src/main/java/dev/sayhi/agent/bot/BotCommand.java) 和 [FeishuBridge](../sayhi-agent-hub/src/main/java/dev/sayhi/agent/hub/bot/FeishuBridge.java)。
+
+## 从群聊发起自动开发
+
+1. 按上文完成企业自建应用、机器人、长连接、发布、入群和 `/绑定信息`。每位开发者和审批人分别 @机器人 获取自己的 Open ID。
+2. 按[开发工作台指南](workbench.md)准备本机的 Pi、Kun 和 Claude Code、干净的 SayHi AI 源码仓库以及 `.local/development.json`。建议先从只改 README 的小范围开始。该文件划定允许修改的文件、预算和可选发布目标。普通评审无需此文件。
+3. 停止上次的本机 Hub。在仓库根目录设置下列环境变量，把示例 ID 换为实际值。App Secret 由启动脚本在本机提示输入。不要把任何真实凭据写入仓库。
+
+```sh
+export SAYHI_DEV_PROFILE="$PWD/.local/development.json"
+export SAYHI_FEISHU_CHATS='oc_GROUP'
+export SAYHI_FEISHU_USERS='ou_DEVELOPER,ou_REVIEWER'
+export SAYHI_FEISHU_DEVELOPERS='ou_DEVELOPER'
+export SAYHI_FEISHU_APPROVERS='ou_REVIEWER'
+export SAYHI_SEPARATE_APPROVER=true
+./start.command --self --feishu
+```
+
+没有飞书凭据时请去掉 `--feishu` 直接使用 Web。启动脚本显式指定飞书时要求补齐凭据。若在 IDEA 直接开启飞书但凭据为空，Hub 会跳过长连接并保留 Web，任务下次核对飞书身份时也会暂停。
+
+开发和审批名单默认都为空。两个名单只在允许的群和用户范围内生效。开发者可以发起需求，审批人可以批准或驳回代码，两者都可查询本群开发任务。上述示例要求提交人与审批人分开。独立模式按飞书身份和本机账号区分，无法识别同一自然人的多个身份。团队应使用托管账号，并将同一人的多个身份绑定到同一账号。
+
+**托管模式**还需在 `.local/platform-private.yml` 为每个 `feishu:ou_…` 配置[项目身份绑定](platform.md#外部身份绑定)。自评项目默认键为 `sayhi-ai~local`。开发者绑定有此项目权限的 MEMBER，审批人绑定 REVIEWER。保留以上环境变量，改用 `SPRING_PROFILES_INCLUDE=self ./start-platform.command --with-hub --feishu` 启动。项目设置为审批后执行时，先到 Web 工作台允许开始讨论，后续代码审批仍独立进行。
+
+### 直接可用的群指令
+
+每条消息都需要在飞书群里用 @ 选择器点选该机器人。下面的 `1234abcd` 代表群里收到的 8 位任务编号，也可用完整 UUID。多个任务前缀相同时请用全号。
+
+| 指令 | 结果 |
+| --- | --- |
+| `/开发帮助` | 查看格式，不启动模型 |
+| `/开发 在 README 中补充如何找到历史对话的说明` | 创建一次独立的开发任务，确认后会使用已配置的模型额度 |
+| `/开发进度 1234abcd` | 当前阶段、已确认的 Pi 用量和外部已记录用量 |
+| `/开发讨论 1234abcd` | 查看本群该任务已完成的公开发言摘要 |
+| `/开发讨论 1234abcd QA` | 按角色筛选，支持产品、后端、QA、Kun、设计复核、实施、补丁复核 |
+| `/代码变更 1234abcd` | 文件清单、当前审查版本、复核摘要及本机工作台链接 |
+| `/批准代码 1234abcd 完整审查版本` | 授权核对并离线编译该候选，编译成功后在本机提交 |
+| `/驳回代码 1234abcd 完整审查版本 请补充边界说明` | 要求说明原因，终止该次交付 |
+| `/跟踪PR 1234abcd` | 上次核对的 PR 链接、状态和时间，不创建 PR |
+
+**审批前请在运行 Hub 的电脑上打开工作台查看完整差异。** 将“完整审查版本”换为当前版本的 64 位小写十六进制摘要。代码变化后需重新送审。群指令不能推送、建单、合并或部署。管理员在 Web 分别确认推送、创建或关联 PR。进行中的 PR 每 5 分钟核对一次，也可在 Web 手动刷新。
+
+机器人在原消息下分阶段回复，自动通知只发角色、进度、用量和交付状态。授权成员用 `/开发讨论` 或 `/代码变更` 主动获取经筛选的节选。并行讨论时，可以先查看已完成的发言。自动通知按步骤顺序投递。通知发完后，等待审批的任务会让出队列，版本或讨论状态变化后再处理。
+
+- **消息重投**　受理开发任务、审批代码时，业务结果和对应的待发回执分别在同一事务内保存。相同消息 ID 复用本机记录。手动重新发送会产生新的消息 ID。发送异常最多重试 4 次，不会因此重跑模型。飞书端收到消息后本机若在保存游标前中断，恢复时会用相同的回复 UUID 重试，无法保证群里绝对不出现重复回复。
+- **权限变化**　群或用户权限撤销后，停止相应消息的投递。恢复授权后可主动查询任务，不自动补发已停止的通知。任务本身的暂停和恢复在 Web 查看。群里不提供异常详情。
+- **消息范围**　来源群只查本群发起的开发任务，Web 发起的任务仅在 Web 查阅。开发任务不占用普通 `/状态`、`/汇总` 的最近话题，也不会发送到 `SAYHI_FEISHU_NOTIFY_CHAT`。
+
+回复为群内可见的文字摘要，可能包含项目片段。疑似凭据、链接、绝对路径或大段代码会被拦截或缩略。完整补丁、原始回执和工具日志不会自动发到群里。项目级资料和长期记忆仍在项目范围共享，请只在可以查看该项目内容的内部群中启用。请在工作台按任务下载讨论 Markdown，分阶段查看实际模型、用量、操作记录和交付状态。
+
+指令与投递逻辑见 [DevelopmentCommand](../sayhi-agent-bot/src/main/java/dev/sayhi/agent/bot/DevelopmentCommand.java) 和 [FeishuDevelopment](../sayhi-agent-hub/src/main/java/dev/sayhi/agent/hub/bot/FeishuDevelopment.java)。

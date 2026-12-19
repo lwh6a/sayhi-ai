@@ -1,5 +1,5 @@
 // 页面与下载共用相同的公开发言和统计口径。
-function renderDevelopmentHistory(parent, detail) {
+function renderDevelopmentHistory(parent, detail, eventLabel) {
     "use strict";
     const d = detail || {};
     const speeches = Array.isArray(d.speeches) ? d.speeches : [];
@@ -119,6 +119,19 @@ function renderDevelopmentHistory(parent, detail) {
             "- 外部执行已知（含各版复核，只计一次）：" + mdUsage(external),
             "- 已知小计：" + (hasKnown ? num(totalKnown) + " Token" : "未知（暂无已知用量）"), "",
             "Pi 暂计与未确认用量不计入已知小计。请在项目工作台核对最新状态。");
+        if (d.events?.length) {
+            L.push("", "## 操作记录（北京时间）", "");
+            for (const e of d.events) {
+                L.push(mdQuote(meta([time(e.at), e.actor, eventLabel(e), e.reviewId])));
+            }
+        }
+        if (board.build) {
+            L.push("", "## 交付", "", mdQuote(meta(["候选提交", board.build.commit])));
+        }
+        if (board.pr?.url) {
+            const pr = board.pr;
+            L.push("", mdQuote(meta([pr.url, pr.status || "待核对", pr.checkedAt && time(pr.checkedAt), pr.mergeCommit])));
+        }
         return L.join("\n") + "\n";
     }
     btn.type = "button";

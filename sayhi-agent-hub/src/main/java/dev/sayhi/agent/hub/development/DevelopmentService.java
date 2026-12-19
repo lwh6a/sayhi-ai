@@ -48,6 +48,7 @@ public class DevelopmentService {
     private final Set<String> approvers;
     private final Set<String> users;
     private final Set<String> chats;
+    private final String feishuScope;
 
     DevelopmentService(DevelopmentStore store, DevelopmentCli cli, RunBusiness business, RunRepository runs,
                        HubAuthority authority, RunPolicies policies, TransactionTemplate transactions, ObjectMapper json,
@@ -55,6 +56,8 @@ public class DevelopmentService {
                        @Value("${SAYHI_FEISHU_APPROVERS:}") Set<String> approvers,
                        @Value("${sayhi.hub.feishu.users:}") Set<String> users,
                        @Value("${sayhi.hub.feishu.chats:}") Set<String> chatIds,
+                       @Value("${sayhi.hub.feishu.enabled:false}") boolean enabled,
+                       @Value("${sayhi.hub.feishu.app-secret:}") String secret,
                        @Value("${sayhi.hub.feishu.app-id:}") String appId) {
         this.store = store;
         this.cli = cli;
@@ -68,12 +71,14 @@ public class DevelopmentService {
         this.approvers = approvers;
         this.users = users;
         var info = policies.info();
-        String scope = ContentHash.sha256(info.projectId() + "|" + info.environment() + "|" + appId);
-        this.chats = chatIds.stream().map(id -> chatKey(scope, id)).collect(java.util.stream.Collectors.toSet());
+        this.feishuScope = ContentHash.sha256(info.projectId() + "|" + info.environment() + "|" + appId);
+        this.chats = enabled && !appId.isBlank() && !secret.isBlank()
+                ? chatIds.stream().map(this::chatKey).collect(java.util.stream.Collectors.toSet())
+                : Set.of();
     }
 
-    public String chatKey(String scope, String chat) {
-        return ContentHash.sha256(scope + "|" + chat);
+    private String chatKey(String chat) {
+        return ContentHash.sha256(feishuScope + "|" + chat);
     }
 
     Operator web() {
@@ -84,7 +89,11 @@ public class DevelopmentService {
                 grant.codeReview() && access.approve(), grant.admin() && access.publish()), null);
     }
 
-    public Operator feishu(String sender, String chat) {
+    public Operator feishu(String sender, String chatId) {
+        return feishuOperator(sender, chatKey(chatId));
+    }
+
+    private Operator feishuOperator(String sender, String chat) {
         if (!chats.contains(chat) || !users.contains(sender)
                 || !developers.contains(sender) && !approvers.contains(sender)) throw denied();
         var subject = new Subject(Source.FEISHU, sender);
@@ -96,7 +105,7 @@ public class DevelopmentService {
     }
 
     DevelopmentAccess refresh(Subject subject, String chat) {
-        return subject.source() == Source.FEISHU ? feishu(subject.id(), chat).access() : authority.developmentAccess(subject);
+        return subject.source() == Source.FEISHU ? feishuOperator(subject.id(), chat).access() : authority.developmentAccess(subject);
     }
 
     public String submit(Operator operator, String nonce, String message) {
@@ -126,6 +135,9 @@ public class DevelopmentService {
                 var accepted = business.submitDevelopment(request, subject, policy);
                 store.create(accepted.runId(), operator.chat(), cli.fingerprint(), scope.required("base").asText(),
                         scope.required("target").asText(), operator.access().account());
+                if (subject.source() == Source.FEISHU) {
+                    store.bindFeishu(feishuScope, nonce, subject.id(), accepted.runId());
+                }
                 return accepted.runId();
             });
         }

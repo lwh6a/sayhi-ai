@@ -95,9 +95,15 @@ class DevelopmentStore {
     List<Event> events(String id) {
         return db.query("""
                 SELECT event_id,occurred_at,actor,phase,action_name,review_id,note
-                FROM hub_development_event WHERE run_id=? ORDER BY event_id
+                FROM hub_development_event WHERE run_id=?
+                UNION ALL
+                SELECT 0, a.occurred_at, a.actor, 'DISCUSSION',
+                       CASE WHEN a.action_name='APPROVE' THEN 'ALLOW' ELSE 'DENY' END, NULL, p.decision_note
+                FROM agent_run_audit a JOIN agent_run_policy p ON p.run_id=a.run_id
+                WHERE a.run_id=? AND a.action_name IN ('APPROVE','REJECT')
+                ORDER BY occurred_at, event_id
                 """, (rs, i) -> new Event(rs.getLong(1), rs.getLong(2), rs.getString(3), rs.getString(4),
-                rs.getString(5), rs.getString(6), rs.getString(7)), id);
+                rs.getString(5), rs.getString(6), rs.getString(7)), id, id);
     }
 
     List<Job> interrupted() {
@@ -173,5 +179,14 @@ class DevelopmentStore {
         } catch (JsonProcessingException e) {
             throw new IllegalStateException("开发记录不可读");
         }
+    }
+
+    // 在受理任务的事务里把原消息转为待回复。身份查询和 Git 检查已在事务外完成。
+    void bindFeishu(String scope, String messageId, String sender, String runId) {
+        int changed = db.update("""
+                UPDATE hub_feishu_message SET delivery='DEVELOP',content=NULL,run_id=?,notice=NULL,attempts=0,next_at=?
+                WHERE scope_key=? AND message_id=? AND sender_id=? AND delivery='NEW' AND run_id IS NULL
+                """, runId, System.currentTimeMillis(), scope, messageId, sender);
+        if (changed != 1) throw new ResponseStatusException(HttpStatus.CONFLICT, "飞书原消息已变化");
     }
 }

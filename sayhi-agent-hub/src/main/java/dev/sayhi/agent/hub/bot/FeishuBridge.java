@@ -7,6 +7,7 @@ import dev.sayhi.agent.api.control.HubAccess.Source;
 import dev.sayhi.agent.api.control.HubAccess.Subject;
 import dev.sayhi.agent.bot.AgentBot;
 import dev.sayhi.agent.bot.BotCommand;
+import dev.sayhi.agent.bot.DevelopmentCommand;
 import dev.sayhi.agent.bot.feishu.FeishuChannel;
 import dev.sayhi.agent.bot.feishu.FeishuChannel.Incoming;
 import dev.sayhi.agent.hub.control.HubAuthority;
@@ -30,6 +31,7 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
 @Component
@@ -47,13 +49,16 @@ public class FeishuBridge {
     private final RunManager manager;
     private final HubAuthority authority;
     private final FeishuChannel channel;
+    private final FeishuDevelopment development;
+    private final TransactionTemplate transactions;
     private final boolean collabNotices;
     private final String web;
     private volatile boolean failed;
     private boolean waitingForBot;
 
     public FeishuBridge(ProjectProperties project, ObjectMapper json, JdbcTemplate db, AgentBot bot,
-                         RunRepository runs, RunManager manager, HubAuthority authority,
+                         RunRepository runs, RunManager manager, HubAuthority authority, FeishuDevelopment development,
+                         TransactionTemplate transactions,
                          @Value("${sayhi.hub.feishu.app-id}") String appId,
                          @Value("${sayhi.hub.feishu.app-secret}") String secret,
                          @Value("${sayhi.hub.feishu.notify-chat}") String notifyChat,
@@ -61,7 +66,6 @@ public class FeishuBridge {
                          @Value("${sayhi.hub.feishu.users}") Set<String> users,
                          @Value("${sayhi.hub.feishu.collab-notices}") boolean collabNotices,
                          @Value("${server.port}") int port) {
-        if (appId.isBlank() || secret.isBlank()) throw new IllegalArgumentException("请配置飞书应用凭据");
         this.scope = ContentHash.sha256(project.projectId() + "|" + project.environment() + "|" + appId);
         this.project = project;
         this.notifyChat = notifyChat;
@@ -74,11 +78,17 @@ public class FeishuBridge {
         this.runs = runs;
         this.manager = manager;
         this.authority = authority;
-        this.channel = new FeishuChannel(appId, secret, json, this::receive);
+        this.development = development;
+        this.transactions = transactions;
+        this.channel = appId.isBlank() || secret.isBlank() ? null : new FeishuChannel(appId, secret, json, this::receive);
     }
 
     @EventListener(ApplicationReadyEvent.class)
     public void connect() {
+        if (channel == null) {
+            log.warn("飞书应用凭据不完整，已跳过连接。请在本机配置后重启 Hub");
+            return;
+        }
         Thread.startVirtualThread(() -> {
             try {
                 channel.connect();
@@ -106,11 +116,11 @@ public class FeishuBridge {
 
     @PreDestroy
     public void close() {
-        channel.close();
+        if (channel != null) channel.close();
     }
 
     public String state() {
-        if (failed) return "ERROR";
+        if (channel == null || failed) return "ERROR";
         if ("CONNECTED".equals(channel.state()) && (chats.isEmpty() || users.isEmpty())) return "BINDING";
         return channel.state();
     }
@@ -134,28 +144,39 @@ public class FeishuBridge {
         }
     }
 
-    private record Item(long seq, Incoming message, String run, String notice, int sent, int attempts) {}
+    private record Item(long seq, Incoming message, String run, String notice, int sent, int attempts, String delivery) {}
 
     // 长连接回调只落库。授权、讨论和消息发送都在回调以外执行。
     @Scheduled(initialDelay = 2000, fixedDelay = 800)
     public void dispatch() {
         if (!"CONNECTED".equals(state())) return;
+        // 开发回执发完后，只有新版本、新状态或仍在生成的 Pi 发言需要处理。
+        // 等待审批和 PR 的旧任务不占用投递名额，也不会反复请求平台鉴权。
         var items = db.query("""
-                SELECT * FROM hub_feishu_message WHERE scope_key=? AND delivery IN ('NEW','SENDING') AND next_at<=?
-                ORDER BY CASE WHEN delivery='NEW' THEN 0 ELSE 1 END, next_at, seq LIMIT 1
+                SELECT m.* FROM hub_feishu_message m
+                LEFT JOIN hub_development d ON m.delivery='DEVELOP' AND d.run_id=m.run_id
+                LEFT JOIN agent_run r ON r.run_id=d.run_id
+                WHERE m.scope_key=? AND m.delivery IN ('NEW','SENDING','DEVELOP','DEV_REPLY') AND m.next_at<=?
+                  AND (d.run_id IS NULL OR m.notice IS NULL OR r.status='RUNNING'
+                       OR m.notice NOT LIKE CONCAT(d.revision, ':', r.status, ':%'))
+                ORDER BY m.next_at, m.seq LIMIT 2
                 """, (rs, n) -> new Item(rs.getLong("seq"),
                 new Incoming(rs.getString("message_id"), rs.getString("root_id"), rs.getString("chat_id"),
                         rs.getString("sender_id"), rs.getString("content")),
-                rs.getString("run_id"), rs.getString("notice"), rs.getInt("step_sent"), rs.getInt("attempts")),
+                rs.getString("run_id"), rs.getString("notice"), rs.getInt("step_sent"), rs.getInt("attempts"),
+                rs.getString("delivery")),
                 scope, System.currentTimeMillis());
-        if (items.isEmpty()) return;
-        var item = items.getFirst();
+        for (var item : items) dispatch(item);
+    }
+
+    private void dispatch(Item item) {
         if (!chats.contains(item.message().chat()) || !users.contains(item.message().sender())) {
             finish(item, "STOPPED");
             return;
         }
         try {
             if (item.message().text() != null) submit(item);
+            else if ("DEVELOP".equals(item.delivery()) || "DEV_REPLY".equals(item.delivery())) deliverDevelopment(item);
             else deliver(item);
         } catch (Exception e) {
             if (item.attempts() >= 4) {
@@ -171,6 +192,11 @@ public class FeishuBridge {
 
     private void submit(Item item) {
         var message = item.message();
+        var develop = DevelopmentCommand.parse(message.text());
+        if (develop != null) {
+            developmentCommand(item, develop);
+            return;
+        }
         var command = BotCommand.parse(message.text());
         var subject = new Subject(Source.FEISHU, message.sender());
         String requestId = "fs-" + ContentHash.sha256(scope + "|" + message.id());
@@ -219,7 +245,8 @@ public class FeishuBridge {
         var message = item.message();
         String root = message.root() == null || message.root().isBlank() ? null : message.root();
         var previous = db.queryForList("""
-                SELECT run_id FROM hub_feishu_message WHERE scope_key=? AND chat_id=? AND seq<? AND run_id IS NOT NULL
+                SELECT run_id FROM hub_feishu_message WHERE scope_key=? AND chat_id=? AND seq<?
+                  AND run_id IS NOT NULL AND thread_id IS NOT NULL
                   AND (? IS NULL OR message_id=? OR root_id=?) ORDER BY seq DESC LIMIT 1
                 """, String.class, scope, message.chat(), item.seq(), root, root, root);
         return previous.isEmpty() ? null : previous.getFirst();
@@ -279,7 +306,7 @@ public class FeishuBridge {
     }
 
     public String destination() {
-        if (notifyChat.isBlank() || !chats.contains(notifyChat) || users.isEmpty()) return null;
+        if (channel == null || notifyChat.isBlank() || !chats.contains(notifyChat) || users.isEmpty()) return null;
         return ContentHash.sha256(scope + "|" + notifyChat);
     }
 
@@ -330,6 +357,7 @@ public class FeishuBridge {
     @EventListener
     public void notifyCollaboration(CollabReport report) {
         if (!collabNotices || destination() == null || !"CONNECTED".equals(state())) return;
+        if (db.queryForObject("SELECT COUNT(*) FROM hub_development WHERE run_id=?", Integer.class, report.runId()) > 0) return;
         String status = switch (report.status()) {
             case WAITING_USER -> "需要你确认，请在工作页补答或终止";
             case SUCCEEDED -> "已完成";
@@ -353,5 +381,58 @@ public class FeishuBridge {
         if (run.getUnconfirmedSteps() > 0) text += " · " + run.getUnconfirmedSteps() + " 步用量未确认";
         if (run.runTokenLimit() > 0) text += " · 软上限 " + run.runTokenLimit();
         return text;
+    }
+
+    private void developmentCommand(Item item, DevelopmentCommand command) {
+        if (command.action() == DevelopmentCommand.Action.HELP) {
+            notice(item, DevelopmentCommand.HELP);
+            return;
+        }
+        try {
+            var user = development.access(item.message());
+            if (command.action() == DevelopmentCommand.Action.SUBMIT) {
+                development.submit(user, item.message(), command);
+            } else {
+                // 审批结果和待发送的回执一同落库。重启后只补发消息，不重复审批。
+                transactions.executeWithoutResult(tx -> {
+                    String reply = development.answer(user, command, web);
+                    db.update("""
+                            UPDATE hub_feishu_message SET delivery='DEV_REPLY',content=NULL,notice=?,attempts=0 WHERE seq=?
+                            """, reply, item.seq());
+                });
+            }
+        } catch (ResponseStatusException e) {
+            if (e.getStatusCode().is5xxServerError()) throw e;
+            notice(item, switch (e.getStatusCode().value()) {
+                case 403 -> "请核对本群开发权限、审批人和项目绑定。";
+                case 404 -> "本群没有唯一匹配的开发任务，请核对完整编号。";
+                case 409 -> "请核对本机开发配置、任务进度和完整审查版本。";
+                case 429 -> "项目用量已达到上限。";
+                default -> "请核对命令、需求长度与审批备注，发送 /开发帮助 查看格式。";
+            });
+        }
+    }
+
+    private void deliverDevelopment(Item item) throws Exception {
+        try {
+            var user = development.access(item.message());
+            if ("DEV_REPLY".equals(item.delivery())) {
+                deliver(item);
+                return;
+            }
+            var reply = development.next(user, item.run(), item.sent(), item.notice(), web);
+            if (reply.text() != null) channel.reply(item.message().id(), reply.part(), reply.text());
+            if (reply.done()) {
+                finish(item, "SENT");
+                return;
+            }
+            db.update("""
+                    UPDATE hub_feishu_message SET notice=?,step_sent=?,attempts=0,next_at=? WHERE seq=?
+                    """, reply.marker(), reply.sent(), System.currentTimeMillis() + reply.delay(), item.seq());
+        } catch (ResponseStatusException e) {
+            if (e.getStatusCode().is5xxServerError()) throw e;
+            // 权限被撤销或原任务不可达时停止这条消息，避免恢复授权后意外补发旧内容。
+            finish(item, "STOPPED");
+        }
     }
 }

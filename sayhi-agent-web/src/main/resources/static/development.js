@@ -203,7 +203,7 @@
         const top = reset ? 0 : content.scrollTop;
         content.replaceChildren();
         if (!detail) return;
-        if (view === "discussion") renderDevelopmentHistory(content, detail);
+        if (view === "discussion") renderDevelopmentHistory(content, detail, eventLabel);
         if (view === "changes") changes(detail);
         if (view === "delivery") delivery(detail);
         if (view === "events") events(detail);
@@ -304,7 +304,7 @@
         const list = append(content, "ol", undefined, "devEvents");
         for (const event of job.events) {
             const row = append(list, "li");
-            append(row, "b", actions[event.action] || {SUBMIT:"提交需求", PAUSE:"已暂停"}[event.action] || labels[event.phase]);
+            append(row, "b", eventLabel(event));
             append(row, "small", time(event.at) + " · " + event.actor + (event.reviewId ? " · " + short(event.reviewId) : ""));
             if (event.note) append(row, "p", event.note);
         }
@@ -419,4 +419,8 @@
     $("openDevelopment").onclick = () => open();
     const id = new URL(location.href).searchParams.get("development");
     if (checkId(id)) open(id);
+
+    function eventLabel(event) {
+        return actions[event.action] || {SUBMIT:"提交需求", PAUSE:"已暂停"}[event.action] || labels[event.phase];
+    }
 })();
