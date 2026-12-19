@@ -2,7 +2,6 @@ package dev.sayhi.agent.hub.manager;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import dev.sayhi.agent.api.CollabDecision;
 import dev.sayhi.agent.api.CollabReceipt;
 import dev.sayhi.agent.api.CollabState;
 import dev.sayhi.agent.api.CollabState.QuestionStatus;
@@ -23,6 +22,9 @@ import dev.sayhi.agent.hub.job.Routine.Trigger;
 import dev.sayhi.agent.tools.ContentHash;
 import dev.sayhi.agent.tools.SecretRedactor;
 import dev.sayhi.agent.worker.ProjectProperties;
+import dev.sayhi.agent.worker.RunWorker.CollabCall;
+import dev.sayhi.agent.worker.RunWorker.CollabResult;
+import dev.sayhi.agent.worker.RunWorker.CollabStep;
 import dev.sayhi.agent.worker.StepRecorder;
 import dev.sayhi.agent.worker.StepRecorder.Progress;
 import dev.sayhi.agent.worker.StepRecorder.Session;
@@ -31,6 +33,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -311,11 +314,6 @@ public class RunManager implements StepRecorder {
             db.update("INSERT INTO agent_discussion_turn(run_id,step_no,phase,reply_to) VALUES (?,?,?,?)",
                     run.runId(), step, turn.phase().name(), turn.replyTo());
         }
-        if (run.type() == RunType.COLLAB) {
-            var locked = lockCollab(run.runId());
-            var state = CollabEngine.start(locked.state(), step, role, now);
-            saveState(run.runId(), state, locked.version() + 1, now);
-        }
         return Optional.of(session);
     }
 
@@ -348,32 +346,83 @@ public class RunManager implements StepRecorder {
                 """, sessionTokens, now, sessionId);
     }
 
-    @Override
-    public void finishCollabStep(RunDetail run, int step, String sessionId, String answer, long sessionTokens,
-                                 String taskId, CollabDecision decision) {
-        long now = System.currentTimeMillis();
+    /** 在一个短事务中预留本批步骤号、角色会话和调用次数。事务提交后 Worker 才能拿到调用信息。 */
+    public List<CollabCall> startCollabBatch(RunDetail run, List<CollabStep> steps) {
         String id = run.runId();
-        lockRun(id);
-        finishStep(run, step, sessionId, answer, sessionTokens, null);
+        if (!currentExecution(run) || stopRequested(id)) return List.of();
+        var locked = lockCollab(id);
+        var state = locked.state();
+        if (locked.version() != run.collaboration().stateVersion() || CollabEngine.hasOpenQuestion(state)) {
+            throw new IllegalStateException("协作状态已变化，无法领取步骤");
+        }
+        var calls = new ArrayList<CollabCall>();
+        long now = System.currentTimeMillis();
+        for (var step : steps) {
+            state = CollabEngine.start(state, step.number(), step.role(), step.taskId(), now);
+            var session = startStep(run, step.number(), step.role(), step.prompt(), null).orElseThrow();
+            calls.add(new CollabCall(step, session));
+        }
+        saveState(id, state, locked.version() + 1, now);
+        return calls;
+    }
+
+    private boolean currentExecution(RunDetail run) {
+        if (lockRun(run.runId()) != RunStatus.RUNNING) return false;
+        return db.queryForObject("SELECT COUNT(*) FROM agent_run_execution WHERE run_id=? AND execution_id=?",
+                Integer.class, run.runId(), run.executionId()) == 1;
+    }
+
+    /** 按实际完成顺序收取结果。每一步只结算一次，失败不改写其他仍在运行的步骤。 */
+    public void finishCollabStep(RunDetail run, CollabResult reply) {
+        String id = run.runId();
+        if (!currentExecution(run)) return;
+        var call = reply.call();
+        int step = call.step().number();
+        String taskId = call.step().taskId();
+        String role = call.step().role();
+        String sessionId = call.session().id();
+        if (db.queryForObject("""
+                SELECT COUNT(*) FROM agent_step
+                WHERE run_id=? AND step_no=? AND session_id=? AND role_name=? AND status='RUNNING'
+                """, Integer.class, id, step, sessionId, role) == 0) return;
+        long now = System.currentTimeMillis();
+        if (reply.failure() == null) {
+            finishStep(run, step, sessionId, reply.answer(), reply.sessionTokens(), null);
+        } else {
+            db.update("""
+                    UPDATE agent_step SET status='FAILED',failure=?,finished_at=?,
+                        usage_state=CASE WHEN usage_state IN ('PENDING','PROVISIONAL') THEN 'INCOMPLETE' ELSE usage_state END
+                    WHERE run_id=? AND step_no=?
+                    """, reply.failure(), now, id, step);
+            db.update("UPDATE agent_session SET active=FALSE,updated_at=? WHERE session_id=?", now, sessionId);
+        }
         if (stopRequested(id)) {
             // 保存答复和用量，不采纳新指令。最后一个步骤负责结轮。
             if (!hasRunningSteps(id)) finish(id, RunStatus.CANCELLED, "USER_STOPPED");
             return;
         }
         var locked = lockCollab(id);
-        String role = db.queryForObject("SELECT role_name FROM agent_step WHERE run_id=? AND step_no=?",
-                String.class, id, step);
-        var applied = CollabEngine.apply(locked.state(), role, step, taskId, decision, answer,
+        if (reply.failure() != null) {
+            var failed = CollabEngine.fail(locked.state(), step, taskId, role, reply.failure(), now);
+            saveState(id, failed, locked.version() + 1, now);
+            return;
+        }
+        var applied = CollabEngine.apply(locked.state(), role, step, taskId, reply.decision(), reply.answer(),
                 settings.roles().keySet(), now);
         var state = applied.state();
         // 汇总、状态和步骤一起提交，调度器不再代替协作轮标记成功。
         if (taskId == null && (applied.rejected() || step > 1)) {
             var status = applied.rejected() ? RunStatus.FAILED : RunStatus.SUCCEEDED;
-            var result = CollabEngine.conclude(state, applied.rejected() ? "INVALID_DECISION" : null, answer, now);
+            var result = CollabEngine.conclude(state, applied.rejected() ? "INVALID_DECISION" : null, reply.answer(), now);
             closeCollab(id, locked, result, status, applied.reason(), now);
             return;
         }
         boolean waiting = CollabEngine.hasOpenQuestion(state);
+        // 已有失败时由调度器在全部回执收齐后结束任务。问题留存，但不可提前补答。
+        if (waiting && (hasRunningSteps(id) || run.steps().stream().anyMatch(s -> s.status() == RunStatus.FAILED))) {
+            saveState(id, state, locked.version() + 1, now);
+            return;
+        }
         if (waiting && limitReached(run)) {
             var result = CollabEngine.conclude(state, RunTokenLimitReached.CODE, null, now);
             closeCollab(id, locked, result, RunStatus.INTERRUPTED, RunTokenLimitReached.CODE, now);
@@ -456,9 +505,10 @@ public class RunManager implements StepRecorder {
         String receipt = UUID.randomUUID().toString();
         var answered = CollabEngine.answer(state, questionId, answer, policy.actor(), receipt, now);
         saveState(id, answered, locked.version() + 1, now);
-        db.update("UPDATE agent_run SET status='QUEUED' WHERE run_id=? AND status='WAITING_USER'", id);
+        boolean waiting = CollabEngine.hasOpenQuestion(answered);
+        if (!waiting) db.update("UPDATE agent_run SET status='QUEUED' WHERE run_id=? AND status='WAITING_USER'", id);
         db.update("UPDATE agent_thread SET updated_at=? WHERE thread_id=?", now, run.threadId());
-        return new CollabReceipt(questionId, receipt, RunStatus.QUEUED);
+        return new CollabReceipt(questionId, receipt, waiting ? RunStatus.WAITING_USER : RunStatus.QUEUED);
     }
 
     /** 终止不调用模型。检查原问题，避免过期页面终止下一次等待。 */

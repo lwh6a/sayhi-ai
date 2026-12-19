@@ -120,7 +120,7 @@ public class PiRpcClient {
                                     throw new WorkerException("Pi 历史与本地会话记录不一致，请检查会话目录");
                                 }
                                 trace.write("prompt", 0, Map.of("sessionId", session.id(),
-                                        "previous", before, "text", prompt));
+                                        "previous", before, "text", prompt, "pid", process.pid()));
                                 state = UsageState.PENDING;
                                 onProgress.accept(new Progress(provider, model, calls, tools, failed, compactions,
                                         current, session.previousTokens() + current.getTotal(), state));

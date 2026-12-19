@@ -1,6 +1,5 @@
 package dev.sayhi.agent.worker;
 
-import dev.sayhi.agent.api.CollabDecision;
 import dev.sayhi.agent.api.DiscussionTurn;
 import dev.sayhi.agent.api.RunDetail;
 import dev.sayhi.agent.api.TokenUsage;
@@ -21,8 +20,4 @@ public interface StepRecorder {
 
     void finishStep(RunDetail run, int step, String sessionId, String answer, long sessionTokens,
                     DiscussionTurn.Question question);
-
-    /** 协作步骤：步骤结果与一次结构化决定在同一事务提交。taskId 为本步执行的任务，汇总步骤为空。 */
-    void finishCollabStep(RunDetail run, int step, String sessionId, String answer, long sessionTokens,
-                          String taskId, CollabDecision decision);
 }

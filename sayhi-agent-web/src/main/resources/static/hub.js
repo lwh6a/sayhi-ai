@@ -670,6 +670,8 @@ function renderCollaboration(parent, run, open) {
     const done = c.tasks.filter(t => t.status === "SUCCEEDED").length;
     append(header, "b", "自主协作");
     append(header, "small", "完成 " + done + "/" + c.tasks.length + " 项　已用 " + run.steps.length + "/" + c.callLimit + " 步");
+    const running = run.steps.filter(step => step.status === "RUNNING");
+    if (running.length > 1) append(header, "small", "并行中 · " + running.map(s => names[s.role]).join("、"));
     if (run.status === "SUCCEEDED") jumpTo(header, run, run.steps.at(-1), "查看结论 ↓");
     renderMembers(panel, run);
     const taskStates = {PENDING:"等待依赖", READY:"就绪", BLOCKED:"等待协助", RUNNING:"处理中"};
@@ -708,7 +710,8 @@ function renderCollaboration(parent, run, open) {
 // 表单独立于轮询刷新的历史区，只有待答问题变化时才清空输入。
 function renderDecision(run) {
     const form = $("decision");
-    const question = run?.collaboration?.questions.find(q => q.status === "OPEN");
+    const unanswered = run?.collaboration?.questions.filter(q => q.status === "OPEN") || [];
+    const question = unanswered[0];
     form.hidden = !question;
     if (!question) return;
     const key = run.runId + "/" + question.questionId;
@@ -717,13 +720,15 @@ function renderDecision(run) {
     const approved = run.collaboration.approvalRequired || config.reviewMode === "APPROVAL";
     const own = run.collaboration.submittedBy === config.account;
     const canAnswer = own && config.canSubmit && config.allowReview && !approved;
-    $("decisionHeading").textContent = (canAnswer ? "需要你确认" : "待补答") + " · " + question.taskId;
+    $("decisionHeading").textContent = (canAnswer ? "需要你确认" : "待补答") + " · " + question.taskId
+        + (unanswered.length > 1 ? " · 还有 " + unanswered.length + " 个问题" : "");
     $("decisionText").textContent = question.question;
     $("decisionAnswer").value = "";
     $("decisionAnswer").hidden = $("resumeCollab").hidden = !canAnswer;
     $("stopCollab").hidden = !config.admin && !(own && config.canSubmit);
     $("decisionHint").textContent = approved ? "有审批要求，须终止后另开话题提交完整需求。"
-        : canAnswer ? "Pi 已释放。补答后沿用本轮任务继续，调用模型会消耗额度。" : "等待提交人处理。";
+        : canAnswer ? "Pi 已释放。全部问题答复后继续本轮任务，调用模型会消耗额度。" : "等待提交人处理。";
+    $("resumeCollab").textContent = unanswered.length > 1 ? "保存并回答下一题" : "补答并继续";
     const submit = async stop => {
         const answer = $("decisionAnswer").value.trim();
         if (!stop && !canAnswer) return;

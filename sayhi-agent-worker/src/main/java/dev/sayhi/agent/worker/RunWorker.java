@@ -1,8 +1,10 @@
 package dev.sayhi.agent.worker;
 
 import dev.sayhi.agent.api.AttachmentInfo;
+import dev.sayhi.agent.api.CollabDecision;
 import dev.sayhi.agent.api.DiscussionTurn;
 import dev.sayhi.agent.api.RunDetail;
+import dev.sayhi.agent.worker.StepRecorder.Session;
 import dev.sayhi.agent.worker.runtime.pi.PiRpcClient;
 import dev.sayhi.agent.worker.workspace.WorkspaceProvider;
 import java.io.IOException;
@@ -45,23 +47,32 @@ public class RunWorker {
         return Optional.of(reply.answer());
     }
 
-    /**
-     * 协作步骤。只注册协作提议工具，不注册 ask_peer；本次步骤唯一一次结构化决定交回 Hub，
-     * 由 Hub 在同一事务内校验并决定任务、问题和运行状态。
-     */
-    public void executeCollabStep(RunDetail run, int number, String role, String model, String prompt,
-                                  List<AttachmentInfo> attachments, String taskId)
-            throws InterruptedException, IOException {
-        String id = run.runId();
+    public record CollabStep(int number, String taskId, String role, String model, String prompt, List<String> paths) {}
+    public record CollabCall(CollabStep step, Session session) {}
+    public record CollabResult(CollabCall call, String answer, long sessionTokens, CollabDecision decision, String failure) {}
+
+    public CollabStep prepareCollabStep(RunDetail run, int number, String role, String model, String prompt,
+                                        List<AttachmentInfo> attachments, String taskId) {
         var input = prepare(run, prompt, attachments, number == 1);
-        var session = recorder.startStep(run, number, role, input.prompt(), null).orElseThrow();
-        log.info("协作任务 {} 第 {} 步 {}，历史消息 {} 条", id, number, role, session.exchanges());
-        boolean allowDecision = number == 1 || taskId != null;
-        var reply = pi.ask(id, number, role, model, session, input.prompt(), input.paths(), false, allowDecision,
-                progress -> recorder.progress(id, number, progress));
-        recorder.finishCollabStep(run, number, session.id(), reply.answer(), reply.sessionTokens(), taskId,
-                reply.decision());
-        log.info("协作任务 {} 完成 {}，本步 {} token", id, role, reply.sessionTokens() - session.previousTokens());
+        return new CollabStep(number, taskId, role, model, input.prompt(), input.paths());
+    }
+
+    /** 只执行已领取的步骤。模型进度按步骤实时入账，协作决定由 Hub 按完成顺序接收。 */
+    public CollabResult executeCollabStep(String id, CollabCall call) throws InterruptedException {
+        var step = call.step();
+        var session = call.session();
+        log.info("协作任务 {} 第 {} 步 {}，历史消息 {} 条", id, step.number(), step.role(), session.exchanges());
+        try {
+            boolean allowDecision = step.number() == 1 || step.taskId() != null;
+            var reply = pi.ask(id, step.number(), step.role(), step.model(), session, step.prompt(), step.paths(),
+                    false, allowDecision, progress -> recorder.progress(id, step.number(), progress));
+            return new CollabResult(call, reply.answer(), reply.sessionTokens(), reply.decision(), null);
+        } catch (WorkerException e) {
+            return new CollabResult(call, null, 0, null, e.getMessage());
+        } catch (IOException | RuntimeException e) {
+            log.error("协作任务 {} 第 {} 步异常 {}", id, step.number(), e.getClass().getName());
+            return new CollabResult(call, null, 0, null, "Pi 执行或记录失败，请查看 Hub 日志");
+        }
     }
 
     private record Input(String prompt, List<String> paths) {}

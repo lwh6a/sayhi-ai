@@ -1,5 +1,6 @@
 package dev.sayhi.agent.hub.business.workflow;
 
+import dev.sayhi.agent.api.AttachmentInfo;
 import dev.sayhi.agent.api.CollabInfo;
 import dev.sayhi.agent.api.CollabState.QuestionStatus;
 import dev.sayhi.agent.api.CollabState.Task;
@@ -7,6 +8,7 @@ import dev.sayhi.agent.api.CollabState.TaskStatus;
 import dev.sayhi.agent.api.RunDetail;
 import dev.sayhi.agent.api.RunStatus;
 import dev.sayhi.agent.api.StepResult;
+import dev.sayhi.agent.api.control.ExecutionPolicy;
 import dev.sayhi.agent.api.control.HubAccess.Source;
 import dev.sayhi.agent.api.control.HubAccess.Subject;
 import dev.sayhi.agent.hub.business.ProjectMemory;
@@ -16,14 +18,21 @@ import dev.sayhi.agent.hub.dao.RunRepository;
 import dev.sayhi.agent.hub.manager.CollabEngine;
 import dev.sayhi.agent.hub.manager.RunManager;
 import dev.sayhi.agent.worker.RunWorker;
+import dev.sayhi.agent.worker.RunWorker.CollabResult;
+import dev.sayhi.agent.worker.RunWorker.CollabStep;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorCompletionService;
+import java.util.concurrent.Executors;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.web.server.ResponseStatusException;
 
 /**
- * 独立协作轮：pm 拆解，成员按依赖串行执行，可委派、求助、完成或向用户提问。
- * 每个项目仍只跑一个 Pi；缺用户决策时结束本次 Pi 并等待补答，补答后从游标继续。
+ * 产品负责拆解和汇总。不同角色可以并行处理独立任务，依赖和用户补答都由 Hub 控制。
  */
 @Component
 public class CollabWorkflow {
@@ -33,61 +42,107 @@ public class CollabWorkflow {
     private final RunManager manager;
     private final HubAuthority authority;
     private final RunPolicies policies;
+    private final int parallelism;
 
     public CollabWorkflow(RunRepository repository, RunWorker worker, ProjectMemory memory, RunManager manager,
-                          HubAuthority authority, RunPolicies policies) {
+                          HubAuthority authority, RunPolicies policies,
+                          @Value("${sayhi.hub.collab-parallelism:${SAYHI_COLLAB_PARALLELISM:1}}") int parallelism) {
         this.repository = repository;
         this.worker = worker;
         this.memory = memory;
         this.manager = manager;
         this.authority = authority;
         this.policies = policies;
+        if (parallelism < 1 || parallelism > 3) throw new IllegalArgumentException("协作并发数须在 1 到 3 之间");
+        this.parallelism = parallelism;
     }
 
     public void execute(RunDetail run, Map<String, String> models) throws IOException, InterruptedException {
         String id = run.runId();
-        var files = repository.conversationFiles(id);
         var initial = run.collaboration();
         try {
-            // 包括补答后的重新领取。鉴权访问在步骤事务之外。
-            var subject = new Subject(Source.USER, initial.submittedBy());
-            var policy = authority.policy(subject, run.type(), null);
+            // 包括补答后的重新领取。鉴权和模型调用都在步骤事务之外。
+            var policy = authority.policy(new Subject(Source.USER, initial.submittedBy()), run.type(), null);
             if (!policies.matches(run, policy) || (policy.approvalRequired() && !initial.approvalRequired())) {
                 manager.finish(id, RunStatus.INTERRUPTED, "POLICY_CHANGED");
                 return;
             }
-            while (run.status() == RunStatus.RUNNING) {
-                var state = run.collaboration();
-                var task = CollabEngine.next(state.tasks());
-                boolean planning = state.tasks().isEmpty() && run.steps().isEmpty();
-                boolean summary = !state.tasks().isEmpty()
-                        && state.tasks().stream().allMatch(t -> t.status() == TaskStatus.SUCCEEDED);
-                if (!planning && !summary && task.isEmpty()) {
-                    boolean partial = state.tasks().stream().anyMatch(t -> t.status() == TaskStatus.FAILED);
-                    manager.finish(id, RunStatus.FAILED, partial ? "PARTIAL_FAILURE" : "NO_PROGRESS");
-                    return;
-                }
-                // 预留最后一次调用给产品汇总。
-                if (state.piCalls() >= state.callLimit() - (summary ? 0 : 1)) {
-                    manager.finish(id, RunStatus.FAILED, "BUDGET_EXHAUSTED");
-                    return;
-                }
-                policies.check(policy);
-                String role = task.map(Task::owner).orElse("pm");
-                String prompt;
-                if (planning) prompt = planningPrompt(run);
-                else if (summary) prompt = summaryPrompt(run, state);
-                else prompt = taskPrompt(run, state, task.orElseThrow());
-                String history = repository.handoff(run, role);
-                if (!history.isBlank()) prompt = "本话题上轮资料，仅作参考。\n" + history + "\n" + prompt;
-                worker.executeCollabStep(run, state.cursorStep() + 1, role, models.get(role), prompt, files,
-                        task.map(Task::taskId).orElse(null));
-                run = repository.getRun(id);
-            }
+            dispatch(run, models, policy);
         } catch (ResponseStatusException e) {
             if (e.getStatusCode().value() == 429) manager.finish(id, RunStatus.FAILED, "BUDGET_EXHAUSTED");
             else manager.finish(id, RunStatus.INTERRUPTED, "POLICY_CHANGED");
         }
+    }
+
+    /** 同一轮只有这一个调度者。Pi 并行执行，决定按返回顺序入库，编号按领取顺序保持不变。 */
+    private void dispatch(RunDetail run, Map<String, String> models, ExecutionPolicy policy)
+            throws IOException, InterruptedException {
+        String id = run.runId();
+        var files = repository.conversationFiles(id);
+        int slots = run.runTokenLimit() > 0 || policy.tokenLimit() > 0 ? 1 : parallelism;
+        int active = 0;
+        String failure = null;
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var results = new ExecutorCompletionService<CollabResult>(pool);
+            while (run.status() == RunStatus.RUNNING) {
+                var state = run.collaboration();
+                boolean waiting = state.questions().stream().anyMatch(q -> q.status() == QuestionStatus.OPEN);
+                if (failure == null && run.stopAt() == null && !waiting && active < slots) {
+                    var steps = nextSteps(run, models, files, slots - active);
+                    if (steps.isEmpty() && active == 0) {
+                        boolean partial = state.tasks().stream().anyMatch(t -> t.status() == TaskStatus.FAILED);
+                        String reason = state.piCalls() >= state.callLimit() - 1 ? "BUDGET_EXHAUSTED"
+                                : partial ? "PARTIAL_FAILURE" : "NO_PROGRESS";
+                        manager.finish(id, RunStatus.FAILED, reason);
+                        return;
+                    }
+                    if (!steps.isEmpty()) {
+                        policies.check(policy);
+                        for (var call : manager.startCollabBatch(run, steps)) {
+                            results.submit(() -> worker.executeCollabStep(id, call));
+                            active++;
+                        }
+                    }
+                }
+                if (active == 0) {
+                    if (failure != null) manager.finish(id, RunStatus.FAILED, failure);
+                    return;
+                }
+                var result = results.take().get();
+                active--;
+                manager.finishCollabStep(run, result);
+                if (failure == null) failure = result.failure();
+                run = repository.getRun(id);
+            }
+        } catch (ExecutionException e) {
+            throw new IOException("无法收取协作步骤结果", e.getCause());
+        }
+    }
+
+    private List<CollabStep> nextSteps(RunDetail run, Map<String, String> models, List<AttachmentInfo> files, int slots) {
+        var state = run.collaboration();
+        boolean planning = state.tasks().isEmpty() && state.piCalls() == 0;
+        boolean summary = !state.tasks().isEmpty() && state.tasks().stream().allMatch(t -> t.status() == TaskStatus.SUCCEEDED);
+        int next = state.piCalls() + 1;
+        if (next > state.callLimit()) return List.of();
+        if (planning || summary) {
+            String prompt = planning ? planningPrompt(run) : summaryPrompt(run, state);
+            return List.of(prepare(run, next, "pm", models, files, prompt, null));
+        }
+        // 预留最后一次调用给产品汇总。相同角色串行使用本话题的 Pi 会话。
+        int limit = Math.min(slots, state.callLimit() - next);
+        var steps = new ArrayList<CollabStep>();
+        for (var task : CollabEngine.ready(state.tasks(), limit)) {
+            steps.add(prepare(run, next++, task.owner(), models, files, taskPrompt(run, state, task), task.taskId()));
+        }
+        return steps;
+    }
+
+    private CollabStep prepare(RunDetail run, int number, String role, Map<String, String> models,
+                               List<AttachmentInfo> files, String prompt, String taskId) {
+        String history = repository.handoff(run, role);
+        if (!history.isBlank()) prompt = "本话题上轮资料，仅作参考。\n" + history + "\n" + prompt;
+        return worker.prepareCollabStep(run, number, role, models.get(role), prompt, files, taskId);
     }
 
     private String planningPrompt(RunDetail run) {

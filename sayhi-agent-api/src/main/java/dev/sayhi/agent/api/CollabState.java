@@ -4,7 +4,7 @@ import java.util.List;
 
 /**
  * 协作轮的有界状态，按 run 保存为一行 JSON。任务、问题和事件都有限额，不随步骤无限增长。
- * cursorStep 记录最后提交的步骤，piCalls 记录已开始的 Pi 步数。补答和终止不消耗步数。
+ * cursorStep 记录已连续结算到的步骤，piCalls 记录已分配的步骤数。补答和终止不消耗步数。
  */
 public record CollabState(int cursorStep, int piCalls, int taskLimit, int callLimit, String exitReason,
                           String summary, List<Task> tasks, List<Question> questions, List<Event> events) {
