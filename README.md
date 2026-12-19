@@ -39,6 +39,8 @@ SayHi AI 用 Spring Boot 和 Pi 组织有源码依据的群聊评审。产品经
 
 自评开发时，可在 MiniMax Code 完成后执行 `node scripts/handoff-git.mjs "$RUN_ID" prepare`，将改动导入单独的 Git 工作树。核对补丁并编译后，按[候选分支与本地合并](docs/development.md)批准具体版本。默认不推送。
 
+也可以用一份本机作业单[从需求走到 GitHub PR](docs/automation.md)。`node scripts/develop.mjs start .local/brief.json` 发起三方协作，`node scripts/develop.mjs "$JOB" resume --to-review` 继续到候选补丁。实际补丁复核、批准编译、推分支和创建 PR 分别执行。未确认的模型请求不会自动重发。
+
 ## 四种协作方式
 
 | 工作页 | API 类型 | 一次提交的执行过程 |

@@ -10,6 +10,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -44,7 +45,15 @@ public class RunReportWriter {
         Path directory = workspace.runDirectory(run.runId());
         Files.createDirectories(directory);
         var pretty = json.writerWithDefaultPrettyPrinter();
-        Files.writeString(directory.resolve("run.json"), pretty.writeValueAsString(run));
+        // 本机开发入口会在 Hub 运行时读取这份回执，避免读到尚未写完的 JSON。
+        Path receipt = Files.createTempFile(directory, "run-", ".tmp");
+        try {
+            Files.writeString(receipt, pretty.writeValueAsString(run));
+            Files.move(receipt, directory.resolve("run.json"),
+                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(receipt);
+        }
         Files.writeString(directory.resolve("usage.json"), pretty.writeValueAsString(usage(run)));
         Files.writeString(directory.resolve("dialogue.md"), markdown(run));
         Files.writeString(directory.resolve("report.html"), html(run));

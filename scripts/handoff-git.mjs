@@ -4,14 +4,14 @@ import {existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSyn
 import {dirname, join, relative, resolve, sep} from "node:path";
 import {fileURLToPath} from "node:url";
 import {dataRoot, digest, UUID} from "./handoff-evidence.mjs";
-import {folder, localText, read, stop, verifyHandoff} from "./handoff-chain.mjs";
+import {allowedRun, folder, localText, read, stop, verifyHandoff} from "./handoff-chain.mjs";
 import {saveExclusive, unlockRun, withRunLock} from "./handoff-guard.mjs";
-import {editableSource, inspectSnapshots} from "./handoff-snapshot.mjs";
+import {editableSource, inspectSnapshots, reviewFiles} from "./handoff-snapshot.mjs";
 
 process.umask(0o077);
 const [id, action, key, message] = process.argv.slice(2);
 const repo = realpathSync(join(dirname(fileURLToPath(import.meta.url)), ".."));
-const usage = "用法 node scripts/handoff-git.mjs <runId> prepare|review|status|approve|merge [摘要] [提交标题]";
+const usage = "用法 node scripts/handoff-git.mjs <runId> check|prepare|review|status|approve|verify|merge [摘要] [提交标题]";
 const branch = "handoff/" + id;
 const lines = text => text.split("\0").filter(Boolean);
 const hash = value => digest(JSON.stringify(value));
@@ -157,6 +157,7 @@ function reviewTree(base, tree) {
 }
 
 function review(base) {
+    verifyBase(base);
     if (head(worktree) !== base.base) stop("候选分支已有提交，请核对 status");
     const paths = new Set([
         ...lines(git(worktree, "diff", "--name-only", "-z", "--no-renames", base.base)),
@@ -221,9 +222,14 @@ function approve(base, reviewId) {
     return approved;
 }
 
-function merge(base, reviewId) {
+function verifyApproved(base, reviewId) {
     const approved = checkedCommit(base, reviewId);
     if (hash(read(join(directory, "approved.json"))) !== hash(approved)) stop("缺少此候选的有效批准");
+    return approved;
+}
+
+function merge(base, reviewId) {
+    const approved = verifyApproved(base, reviewId);
     if (head(repo) !== approved.commit) {
         verifyBase(base);
         git(repo, "merge", "--ff-only", "--no-overwrite-ignore", approved.commit);
@@ -246,12 +252,20 @@ function status() {
 }
 
 async function main() {
-    if (!UUID.test(id) || !["prepare", "status", "review", "approve", "merge", "--unlock"].includes(action)) stop(usage);
+    if (!UUID.test(id) || !["check", "prepare", "status", "review", "approve", "verify", "merge", "--unlock"].includes(action)) stop(usage);
     if (process.env.GIT_DIR || process.env.GIT_WORK_TREE || process.env.GIT_INDEX_FILE) stop("请从普通 Git 工作区执行");
     if (git(repo, "rev-parse", "--show-toplevel").trim() !== repo) stop("请使用自评仓库根目录中的脚本");
-    if (["merge", "approve"].includes(action) ? !/^[0-9a-f]{64}$/.test(key) : action !== "--unlock" && key) stop(usage);
+    if (["merge", "approve", "verify"].includes(action) ? !/^[0-9a-f]{64}$/.test(key) : action !== "--unlock" && key) stop(usage);
     if (process.argv.length > (action === "approve" ? 6 : 5)) stop(usage);
     data = dataRoot();
+    if (action === "check") {
+        const run = allowedRun(data, id);
+        const planning = join(data, "handoff", id, "planning");
+        const files = reviewFiles(data, existsSync(planning) ? planning : null, run);
+        const base = head(repo);
+        checkBase(base, files, []);
+        return {base, paths:[...files.keys()]};
+    }
     directory = join(data, "git", id);
     worktree = join(directory, "worktree");
     if (action === "prepare") {
@@ -273,6 +287,10 @@ async function main() {
         const base = loadBase();
         if (action === "review") return review(base);
         if (action === "approve") return approve(base, key);
+        if (action === "verify") {
+            verifyBase(base);
+            return verifyApproved(base, key);
+        }
         return merge(base, key);
     });
 }

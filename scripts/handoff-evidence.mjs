@@ -46,3 +46,27 @@ export function sameAttempt(id, stage, result, start) {
         && ref?.runId === id && ref.stage === stage && ref.attemptId === start.attemptId
         && validText(start.inputSha) && ref.inputSha === start.inputSha;
 }
+
+// 阶段用量只做整数核对，不读文件：缺字段、负数、非安全整数或前后矛盾一律返回 null，由调用方按未知冻结。
+const tokenCount = value => (Number.isSafeInteger(value) && value >= 0 ? value : null);
+
+function tokenSum(values) {
+    const parts = values.map(tokenCount);
+    if (parts.includes(null)) return null;
+    const total = parts.reduce((sum, part) => sum + part, 0);
+    return Number.isSafeInteger(total) ? total : null;
+}
+
+export function stageTokens(stage, result) {
+    const usage = result?.usage;
+    if (!usage || typeof usage !== "object") return null;
+    if (stage === "kun") return tokenCount(usage.total_tokens);
+    if (stage === "claude") {
+        return tokenSum([usage.input_tokens, usage.output_tokens,
+            usage.cache_read_input_tokens, usage.cache_creation_input_tokens]);
+    }
+    if (stage !== "minimax" || result.usageIncomplete !== false || result.usageTotalIncludesCacheRead !== true) return null;
+    const total = tokenSum([usage.inputTokens, usage.outputTokens, usage.cacheReadTokens,
+        usage.cacheWriteTokens === undefined ? 0 : usage.cacheWriteTokens]);
+    return total !== null && tokenCount(usage.totalTokens) === total ? total : null;
+}

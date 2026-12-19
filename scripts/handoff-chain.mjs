@@ -112,7 +112,7 @@ export function requireHistory(out, name) {
 }
 
 /** 比对真实调用和交接正文，防止不同轮次或人工改写的产物混入候选。 */
-export function verifyHandoff(data, id) {
+export function verifyHandoff(data, id, through = "minimax") {
     const run = allowedRun(data, id);
     const out = folder(join(folder(join(data, "handoff")), id));
     folder(join(out, "records"));
@@ -128,6 +128,7 @@ export function verifyHandoff(data, id) {
         if (!expected.every(text => input.includes(text))) stop(name + " 输入缺少前序材料");
         receipts.push(digest(localText(files.result)));
         expected.push(body);
+        if (name === through) break;
     }
     return {run, out, evidenceSha:digest(JSON.stringify({id, discussion:digest(task), receipts}))};
 }

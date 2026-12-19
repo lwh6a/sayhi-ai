@@ -63,15 +63,31 @@ function fingerprint(files, prefix, keep) {
     return lines ? digest(lines) : null;
 }
 
-export function inspectSnapshots(planning, implementation, run) {
-    const paths = new Map();
-    const before = scan(planning, "规划副本", paths);
-    const after = scan(implementation, "实施副本", paths);
+function verifyFiles(before, run) {
     const code = fingerprint(before, "", path => !path.startsWith(DEFINITIONS));
     const agents = fingerprint(before, DEFINITIONS, path => path.startsWith(DEFINITIONS));
     if (!code || !agents || code !== run?.codeSha || agents !== run?.agentSha) {
         throw new Error("规划副本的双快照指纹与交接记录不一致，拒绝导入");
     }
+    return before;
+}
+
+// 第一次交接前核对 Hub 的两个来源目录，后续逐阶段核对真实规划副本。
+export function reviewFiles(data, planning, run) {
+    const names = new Map();
+    if (planning) return verifyFiles(scan(planning, "规划副本", names), run);
+    if (![run.codeSha, run.agentSha].every(sha => /^[a-f0-9]{64}$/.test(sha))) throw new Error("快照指纹无效");
+    const root = join(data, "workspaces");
+    const files = scan(join(root, "source-" + run.codeSha), "源码", names);
+    const agents = scan(join(root, "definitions-" + run.agentSha), "角色资料", new Map());
+    for (const [path, content] of agents) files.set(DEFINITIONS + path, content);
+    return verifyFiles(files, run);
+}
+
+export function inspectSnapshots(planning, implementation, run) {
+    const paths = new Map();
+    const before = verifyFiles(scan(planning, "规划副本", paths), run);
+    const after = scan(implementation, "实施副本", paths);
     const changes = [];
     for (const path of [...new Set([...before.keys(), ...after.keys()])].sort()) {
         const a = before.get(path);

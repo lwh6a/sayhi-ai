@@ -1,5 +1,5 @@
 // 仅在开发者本机显式执行。查看记录请使用不调用客户端的 handoff-report.mjs。
-import {spawnSync} from "node:child_process";
+import {invokeCli} from "./handoff-client.mjs";
 import {randomUUID} from "node:crypto";
 import {cpSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync} from "node:fs";
 import {homedir} from "node:os";
@@ -80,38 +80,6 @@ async function kun(path, body) {
     });
     if (!response.ok) throw new Error("Kun 请求失败，HTTP " + response.status);
     return response.json();
-}
-
-function invokeCli(stage, source, input) {
-    const claude = stage === "claude";
-    const local = join(homedir(), claude ? ".local/bin/claude" : ".minimax-code/bin/mcode");
-    const cmd = existsSync(local) ? local : claude ? "claude" : "mcode";
-    const flags = claude
-        ? ["-p", "--tools", "", "--strict-mcp-config", "--no-session-persistence",
-            "--permission-mode", "dontAsk", "--output-format", "json"]
-        : ["exec", "--cwd", source, "--advisor", "off", "--permission", "smart",
-            "--prompt-mode", "coding", "--no-ptc", "--max-steps", "85", "--timeout", "40m",
-            "--output-format", "json", "--input", "-"];
-    const result = spawnSync(cmd, flags, {cwd:source, input, encoding:"utf8", maxBuffer:8 * 1024 * 1024});
-    const execution = {
-        exitCode:result.status, signal:result.signal, errorCode:result.error?.code ?? null,
-        stdoutBytes:Buffer.byteLength(result.stdout ?? ""), stderrBytes:Buffer.byteLength(result.stderr ?? "")
-    };
-    // 即使进程失败也先保留可解析的用量。原始 stdout/stderr 可能包含凭据或内部诊断。
-    let j;
-    try {
-        j = JSON.parse(result.stdout);
-    } catch {
-        return {execution, status:"invalid_output"};
-    }
-    if (!j || typeof j !== "object" || Array.isArray(j)) return {execution, status:"invalid_output"};
-    if (claude) {
-        return {execution, sessionId:j.session_id, status:j.subtype, isError:j.is_error,
-            result:j.is_error === false ? j.result : undefined, usage:j.usage, modelUsage:j.modelUsage};
-    }
-    return {execution, sessionId:j.sessionId, runId:j.runId, status:j.status, output:j.output, model:j.model,
-        usage:j.usage, usageSource:j.usageSource, usageIncomplete:j.usageIncomplete,
-        usageTotalIncludesCacheRead:j.usageTotalIncludesCacheRead};
 }
 
 function startAttempt(files, input) {
