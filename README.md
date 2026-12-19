@@ -46,6 +46,8 @@ SayHi AI 用 Spring Boot 和 Pi 组织有源码依据的群聊评审。产品经
 
 讨论过程中可点 **提前汇总**。三人首轮和已开始的发言会完成，剩余问题列为待确认。最终结论包括推进建议、共识与分歧、实施建议、验收条件和待确认事项。任务失败或中断时保留已完成的发言，页面会标明状态。
 
+提交有误时，原提交人或管理员可在审批或排队阶段点击 **撤回待执行任务**。已中断的任务可以在新话题中打开可编辑草稿，重新选择附件并确认发送。详见[撤回与续办](docs/collaboration.md#撤回与续办)。
+
 ## 在飞书群里讨论
 
 先在飞书创建企业自建应用并开启机器人能力，再运行 `./start.command --feishu`。首次把群 ID 和用户 Open ID 留空，保存长连接订阅、发布应用、拉机器人入群后，使用 `@机器人 /绑定信息` 在本机取得 ID，重启并填入。详见[飞书配置与群指令](docs/feishu.md)。
@@ -140,6 +142,8 @@ RunDetail current = client.getRun(accepted.runId());
 ```
 
 提交后异步执行。运行中可以调用 `client.requestSummary(accepted.runId())` 提前汇总。任务成功后重新读取详情，通过 `current.discussion().conclusion()` 获取结论。
+
+撤回排队或待审批任务时使用 `client.cancel(current)`，传入用户确认时看到的详情。自主协作在等待确认时，可调用 `client.answerQuestion(runId, questionId, answer)` 补答或 `client.terminate(runId, questionId)` 终止。
 
 同一话题追加 PRD 并交给产品经理时，沿用前一轮返回的 `threadId`，给新消息分配独立的 `requestId`。
 

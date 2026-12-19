@@ -1,5 +1,7 @@
 package dev.sayhi.agent.starter;
 
+import dev.sayhi.agent.api.CancelRunRequest;
+import dev.sayhi.agent.api.CollabReceipt;
 import dev.sayhi.agent.api.RunAccepted;
 import dev.sayhi.agent.api.RunDetail;
 import dev.sayhi.agent.api.SubmitRunRequest;
@@ -8,6 +10,7 @@ import dev.sayhi.agent.api.ThreadSummary;
 import dev.sayhi.agent.api.control.HubAccess;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.http.MediaType;
@@ -95,5 +98,24 @@ final class HttpProjectAgentClient implements ProjectAgentClient {
     @Override
     public void requestSummary(String runId) {
         http().post().uri("/api/v1/runs/{id}/summarize", runId).retrieve().toBodilessEntity();
+    }
+
+    @Override
+    public RunAccepted cancel(RunDetail run) {
+        Integer version = run.collaboration() == null ? null : run.collaboration().stateVersion();
+        return http().post().uri("/api/v1/runs/{id}/cancel", run.runId())
+                .body(new CancelRunRequest(run.status(), version)).retrieve().body(RunAccepted.class);
+    }
+
+    @Override
+    public CollabReceipt answerQuestion(String runId, String questionId, String answer) {
+        return http().post().uri("/api/v1/runs/{id}/collab/questions/{question}/answer", runId, questionId)
+                .body(Map.of("answer", answer)).retrieve().body(CollabReceipt.class);
+    }
+
+    @Override
+    public void terminate(String runId, String questionId) {
+        http().post().uri("/api/v1/runs/{id}/collab/terminate", runId)
+                .body(Map.of("questionId", questionId)).retrieve().toBodilessEntity();
     }
 }

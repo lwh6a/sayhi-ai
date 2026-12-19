@@ -192,3 +192,16 @@ article blockquote{color:var(--muted)}
 .taskList p{margin:2px 0;white-space:pre-wrap}
 .discussion details{margin-top:9px;border-top:1px solid var(--line);overflow-wrap:anywhere}
 .discussion details p{margin:5px 0;white-space:pre-wrap}
+#draft{max-width:650px;margin:clamp(12px,7vh,72px) auto 16px;border:1px solid var(--line);border-radius:14px;background:var(--wash);padding:20px;overflow-wrap:anywhere}
+#draft .line{gap:8px 12px}
+#draft h2{flex:1 1 170px}
+#draft button{font-size:13px}
+#draft p{margin:14px 0 5px}
+#draftFiles{margin:12px 0;padding:0;list-style:none;font-size:14px}
+#draftFiles:empty{display:none}
+#draftFiles li{padding:5px 0;border-top:1px solid var(--line)}
+#omitFiles{display:flex;align-items:center;gap:6px;font-size:14px}
+#withoutFiles{accent-color:var(--teal)}
+.actions .resume{color:var(--teal)}
+.actions .withdraw{color:#8a4517}
+.turn .cancelled{background:var(--wash);color:var(--muted);border-radius:8px;padding:8px 12px;font-size:14px;overflow-wrap:anywhere}

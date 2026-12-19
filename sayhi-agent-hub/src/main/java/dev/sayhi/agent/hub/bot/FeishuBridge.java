@@ -258,6 +258,7 @@ public class FeishuBridge {
                 String status = switch (run.status()) {
                     case SUCCEEDED -> "已完成";
                     case REJECTED -> "审批未通过";
+                    case CANCELLED -> "任务已撤回";
                     default -> "未完成，请在 Hub 查看具体原因";
                 };
                 channel.reply(item.message().id(), "done", status + " · 本轮 " + run.usage().getTotal() + " Token");
@@ -289,7 +290,7 @@ public class FeishuBridge {
         var queue = db.query("""
                 SELECT t.* FROM hub_trigger_run t JOIN agent_run r ON r.run_id=t.run_id
                 WHERE r.project_id=? AND r.environment=? AND t.delivery='PENDING' AND t.next_at<=?
-                  AND r.status IN ('SUCCEEDED','FAILED','INTERRUPTED','REJECTED')
+                  AND r.status IN ('SUCCEEDED','FAILED','INTERRUPTED','REJECTED','CANCELLED')
                 ORDER BY t.fired_at LIMIT 1
                 """, (rs,n) -> new Notification(rs.getString("run_id"), rs.getString("routine_name"),
                 rs.getString("trigger_kind"), rs.getString("destination"), rs.getInt("attempts")),
@@ -298,7 +299,8 @@ public class FeishuBridge {
         var item = queue.getFirst();
         var run = runs.getRun(item.id());
         String delivery;
-        if (!item.destination().equals(destination()) || run.status() == RunStatus.REJECTED) {
+        if (!item.destination().equals(destination()) || run.status() == RunStatus.REJECTED
+                || run.status() == RunStatus.CANCELLED) {
             delivery = "STOPPED";
         } else {
             String result = run.status() == RunStatus.SUCCEEDED ? bot.reply(item.id()).text()

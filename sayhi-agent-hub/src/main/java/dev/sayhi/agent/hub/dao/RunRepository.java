@@ -60,7 +60,9 @@ public class RunRepository {
     @Transactional(readOnly = true)
     public RunDetail getRun(String id) {
         var runs = db.query("""
-                SELECT * FROM agent_run WHERE run_id=? AND project_id=? AND environment=?
+                SELECT r.*,p.submitted_by FROM agent_run r
+                LEFT JOIN agent_run_policy p ON p.run_id=r.run_id
+                WHERE r.run_id=? AND r.project_id=? AND r.environment=?
                 """, (rs, n) -> detail(rs), id, settings.projectId(), settings.environment());
         if (runs.isEmpty()) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "任务不存在");
@@ -85,7 +87,8 @@ public class RunRepository {
                 time(rs, "finished_at"), rs.getString("failure"), steps, total,
                 db.query("SELECT * FROM agent_attachment WHERE run_id=? ORDER BY file_no", this::attachment, id),
                 type == RunType.DISCUSS ? discussion(id, steps) : null,
-                type == RunType.COLLAB ? collab(id) : null);
+                type == RunType.COLLAB ? collab(id) : null,
+                rs.getString("submitted_by"));
     }
 
     /** 协作状态按 run 一行保存，读取时直接反序列化；非协作轮没有这一行。 */
@@ -111,14 +114,14 @@ public class RunRepository {
                 rs.getLong("size_bytes"), rs.getInt("char_count"));
     }
 
-    /** 排在当前消息之后的文件即便已入队，也不能提前交给模型。 */
+    /** 排在当前消息之后的文件即便已入队，也不能提前交给模型；已撤回的轮次不再进入后续模型输入。 */
     public List<AttachmentInfo> conversationFiles(String runId) {
         return db.query("""
                 SELECT a.* FROM agent_attachment a
                 JOIN agent_run r ON r.run_id=a.run_id
                 JOIN agent_run current_run ON current_run.thread_id=r.thread_id
                 WHERE current_run.run_id=? AND current_run.project_id=? AND current_run.environment=?
-                  AND r.status NOT IN ('PENDING_APPROVAL','REJECTED')
+                  AND r.status NOT IN ('PENDING_APPROVAL','REJECTED','CANCELLED')
                   AND r.seq<=current_run.seq AND r.code_sha=current_run.code_sha
                   AND r.agent_sha=current_run.agent_sha AND r.config_hash=current_run.config_hash
                 ORDER BY r.seq, a.file_no
@@ -181,6 +184,7 @@ public class RunRepository {
                 LEFT JOIN agent_discussion_turn t ON t.run_id=s.run_id AND t.step_no=s.step_no
                 WHERE r.thread_id=? AND r.seq < (SELECT seq FROM agent_run WHERE run_id=?)
                   AND r.code_sha=? AND r.agent_sha=? AND r.config_hash=?
+                  AND r.status<>'CANCELLED'
                   AND s.role_name<>? AND s.status='SUCCEEDED'
                 ORDER BY r.seq DESC,s.step_no DESC LIMIT 8
                 """, (rs, n) -> {

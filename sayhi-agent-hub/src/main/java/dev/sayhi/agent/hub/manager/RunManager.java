@@ -3,6 +3,7 @@ package dev.sayhi.agent.hub.manager;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.sayhi.agent.api.CollabDecision;
+import dev.sayhi.agent.api.CollabReceipt;
 import dev.sayhi.agent.api.CollabState;
 import dev.sayhi.agent.api.CollabState.QuestionStatus;
 import dev.sayhi.agent.api.DiscussionTurn;
@@ -58,9 +59,6 @@ public class RunManager implements StepRecorder {
         this.policies = policies;
         this.json = json;
     }
-
-    /** 补答受理结果。同内容重试返回原受理回执，不会重新入队。 */
-    public record CollabReceipt(String questionId, String receipt, RunStatus status) {}
 
     public RunAccepted submit(SubmitRunRequest request, String hash, List<Document> files, ExecutionPolicy policy,
                               Trigger trigger) {
@@ -351,7 +349,7 @@ public class RunManager implements StepRecorder {
             if (!answer.equals(question.answer())) {
                 throw new ResponseStatusException(HttpStatus.CONFLICT, "该问题已用其他内容回答");
             }
-            return new CollabReceipt(questionId, question.receipt(), RunStatus.QUEUED);
+            return new CollabReceipt(questionId, question.receipt(), run.status());
         }
         if (run.status() != RunStatus.WAITING_USER || question.status() != QuestionStatus.OPEN) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "当前不在等待补答状态");
@@ -388,6 +386,54 @@ public class RunManager implements StepRecorder {
         long now = System.currentTimeMillis();
         var cancelled = CollabEngine.terminate(locked.state(), user.account(), now);
         closeCollab(id, locked, cancelled, RunStatus.CANCELLED, "用户终止了等待中的协作轮", now);
+        stopFollowUp(id, now);
+    }
+
+    /** 与领取保持相同加锁顺序。协作轮还需核对版本，防止误撤回补答后重新排队的任务。 */
+    public RunAccepted cancel(String id, RunStatus expected, Integer expectedVersion, Identity user) {
+        if (expected != RunStatus.PENDING_APPROVAL && expected != RunStatus.QUEUED) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "只能撤回待审批或排队中的任务");
+        }
+        RunDetail run = repository.getRun(id);
+        if (!user.admin() && !(user.canSubmit() && user.account().equals(run.submittedBy()))) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "只有原提交人和管理员可以撤回");
+        }
+        if (run.status() != expected) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "任务状态已变化，请刷新后重试");
+        }
+        boolean collab = run.type() == RunType.COLLAB;
+        if (collab && expectedVersion == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "撤回协作轮需要提供页面所见的协作版本");
+        }
+        lockThread(run.threadId());
+        long now = System.currentTimeMillis();
+        String reason = "用户 " + user.account() + " 撤回了待执行的任务（原状态 " + expected.name() + "）";
+        int changed = db.update("""
+                UPDATE agent_run SET status='CANCELLED',failure=?,finished_at=? WHERE run_id=? AND status=?
+                """, reason, now, id, expected.name());
+        if (changed != 1) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "任务状态已变化，请刷新后重试");
+        }
+        if (collab) {
+            var locked = lockCollab(id);
+            if (locked.version() != expectedVersion) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "协作状态已变化，请刷新后重试");
+            }
+            saveState(id, CollabEngine.conclude(locked.state(), "USER_CANCELLED", null, now), locked.version() + 1, now);
+            db.update("UPDATE agent_collab SET frozen_at=NULL WHERE run_id=?", id);
+        }
+        stopFollowUp(id, now);
+        db.update("UPDATE agent_thread SET updated_at=? WHERE thread_id=?", now, run.threadId());
+        return accepted(id, run.threadId(), RunStatus.CANCELLED);
+    }
+
+    private void stopFollowUp(String id, long now) {
+        // 停用该轮碰过的会话，避免已撤回内容经 Pi 会话历史进入后续轮次。
+        db.update("""
+                UPDATE agent_session SET active=FALSE,updated_at=? WHERE session_id IN
+                (SELECT session_id FROM agent_step WHERE run_id=?)
+                """, now, id);
+        db.update("UPDATE hub_trigger_run SET delivery='STOPPED' WHERE run_id=? AND delivery='PENDING'", id);
     }
 
     private void closeCollab(String id, Locked locked, CollabState result, RunStatus status, String reason, long now) {

@@ -1,5 +1,7 @@
 package dev.sayhi.agent.hub.controller;
 
+import dev.sayhi.agent.api.CancelRunRequest;
+import dev.sayhi.agent.api.CollabReceipt;
 import dev.sayhi.agent.api.RunAccepted;
 import dev.sayhi.agent.api.RunDetail;
 import dev.sayhi.agent.api.RunStatus;
@@ -175,8 +177,8 @@ public class RunController {
 
     /** 补答按 runId + questionId 定位。鉴权沿用审批入口，并复核当前策略是否仍免审批。 */
     @PostMapping("/runs/{id}/collab/questions/{questionId}/answer")
-    public RunManager.CollabReceipt answer(@PathVariable String id, @PathVariable String questionId,
-                                           @RequestBody CollabAnswerRequest request) {
+    public CollabReceipt answer(@PathVariable String id, @PathVariable String questionId,
+                                @RequestBody CollabAnswerRequest request) {
         var run = repository.getRun(id);
         if (run.type() != RunType.COLLAB) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "该任务不是协作轮");
@@ -187,7 +189,7 @@ public class RunController {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请填写 1 到 4000 字的脱敏答复");
         }
         var receipt = manager.answerQuestion(id, questionId, text, policy);
-        if (receipt.status() == RunStatus.INTERRUPTED) {
+        if (receipt.status() == RunStatus.INTERRUPTED && receipt.receipt() == null) {
             reports.publish(repository.getRun(id));
             throw new ResponseStatusException(HttpStatus.CONFLICT, "项目、角色或模型策略已变化，协作已停止，请重新提交");
         }
@@ -203,6 +205,16 @@ public class RunController {
         }
         manager.terminate(id, request.questionId(), authority.current());
         reports.publish(repository.getRun(id));
+    }
+
+    @PostMapping("/runs/{id}/cancel")
+    public RunAccepted cancel(@PathVariable String id, @RequestBody CancelRunRequest request) {
+        var result = manager.cancel(id, request.expectedStatus(), request.expectedVersion(), authority.current());
+        var run = repository.getRun(id);
+        if (!run.steps().isEmpty()) {
+            reports.publish(run);
+        }
+        return result;
     }
 
     @PostMapping("/runs/titles")

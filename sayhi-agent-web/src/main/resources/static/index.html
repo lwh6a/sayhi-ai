@@ -41,6 +41,17 @@
             <p id="introText">上传 PRD 或直接输入问题。产品、后端和 QA 会在这里交换意见、互相提问，最后由产品经理汇总评审结论。</p>
             <button id="sample" type="button">填入「只看收藏」示例</button>
         </div>
+        <section id="draft" aria-labelledby="draftTitle" hidden>
+            <div class="line">
+                <h2 id="draftTitle">新话题草稿</h2>
+                <a id="draftSource" target="_blank" rel="noopener">查看原任务 ↗</a>
+                <button type="button" id="discardDraft">清空草稿</button>
+            </div>
+            <p>已复制原需求和评审方式。原会话、协作任务和附件留在旧话题，发送时按当前项目版本和审批规则处理。</p>
+            <small id="draftId"></small>
+            <ul id="draftFiles" aria-label="未带入的原始附件"></ul>
+            <label id="omitFiles" hidden><input id="withoutFiles" type="checkbox"> 我确认不带附件提交</label>
+        </section>
         <button id="older" type="button" hidden>查看更早的对话</button>
         <div id="history" aria-label="对话记录"></div>
     </section>

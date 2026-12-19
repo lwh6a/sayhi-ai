@@ -8,4 +8,4 @@ public record RunDetail(String runId, String threadId, String requestId, RunType
                         String codeSha, String agentSha, String configHash, String piVersion,
                         Instant createdAt, Instant startedAt, Instant finishedAt, String error,
                         List<StepResult> steps, TokenUsage usage, List<AttachmentInfo> attachments,
-                        DiscussionInfo discussion, CollabInfo collaboration) {}
+                        DiscussionInfo discussion, CollabInfo collaboration, String submittedBy) {}

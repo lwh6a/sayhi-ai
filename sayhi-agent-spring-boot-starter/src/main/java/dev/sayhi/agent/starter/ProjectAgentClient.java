@@ -1,5 +1,6 @@
 package dev.sayhi.agent.starter;
 
+import dev.sayhi.agent.api.CollabReceipt;
 import dev.sayhi.agent.api.RunAccepted;
 import dev.sayhi.agent.api.RunDetail;
 import dev.sayhi.agent.api.SubmitRunRequest;
@@ -26,4 +27,11 @@ public interface ProjectAgentClient {
     String getReport(String runId);
 
     void requestSummary(String runId);
+
+    /** 按读取详情时的状态撤回任务。若已获批、已领取或协作版本改变，服务端返回冲突。 */
+    RunAccepted cancel(RunDetail run);
+
+    CollabReceipt answerQuestion(String runId, String questionId, String answer);
+
+    void terminate(String runId, String questionId);
 }

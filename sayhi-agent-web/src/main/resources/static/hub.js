@@ -13,6 +13,7 @@ const pageSize = 15;
 const completed = new Map();
 let threadId = "", refreshTimer, page = 0, visible = pageSize;
 let files = [], pending = null, sending = false;
+let resumeDraft = null;
 let canSend = true;
 let config;
 let listedThreads = [];
@@ -37,7 +38,11 @@ async function api(path, data, method = "GET") {
     if (response.status === 413) throw new Error("文件过大，单个文件不超过 10 MB，合计不超过 20 MB");
     if (response.ok && response.headers.get("Content-Type")?.startsWith("text/plain")) return response.text();
     const result = await response.json();
-    if (!response.ok) throw new Error(result.detail || result.message || "请求失败，请检查 Hub");
+    if (!response.ok) {
+        const failure = new Error(result.detail || result.message || "请求失败，请检查 Hub");
+        failure.status = response.status;
+        throw failure;
+    }
     return result;
 }
 
@@ -193,15 +198,32 @@ function renderRun(run, open) {
     if (run.discussion) renderDiscussion(turn, run);
     if (run.collaboration) renderCollaboration(turn, run, open);
     for (const step of run.steps) renderStep(turn, step, run, open);
-    if (run.error) append(turn, "p", run.error, "bad");
+    const cancelled = run.status === "CANCELLED";
+    if (run.error) append(turn, "p", run.error, cancelled ? "cancelled" : "bad");
     const footer = append(turn, "div", undefined, "line actions");
     if (run.status !== "SUCCEEDED") {
-        const status = append(footer, "span", states[run.status], active(run.status) ? "active" : "bad");
+        const withdrawn = cancelled && run.collaboration?.exitReason !== "USER_TERMINATED";
+        const status = append(footer, "span", withdrawn ? "已撤回" : states[run.status],
+            cancelled ? "cancelled" : active(run.status) ? "active" : "bad");
         status.setAttribute("role", "status");
     }
     if (run.status === "PENDING_APPROVAL") {
         append(footer, "small", "通过后才会调用模型，审批前暂停追问");
         if (projectPath) append(footer, "a", "查看审批").href = "/#approvals";
+    }
+    if (["PENDING_APPROVAL", "QUEUED"].includes(run.status)
+            && (config.admin || (config.canSubmit && config.account === run.submittedBy))) {
+        const button = append(footer, "button", "撤回待执行任务", "withdraw");
+        button.onclick = () => withdrawRun(run, button);
+    }
+    if (run.status === "INTERRUPTED" && canSend) {
+        const mode = run.type === "ASK" ? run.role : run.type;
+        if ([...$("mode").options].some(option => option.value === mode)) {
+            const button = append(footer, "button", "在新话题续办", "resume");
+            button.onclick = () => prepareDraft(run, mode);
+        } else {
+            append(footer, "small", "原评审方式已停用，请新建话题并选择其他方式");
+        }
     }
     let stats = "本轮 " + num(run.usage.total) + " token";
     if (run.steps.some(s => s.status !== "SUCCEEDED")) stats += " · 仅含已记录用量";
@@ -304,9 +326,11 @@ async function load() {
         $("history").replaceChildren();
     }
     threadId = next;
+    if (threadId) resumeDraft = null;
+    $("draft").hidden = !resumeDraft;
     renderThreads(threads);
     $("sessions").replaceChildren();
-    $("intro").hidden = !!threadId;
+    $("intro").hidden = !!threadId || !!resumeDraft;
     if (threadId) {
         $("title").textContent = "加载中…";
         if (!threads.some(t => t.threadId === threadId)) {
@@ -315,9 +339,10 @@ async function load() {
         }
         await refresh(version, "open", anchor);
     } else {
-        $("title").textContent = "新建话题";
+        $("title").textContent = resumeDraft ? "续办中断的任务" : "新建话题";
         $("composer").hidden = $("privacy").hidden = !canSend;
-        chooseMode("DISCUSS");
+        if (resumeDraft) showDraft();
+        else chooseMode("DISCUSS");
         if (canSend) $("prompt").focus();
     }
 }
@@ -356,6 +381,8 @@ $("preview").onclose = () => {
 
 function renderFiles() {
     pending = null;
+    $("withoutFiles").checked = false;
+    $("omitFiles").hidden = !resumeDraft?.attachments.length || files.length > 0;
     $("attachments").replaceChildren();
     for (const [index, file] of files.entries()) {
         const chip = append($("attachments"), "span", undefined, "file");
@@ -411,7 +438,10 @@ document.addEventListener("drop", event => {
     addFiles(event.dataTransfer.files);
 });
 
-$("new").onclick = () => navigate();
+$("new").onclick = () => {
+    if (resumeDraft) discardDraft();
+    else navigate();
+};
 $("sample").onclick = () => {
     $("prompt").value = "笔记列表新增「只看收藏」开关。开启时应看到所有已收藏笔记，但不能打破当前列表的搜索和归档规则。请产品、后端、QA 相互核对「所有」的边界、取消收藏后的列表行为和排序，必要时向能核实的角色提问，最后给出评审结论和可验收的场景。";
     chooseMode("DISCUSS");
@@ -434,6 +464,10 @@ $("composer").onsubmit = async event => {
     if (sending || $("composer").hidden || !canSend) return;
     const mode = $("mode").value, message = $("prompt").value.trim();
     if (!message && !files.length) return error("请输入问题或添加附件。");
+    if (resumeDraft?.attachments.length && !files.length && !$("withoutFiles").checked) {
+        $("withoutFiles").focus();
+        return error("原附件未带入，请重新选择文件或确认不带附件提交。");
+    }
     const payload = {threadId:threadId || null, type:teamModes[mode] ? mode : "ASK", message};
     if (payload.type === "ASK") payload.role = mode;
     const key = JSON.stringify(payload);
@@ -448,11 +482,13 @@ $("composer").onsubmit = async event => {
     const current = threadId;
     error();
     sending = true;
+    $("discardDraft").disabled = $("withoutFiles").disabled = true;
     $("submit").textContent = files.length ? "解析中…" : "提交中…";
     $("submit").disabled = $("attach").disabled = $("mode").disabled = $("prompt").readOnly = true;
     try {
         const accepted = await api("/runs", data);
         if (threadId !== current) return;
+        resumeDraft = null;
         resetFiles();
         $("prompt").value = "";
         history.replaceState(null, "", "#" + accepted.threadId);
@@ -462,6 +498,7 @@ $("composer").onsubmit = async event => {
         if (threadId === current) error(e.message);
     } finally {
         sending = false;
+        $("discardDraft").disabled = $("withoutFiles").disabled = false;
         updateMode();
         $("submit").disabled = $("attach").disabled = $("mode").disabled = $("prompt").readOnly = false;
     }
@@ -638,7 +675,7 @@ function renderDecision(run) {
         const answer = $("decisionAnswer").value.trim();
         if (!stop && !canAnswer) return;
         if (!stop && !answer) return error("请先填写补充决策。");
-        if (stop && !confirm("终止后会保留已完成的步骤和用量。本轮无法继续，确定终止？")) return;
+        if (stop && !confirm("终止后保留已完成的步骤和用量，停用本轮用过的角色会话。本轮无法继续，确定终止？")) return;
         const base = "/runs/" + run.runId + "/collab/";
         const version = page;
         $("resumeCollab").disabled = $("stopCollab").disabled = true;
@@ -659,3 +696,57 @@ function renderDecision(run) {
     };
     $("stopCollab").onclick = () => submit(true);
 }
+
+async function withdrawRun(run, button) {
+    const notice = run.steps.length
+        ? "已完成的步骤、补答和用量仍可查阅。本轮不会继续执行，用过的角色会话将停用，后续发言会创建新会话。"
+        : "本轮不会启动模型，已提交的内容和附件仍可查阅。";
+    if (!confirm("撤回当前任务？\n" + notice)) return;
+    button.disabled = true;
+    error();
+    try {
+        await api("/runs/" + run.runId + "/cancel", {
+            expectedStatus:run.status, expectedVersion:run.collaboration?.stateVersion
+        });
+    } catch (e) {
+        if (threadId !== run.threadId) return;
+        if (e.status !== 409) {
+            button.disabled = false;
+            return error(e.message);
+        }
+        error("任务状态已变化，撤回未生效。请核对最新状态。");
+    }
+    if (threadId === run.threadId) await refresh(++page).catch(e => error(e.message));
+}
+
+// 续办只在当前页面保存一份可编辑草稿。不复用旧话题、附件或提交编号。
+function prepareDraft(run, mode) {
+    if (sending) return;
+    const unsent = files.length || $("prompt").value.trim() || $("decisionAnswer").value.trim();
+    const text = "在新话题中复制这条需求？原记录保留，附件需重新选择。只有再次发送才会提交。";
+    if (!confirm(text + (unsent ? "\n当前未发送的输入将被清空。" : ""))) return;
+    resumeDraft = {runId:run.runId, threadId:run.threadId, message:run.message, mode, attachments:run.attachments};
+    $("decisionAnswer").value = "";
+    navigate();
+}
+
+function showDraft() {
+    $("draftSource").href = "#" + resumeDraft.threadId + "/" + resumeDraft.runId;
+    $("draftId").textContent = "原任务 " + resumeDraft.runId;
+    $("draftFiles").replaceChildren();
+    for (const file of resumeDraft.attachments) append($("draftFiles"), "li", "未带入 · " + file.name);
+    $("withoutFiles").checked = false;
+    $("omitFiles").hidden = !resumeDraft.attachments.length;
+    $("prompt").value = resumeDraft.message;
+    chooseMode(resumeDraft.mode);
+}
+
+function discardDraft() {
+    if (sending || !confirm("清空这份未提交的草稿及已选附件？原任务不受影响。")) return;
+    resumeDraft = null;
+    resetFiles();
+    $("prompt").value = "";
+    navigate();
+}
+
+$("discardDraft").onclick = discardDraft;
