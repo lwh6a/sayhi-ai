@@ -154,7 +154,8 @@ export function publish(dir, id, buildId, repository) {
 }
 
 // 本机可以只推分支，使用 GitHub 连接器建单，再运行 pr 核对。私有仓库需要显式提供令牌。
-async function github(path, body) {
+// 不带 body 时只发 GET；sync-pr 复用本函数做只读查询，不进入建单路径。
+export async function github(path, body) {
     const headers = {Accept:"application/vnd.github+json"};
     if (process.env.SAYHI_GITHUB_TOKEN) headers.Authorization = "Bearer " + process.env.SAYHI_GITHUB_TOKEN;
     if (body) headers["Content-Type"] = "application/json";

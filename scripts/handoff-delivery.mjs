@@ -4,6 +4,7 @@ import {basename, join} from "node:path";
 import {UUID, bodyOf, sameAttempt, stageTokens, stages, succeeded} from "./handoff-evidence.mjs";
 import {filesOf} from "./handoff-chain.mjs";
 import {hash} from "./handoff-release.mjs";
+import {checkedPr, prBinding} from "./handoff-pr.mjs";
 
 const TITLE = {kun:"Kun 设计", claude:"Claude Code 设计复核", minimax:"MiniMax Code 实施"};
 const ROLES = {pm:"产品", backend:"后端", qa:"QA"};
@@ -130,10 +131,9 @@ function releaseSection(jobDir, gitDir, job, id, reviews, names) {
     const published = tied && pushed && intent && pushed !== bad && intent !== bad && hash(intent) === hash(pushed)
         && pushed.buildId === hash(build) && pushed.commit === build.commit && pushed.base === build.target
         && pushed.head === "sayhi/dev-" + build.commit.slice(0, 16);
-    const number = typeof pr?.url === "string" && pr.url.match(/\/pull\/([1-9]\d*)$/)?.[1];
-    const linked = published && number && pr.publishId === hash(pushed)
-        && ["repository", "commit", "base", "head"].every(k => pr[k] === pushed[k])
-        && pr.url === "https://github.com/" + pushed.repository + "/pull/" + number;
+    const binding = published && prBinding(id, {build, intent, pushed, pr});
+    const receipt = load(join(jobDir, "pr-sync.json"));
+    const lastStatus = checkedPr(binding, receipt);
     const status = (ok, file, start) => {
         if (ok) return "历史确认";
         if (file || start === bad) return conflict;
@@ -143,8 +143,11 @@ function releaseSection(jobDir, gitDir, job, id, reviews, names) {
         ["编译与批准", buildState], ["构建", skipped ? "编译通过，按记录跳过测试" : "—"],
         ["审查摘要", tied ? build.reviewId : "—"], ["候选提交", tied ? build.commit : "—"],
         ["推送", status(published, pushed, intent)], ["远端候选分支", published ? pushed.head : "—"],
-        ["PR", status(linked, pr, prIntent)], ["PR 编号", linked ? "#" + number : "—"]
-    ]) + "\n\n仅核对本机回执之间的关联，未重新解析 Git 对象或构建日志。当前远端分支及 PR 状态未知。";
+        ["PR", status(binding, pr, prIntent)], ["PR 编号", binding ? "#" + binding.number : "—"],
+        ["上次核对时间（UTC）", lastStatus ? receipt.checkedAt : "—"],
+        ["核对时的 PR 状态", lastStatus || (receipt === null ? "尚未核对" : conflict)],
+        ["合入提交", lastStatus && receipt.mergeCommit ? receipt.mergeCommit : "—"]
+    ]) + "\n\n本报告只读本机回执，不重新解析 Git 对象或构建日志。PR 状态以核对时间为准，执行 sync-pr 可主动更新。";
 }
 
 function compose(requestId, jobDir, dataDir) {

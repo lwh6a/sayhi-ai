@@ -153,7 +153,7 @@ public class WorkspaceProvider {
                 "scripts/handoff-guard.mjs", "scripts/handoff-evidence.mjs", "scripts/handoff-chain.mjs",
                 "scripts/handoff-snapshot.mjs", "scripts/handoff-git.mjs", "scripts/develop.mjs",
                 "scripts/handoff-hub.mjs", "scripts/handoff-release.mjs", "scripts/handoff-client.mjs",
-                "scripts/handoff-delivery.mjs").contains(name)
+                "scripts/handoff-delivery.mjs", "scripts/handoff-pr.mjs").contains(name)
                 || name.matches("sayhi-agent-[a-z-]+/pom\\.xml")
                 || name.matches("sayhi-agent-[a-z-]+/src/main/java/dev/sayhi/agent/[a-zA-Z0-9_/]+\\.java")
                 || name.matches("sayhi-agent-(hub|platform)/src/main/resources/schema\\.sql")

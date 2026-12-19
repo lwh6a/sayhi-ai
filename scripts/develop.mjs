@@ -11,9 +11,10 @@ import {hubClient} from "./handoff-hub.mjs";
 import {critique, critiques, requireCritique} from "./handoff-client.mjs";
 import {approve, candidate, checkStopped, childEnvironment, git, hash, publish, pullRequest, repo} from "./handoff-release.mjs";
 import {renderDeliveryReport} from "./handoff-delivery.mjs";
+import {syncPr} from "./handoff-pr.mjs";
 
 process.umask(0o077);
-const help = "用法 node scripts/develop.mjs start 作业单.json 或 <requestId> status|resume [--to-review]|stop|review|critique|approve|publish|pr|unlock|report";
+const help = "用法 node scripts/develop.mjs start 作业单.json 或 <requestId> status|resume [--to-review]|stop|review|critique|approve|publish|pr|sync-pr|unlock|report";
 const fields = ["requestId", "message", "sources", "files", "implementation", "runTokenLimit", "externalTokenLimit", "requireCodeReview"];
 
 function validate(plan) {
@@ -312,6 +313,8 @@ async function main() {
             requireReview(dir, job, id, read(join(dir, "build.json")).reviewId);
             return action === "publish" ? publish(dir, id, ...args) : pullRequest(dir, id, ...args);
         }
+        // 只读核对已绑定的 PR：不校验工作区、不比较基线，也不进入建单、推送、合并或部署路径。
+        if (action === "sync-pr" && !args.length) return syncPr(dir, id);
         stop(help);
     });
 }
