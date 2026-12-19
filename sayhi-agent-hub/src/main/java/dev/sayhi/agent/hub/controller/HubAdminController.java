@@ -1,9 +1,11 @@
 package dev.sayhi.agent.hub.controller;
 
+import dev.sayhi.agent.api.AuditPage;
 import dev.sayhi.agent.api.RunAccepted;
 import dev.sayhi.agent.hub.bot.FeishuBridge;
 import dev.sayhi.agent.hub.business.ProjectMemory;
 import dev.sayhi.agent.hub.control.HubAuthority;
+import dev.sayhi.agent.hub.dao.RunAudit;
 import dev.sayhi.agent.hub.job.Routine;
 import dev.sayhi.agent.hub.job.RoutineService;
 import dev.sayhi.agent.worker.ProjectProperties;
@@ -20,6 +22,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
@@ -33,9 +36,10 @@ public class HubAdminController {
     private final RoutineService routines;
     private final ObjectProvider<FeishuBridge> feishu;
     private final String eventToken;
+    private final RunAudit audit;
 
     public HubAdminController(ProjectProperties settings, HubAuthority authority, ProjectMemory memory,
-                              RoutineService routines, ObjectProvider<FeishuBridge> feishu,
+                              RoutineService routines, ObjectProvider<FeishuBridge> feishu, RunAudit audit,
                               @Value("${sayhi.hub.autonomy.event-token:}") String eventToken,
                               @Value("${sayhi.hub.service-token:}") String serviceToken) {
         this.settings = settings;
@@ -43,6 +47,7 @@ public class HubAdminController {
         this.memory = memory;
         this.routines = routines;
         this.feishu = feishu;
+        this.audit = audit;
         if (!eventToken.isBlank() && (eventToken.length() < 32 || eventToken.equals(serviceToken))) {
             throw new IllegalArgumentException("事件密钥应独立配置且至少 32 个字符");
         }
@@ -51,6 +56,13 @@ public class HubAdminController {
 
     public record Status(String mode, boolean registered, String feishu, boolean notifications,
                          String zone, String heartbeatHours, boolean events) {}
+
+    @GetMapping("/audit")
+    public AuditPage audit(@RequestParam(required = false) String runId, @RequestParam(required = false) Long before,
+                           @RequestParam(defaultValue = "50") int limit) {
+        authority.requireAudit();
+        return audit.page(runId, before, limit);
+    }
 
     @GetMapping("/runtime")
     public Status status() {

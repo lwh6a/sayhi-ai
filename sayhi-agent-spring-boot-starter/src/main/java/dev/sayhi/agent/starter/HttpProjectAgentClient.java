@@ -1,5 +1,6 @@
 package dev.sayhi.agent.starter;
 
+import dev.sayhi.agent.api.AuditPage;
 import dev.sayhi.agent.api.CancelRunRequest;
 import dev.sayhi.agent.api.CollabReceipt;
 import dev.sayhi.agent.api.RunAccepted;
@@ -146,5 +147,15 @@ final class HttpProjectAgentClient implements ProjectAgentClient {
     public RunAccepted stop(RunDetail run) {
         return http().post().uri("/api/v1/runs/{id}/stop", run.runId())
                 .body(new StopRunRequest(run.executionId())).retrieve().body(RunAccepted.class);
+    }
+
+    @Override
+    public AuditPage audit(String runId, Long before, int limit) {
+        return http().get().uri(uri -> {
+            uri.path("/api/v1/audit").queryParam("limit", limit);
+            if (runId != null) uri.queryParam("runId", runId);
+            if (before != null) uri.queryParam("before", before);
+            return uri.build();
+        }).retrieve().body(AuditPage.class);
     }
 }

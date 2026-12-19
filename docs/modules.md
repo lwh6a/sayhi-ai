@@ -92,6 +92,8 @@ sayhi-agent-hub
 | POST | `/runs/{runId}/collab/questions/{questionId}/answer` | 对等待中的自主协作补答，传 `{"answer":"决定内容"}`，继续相同轮次 |
 | POST | `/runs/{runId}/collab/terminate` | 终止等待中的自主协作，传当前 `questionId`，保留历史用量 |
 | POST | `/runs/{runId}/cancel` | [撤回待审批或排队任务](collaboration.md#撤回与续办)，传 `expectedStatus`，协作轮另传 `expectedVersion` |
+| GET | `/runs/{runId}/can-manage` | 当前身份可否撤回、停止或终止该任务。真实操作仍会核对状态和权限 |
+| GET | `/audit` | [管理员查询操作记录](platform.md#任务审计)，可选 `runId`、`before`、`limit` |
 | POST | `/runs/{runId}/stop` | [停止运行中的任务](collaboration.md#停止运行中的任务)，传页面看到的 `executionId`，200 已停止，202 正在收尾 |
 | POST | `/runs/{runId}/summarize` | 运行中的群聊请求提前汇总，返回 HTTP 204。完成三人首轮和已开始的发言后进入汇总 |
 | GET | `/runs/{runId}` | 查询进度、各步用量和结论。可传 `threadId` 核对所属话题，不匹配返回 HTTP 404 |

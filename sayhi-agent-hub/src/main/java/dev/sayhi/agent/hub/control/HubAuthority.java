@@ -146,12 +146,22 @@ public class HubAuthority {
         return new Subject(Source.USER, current().account());
     }
 
-    /** 仅在新操作时请求策略。读记录使用短期项目凭据，在途任务由 Hub 独立完成。 */
+    /** 提交和每次分配步骤前复核。已启动的步骤仍在 Hub 收尾。 */
     public ExecutionPolicy policy(Subject subject, RunType type, String role) {
-        if (!managed()) return new ExecutionPolicy(subject.actor(), false, 0, "", Map.of());
+        if (!managed()) return new ExecutionPolicy(subject.actor(), false, 0, "", Map.of(), "local");
+        return authorize("/policy", new Operation(subject, type, role), ExecutionPolicy.class);
+    }
+
+    public void requireAudit() {
+        requireAdmin();
+        if (managed() && !authorize("/audit-access", new Subject(Source.USER, current().account()), Boolean.class)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "没有项目审计权限");
+        }
+    }
+
+    private <T> T authorize(String path, Object requestBody, Class<T> responseType) {
         try {
-            var result = platform.post().uri("/policy").body(new Operation(subject, type, role))
-                    .retrieve().body(ExecutionPolicy.class);
+            var result = platform.post().uri(path).body(requestBody).retrieve().body(responseType);
             if (result != null) return result;
         } catch (RestClientResponseException e) {
             if (e.getStatusCode().is4xxClientError()) {

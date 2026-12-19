@@ -197,3 +197,24 @@ CREATE TABLE IF NOT EXISTS agent_run_execution (
     stop_at BIGINT,
     FOREIGN KEY (run_id) REFERENCES agent_run(run_id)
 );
+
+CREATE TABLE IF NOT EXISTS agent_run_audit (
+    event_id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    run_id VARCHAR(36) NOT NULL,
+    occurred_at BIGINT NOT NULL,
+    action_name VARCHAR(32) NOT NULL,
+    actor VARCHAR(100) NOT NULL,
+    run_status VARCHAR(24) NOT NULL,
+    step_no INT,
+    reason_code VARCHAR(48),
+    FOREIGN KEY (run_id) REFERENCES agent_run(run_id),
+    INDEX idx_audit_run (run_id, event_id)
+);
+
+CREATE TABLE IF NOT EXISTS agent_run_subject (
+    run_id VARCHAR(36) PRIMARY KEY,
+    source_kind VARCHAR(20) NOT NULL,
+    source_id VARCHAR(100) NOT NULL,
+    account VARCHAR(100) NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES agent_run(run_id)
+);

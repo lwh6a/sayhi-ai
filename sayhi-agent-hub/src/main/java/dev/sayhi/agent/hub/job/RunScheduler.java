@@ -17,6 +17,7 @@ import org.springframework.context.event.ContextClosedEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import org.springframework.web.server.ResponseStatusException;
 
 @Component
 public class RunScheduler {
@@ -41,7 +42,10 @@ public class RunScheduler {
 
     @EventListener(ApplicationReadyEvent.class)
     public void start() {
-        manager.recover().forEach(this::publish);
+        for (String id : manager.interruptedRuns()) {
+            manager.recover(id);
+            publish(id);
+        }
         ready = true;
     }
 
@@ -75,6 +79,8 @@ public class RunScheduler {
             Thread.currentThread().interrupt();
         } catch (RunTokenLimitReached e) {
             manager.finish(id, RunStatus.INTERRUPTED, RunTokenLimitReached.CODE);
+        } catch (ResponseStatusException e) {
+            manager.finish(id, RunStatus.INTERRUPTED, RunPolicies.interruption(e));
         } catch (RunManager.StopRequested e) {
             manager.finish(id, RunStatus.CANCELLED, "USER_STOPPED");
         } catch (WorkerException e) {

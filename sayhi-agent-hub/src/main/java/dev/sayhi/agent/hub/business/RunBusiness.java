@@ -40,16 +40,16 @@ public class RunBusiness {
 
     public RunAccepted submitAs(SubmitRunRequest request, List<Document> files, Subject subject) {
         if (request == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "缺少请求");
-        return save(request, files, authority.policy(subject, request.type(), request.role()), null);
+        return save(request, files, subject, authority.policy(subject, request.type(), request.role()), null);
     }
 
     public RunAccepted trigger(SubmitRunRequest request, Subject subject, Trigger trigger) {
-        return save(request, List.of(), authority.policy(subject, request.type(), request.role()), trigger);
+        return save(request, List.of(), subject, authority.policy(subject, request.type(), request.role()), trigger);
     }
 
     // 提交和关闭在同一把锁内完成短事务，避免并发关闭后仍插入任务。
-    private synchronized RunAccepted save(SubmitRunRequest request, List<Document> files, ExecutionPolicy policy,
-                                          Trigger trigger) {
+    private synchronized RunAccepted save(SubmitRunRequest request, List<Document> files, Subject subject,
+                                          ExecutionPolicy policy, Trigger trigger) {
         if (request == null || policy == null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "缺少请求或执行策略");
         }
@@ -86,7 +86,7 @@ public class RunBusiness {
             for (Document file : files) {
                 payload.append('\n').append(file.name()).append(':').append(file.sha256());
             }
-            return manager.submit(request, ContentHash.sha256(payload.toString()), files, policy, trigger);
+            return manager.submit(request, ContentHash.sha256(payload.toString()), files, subject, policy, trigger);
         } catch (JsonProcessingException e) {
             throw new IllegalStateException(e);
         }

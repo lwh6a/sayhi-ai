@@ -50,7 +50,18 @@ public class HubDirectory {
         boolean external = subject.source() != HubAccess.Source.USER;
         var user = access.resolve(project.key(), subject.actor(), external);
         if (!user.canSubmit()) throw new ResponseStatusException(HttpStatus.FORBIDDEN, "无提交权限");
-        return project.policy(subject.actor(), operation.type(), operation.role());
+        // 保存外部身份与实际绑定的账户。绑定改变后，旧任务不能继续借用新账户的权限。
+        var policy = project.policy(subject.actor(), operation.type(), operation.role());
+        return new ExecutionPolicy(policy.actor(), policy.approvalRequired(), policy.tokenLimit(),
+                policy.agentSha(), policy.models(), user.name());
+    }
+
+    /** 暂停执行的项目仍然允许管理员追溯操作。 */
+    @PostMapping("/audit-access")
+    public boolean audit(@PathVariable int port, HttpServletRequest request, @RequestBody HubAccess.Subject subject) {
+        var project = source(port, request);
+        return subject.source() == HubAccess.Source.USER && subject.id() != null
+                && access.resolve(project.key(), subject.id(), false).role() == PlatformSettings.Role.ADMIN;
     }
 
     /** 目标项目显式信任来源项目时，才可换取目标 Hub 的短期非管理员凭据。 */

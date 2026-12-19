@@ -8,16 +8,13 @@ import dev.sayhi.agent.api.CollabState.TaskStatus;
 import dev.sayhi.agent.api.RunDetail;
 import dev.sayhi.agent.api.RunStatus;
 import dev.sayhi.agent.api.StepResult;
-import dev.sayhi.agent.api.control.ExecutionPolicy;
-import dev.sayhi.agent.api.control.HubAccess.Source;
-import dev.sayhi.agent.api.control.HubAccess.Subject;
 import dev.sayhi.agent.hub.business.ProjectMemory;
-import dev.sayhi.agent.hub.control.HubAuthority;
 import dev.sayhi.agent.hub.control.RunPolicies;
 import dev.sayhi.agent.hub.dao.RunRepository;
 import dev.sayhi.agent.hub.manager.CollabEngine;
 import dev.sayhi.agent.hub.manager.RunManager;
 import dev.sayhi.agent.worker.RunWorker;
+import dev.sayhi.agent.worker.RunWorker.CollabCall;
 import dev.sayhi.agent.worker.RunWorker.CollabResult;
 import dev.sayhi.agent.worker.RunWorker.CollabStep;
 import java.io.IOException;
@@ -40,83 +37,74 @@ public class CollabWorkflow {
     private final RunWorker worker;
     private final ProjectMemory memory;
     private final RunManager manager;
-    private final HubAuthority authority;
     private final RunPolicies policies;
     private final int parallelism;
 
     public CollabWorkflow(RunRepository repository, RunWorker worker, ProjectMemory memory, RunManager manager,
-                          HubAuthority authority, RunPolicies policies,
+                          RunPolicies policies,
                           @Value("${sayhi.hub.collab-parallelism:${SAYHI_COLLAB_PARALLELISM:1}}") int parallelism) {
         this.repository = repository;
         this.worker = worker;
         this.memory = memory;
         this.manager = manager;
-        this.authority = authority;
         this.policies = policies;
         if (parallelism < 1 || parallelism > 3) throw new IllegalArgumentException("协作并发数须在 1 到 3 之间");
         this.parallelism = parallelism;
     }
 
+    /** 只有调度者处理回执。撤权时停止分配，保留所有已领取步骤的结算结果。 */
     public void execute(RunDetail run, Map<String, String> models) throws IOException, InterruptedException {
         String id = run.runId();
-        var initial = run.collaboration();
-        try {
-            // 包括补答后的重新领取。鉴权和模型调用都在步骤事务之外。
-            var policy = authority.policy(new Subject(Source.USER, initial.submittedBy()), run.type(), null);
-            if (!policies.matches(run, policy) || (policy.approvalRequired() && !initial.approvalRequired())) {
-                manager.finish(id, RunStatus.INTERRUPTED, "POLICY_CHANGED");
-                return;
-            }
-            dispatch(run, models, policy);
-        } catch (ResponseStatusException e) {
-            if (e.getStatusCode().value() == 429) manager.finish(id, RunStatus.FAILED, "BUDGET_EXHAUSTED");
-            else manager.finish(id, RunStatus.INTERRUPTED, "POLICY_CHANGED");
-        }
-    }
-
-    /** 同一轮只有这一个调度者。Pi 并行执行，决定按返回顺序入库，编号按领取顺序保持不变。 */
-    private void dispatch(RunDetail run, Map<String, String> models, ExecutionPolicy policy)
-            throws IOException, InterruptedException {
-        String id = run.runId();
         var files = repository.conversationFiles(id);
-        int slots = run.runTokenLimit() > 0 || policy.tokenLimit() > 0 ? 1 : parallelism;
         int active = 0;
         String failure = null;
+        String interruption = null;
         try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
             var results = new ExecutorCompletionService<CollabResult>(pool);
             while (run.status() == RunStatus.RUNNING) {
                 var state = run.collaboration();
                 boolean waiting = state.questions().stream().anyMatch(q -> q.status() == QuestionStatus.OPEN);
-                if (failure == null && run.stopAt() == null && !waiting && active < slots) {
-                    var steps = nextSteps(run, models, files, slots - active);
+                if (failure == null && interruption == null && run.stopAt() == null && !waiting && active < parallelism) {
+                    var steps = nextSteps(run, models, files, parallelism - active);
                     if (steps.isEmpty() && active == 0) {
                         boolean partial = state.tasks().stream().anyMatch(t -> t.status() == TaskStatus.FAILED);
-                        String reason = state.piCalls() >= state.callLimit() - 1 ? "BUDGET_EXHAUSTED"
+                        failure = state.piCalls() >= state.callLimit() - 1 ? "BUDGET_EXHAUSTED"
                                 : partial ? "PARTIAL_FAILURE" : "NO_PROGRESS";
-                        manager.finish(id, RunStatus.FAILED, reason);
-                        return;
                     }
                     if (!steps.isEmpty()) {
-                        policies.check(policy);
-                        for (var call : manager.startCollabBatch(run, steps)) {
-                            results.submit(() -> worker.executeCollabStep(id, call));
-                            active++;
+                        try {
+                            for (var call : claimSteps(run, steps, active)) {
+                                results.submit(() -> worker.executeCollabStep(id, call));
+                                active++;
+                            }
+                        } catch (ResponseStatusException e) {
+                            interruption = RunPolicies.interruption(e);
                         }
                     }
                 }
                 if (active == 0) {
-                    if (failure != null) manager.finish(id, RunStatus.FAILED, failure);
+                    if (interruption != null) manager.finish(id, RunStatus.INTERRUPTED, interruption);
+                    else if (failure != null) manager.finish(id, RunStatus.FAILED, failure);
                     return;
                 }
                 var result = results.take().get();
                 active--;
-                manager.finishCollabStep(run, result);
                 if (failure == null) failure = result.failure();
+                manager.finishCollabStep(run, result, failure != null || interruption != null);
                 run = repository.getRun(id);
             }
         } catch (ExecutionException e) {
             throw new IOException("无法收取协作步骤结果", e.getCause());
         }
+    }
+
+    private List<CollabCall> claimSteps(RunDetail run, List<CollabStep> steps, int active) {
+        var policy = policies.refresh(run);
+        boolean limited = run.runTokenLimit() > 0 || policy.tokenLimit() > 0;
+        // 管理员可能刚收紧额度。先等在途步骤结算，下次领取时复核最新账面。
+        if (limited && active > 0) return List.of();
+        var batch = limited ? List.of(steps.getFirst()) : steps;
+        return manager.startCollabBatch(run, batch, policy);
     }
 
     private List<CollabStep> nextSteps(RunDetail run, Map<String, String> models, List<AttachmentInfo> files, int slots) {

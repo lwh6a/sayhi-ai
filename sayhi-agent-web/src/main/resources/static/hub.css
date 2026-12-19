@@ -277,3 +277,24 @@ article blockquote{color:var(--muted)}
  .usageTable td:nth-child(3),.usageTable td:nth-child(4){grid-column:span 2}
  .usageTable td::before{content:attr(data-label);display:block;color:var(--muted);font-size:12px;font-weight:400}
 }
+
+.projectViews:has(#projectAudit:not([hidden])){grid-template-columns:1fr 1fr auto}
+#projectAudit{padding-inline:8px}
+#auditBoard{width:min(700px,94vw);max-height:90dvh;padding:20px;border-radius:18px;border:1px solid var(--line);color:var(--ink)}
+#auditBoard[open]{display:flex;flex-direction:column}
+#auditBoard::backdrop{background:#11282873}
+#auditScope,#auditFeedback{overflow-wrap:anywhere;font-size:13px;color:var(--muted)}
+#auditFeedback.bad{color:#923523}
+.auditTools{margin:12px 0}
+#downloadAudit{margin-left:auto}
+#auditRows{list-style:none;margin:6px 0 0;padding:0;overflow:auto;overscroll-behavior:contain}
+#auditRows li{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 4px;border-top:1px solid var(--line)}
+#auditRows li>div{min-width:0;overflow-wrap:anywhere}
+#auditRows b{font-size:14px}
+#auditRows .taskState{padding:2px 7px;margin-left:8px}
+#auditRows small{display:block}
+#auditRows code{font-size:12px;color:var(--teal)}
+#auditRows button{flex:none;color:var(--teal);font-size:13px}
+#moreAudit{margin:8px auto 0}
+@media(max-height:550px){#auditBoard[open]{display:block}}
+@media(max-width:500px){#auditBoard{padding:14px}#auditRows li{flex-wrap:wrap;gap:4px}}

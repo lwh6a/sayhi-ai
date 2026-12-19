@@ -188,7 +188,7 @@ public class FeishuBridge {
                 var run = runs.getRun(previous);
                 authority.policy(subject, run.type(), run.role());
                 if (command.action() == BotCommand.Action.SUMMARIZE) {
-                    manager.requestSummary(previous);
+                    manager.requestSummary(previous, subject.actor());
                     notice(item, "已请求提前汇总，将保留还未答复的问题。");
                 } else {
                     notice(item, "任务 " + previous.substring(0, 8) + " · " + run.status() + " · 已记录 "

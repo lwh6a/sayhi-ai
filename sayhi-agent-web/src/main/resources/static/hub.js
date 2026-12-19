@@ -212,10 +212,21 @@ function renderRun(run, open) {
     if (run.stopAt) {
         const action = cancelled ? "已停止，保留本轮发言和用量。" : "正在等待已开始的步骤收尾，期间仍可能消耗 Token。";
         append(turn, "p", run.stopBy + " 于 " + time(run.stopAt) + " 请求停止。" + action, "cancelled");
-    } else if (run.error) append(turn, "p", run.error === "RUN_TOKEN_LIMIT_REACHED"
-        ? "已达到本轮 Token 软上限，未启动后续步骤。可缩小需求范围后在新话题续办。"
-        : run.error, cancelled ? "cancelled" : "bad");
+    } else if (run.error) {
+        const reasons = {
+            RUN_TOKEN_LIMIT_REACHED:"已达到本轮 Token 软上限，可缩小需求范围后在新话题续办。",
+            PROJECT_TOKEN_LIMIT_REACHED:"项目累计 Token 已达上限，请联系管理员核对额度。",
+            POLICY_UNAVAILABLE:"无法联系管理平台，后续步骤已暂停。本轮不会自动重发。",
+            POLICY_CHANGED:"提交身份或执行策略已变化。请核对项目设置和授权后重新提交。"
+        };
+        const message = Object.hasOwn(reasons, run.error) ? reasons[run.error] : run.error;
+        append(turn, "p", message, cancelled ? "cancelled" : "bad");
+    }
     const footer = append(turn, "div", undefined, "line actions");
+    if (config.admin) {
+        const audit = append(footer, "button", "操作记录");
+        audit.onclick = () => showAudit(run.runId);
+    }
     if (run.status !== "SUCCEEDED") {
         let label = states[run.status];
         if (run.stopAt) label = cancelled ? "已停止" : "停止中";
@@ -229,8 +240,7 @@ function renderRun(run, open) {
         if (projectPath) append(footer, "a", "查看审批").href = "/#approvals";
     }
     const canStop = run.status === "RUNNING" && run.executionId && !run.stopAt;
-    if ((canStop || ["PENDING_APPROVAL", "QUEUED"].includes(run.status))
-            && (config.admin || (config.canSubmit && config.account === run.submittedBy))) {
+    if ((canStop || ["PENDING_APPROVAL", "QUEUED"].includes(run.status)) && run.canManage) {
         const button = append(footer, "button", canStop ? "停止本轮" : "撤回待执行任务", "withdraw");
         button.onclick = () => endRun(run, button);
     }
@@ -294,7 +304,7 @@ async function refresh(version, action = "poll") {
     const waiting = runs.findIndex(r => r.status === "WAITING_USER");
     if (waiting >= visible) visible = waiting + 1;
     const recent = runs.slice(0, visible).reverse();
-    const updates = await Promise.all(recent.filter(r => !completed.has(r.runId)).map(r => api("/runs/" + r.runId)));
+    const updates = await Promise.all(recent.filter(r => !completed.has(r.runId)).map(r => readRun(r.runId)));
     if (version !== page) return;
 
     const body = $("body");
@@ -563,7 +573,7 @@ function updateMode() {
         $("introText").textContent = "上传 PRD 或直接输入问题。产品、后端和 QA 会在这里交换意见、互相提问，最后由产品经理汇总评审结论。";
         limit = "首轮 3 人 · 最多 " + config.discussionReplyLimit + " 次答疑 · 1 次汇总　";
     } else if (value === "COLLAB") {
-        $("introText").textContent = "产品拆解任务，后端和 QA 按依赖逐项处理，必要时向你提问。你可以在原话题补答，最后由产品汇总。";
+        $("introText").textContent = "产品拆解任务，后端和 QA 按依赖处理，必要时向你提问。你可以在原话题补答，最后由产品汇总。";
         limit = "只读协作 · 最多 12 个任务、16 步" + (mode === "APPROVAL" ? " · 缺少决策时本轮中断，须另开话题审批" : "") + "　";
     } else if (value === "REVIEW") {
         $("introText").textContent = "产品经理、后端工程师、QA 依次评审，每人发言一次。";
@@ -607,6 +617,7 @@ async function init() {
     $("runTokenLimit").oninput = updateBudgetHint;
     updateBudgetHint();
     $("hubSettings").hidden = !config.admin;
+    $("projectAudit").hidden = !config.admin;
     $("projectTasks").disabled = $("projectUsage").disabled = false;
     $("project").textContent = config.projectId + " · " + config.environment;
     if (config.allowReview === false) $("mode").replaceChildren();
@@ -725,7 +736,7 @@ function renderDecision(run) {
     $("decisionText").textContent = question.question;
     $("decisionAnswer").value = "";
     $("decisionAnswer").hidden = $("resumeCollab").hidden = !canAnswer;
-    $("stopCollab").hidden = !config.admin && !(own && config.canSubmit);
+    $("stopCollab").hidden = !run.canManage;
     $("decisionHint").textContent = approved ? "有审批要求，须终止后另开话题提交完整需求。"
         : canAnswer ? "Pi 已释放。全部问题答复后继续本轮任务，调用模型会消耗额度。" : "等待提交人处理。";
     $("resumeCollab").textContent = unanswered.length > 1 ? "保存并回答下一题" : "补答并继续";
@@ -830,7 +841,7 @@ async function refreshFocusedRun(version, action) {
     const missing = "该轮不存在或不属于此话题";
     let run;
     try {
-        run = await api("/runs/" + encodeURIComponent(focusedRunId) + "?threadId=" + encodeURIComponent(threadId));
+        run = await readRun(focusedRunId, "?threadId=" + encodeURIComponent(threadId));
     } catch (e) {
         if (version !== page) return;
         if (e.status !== 404) throw e;
@@ -854,4 +865,13 @@ async function refreshFocusedRun(version, action) {
     if (active(run.status)) {
         refreshTimer = setTimeout(() => refresh(version).catch(e => error(e.message)), 2000);
     }
+}
+
+async function readRun(id, query = "") {
+    const path = "/runs/" + encodeURIComponent(id);
+    const run = await api(path + query);
+    if (active(run.status)) {
+        run.canManage = config.admin || (config.canSubmit && await api(path + "/can-manage"));
+    }
+    return run;
 }

@@ -5,6 +5,9 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.sayhi.agent.api.RunDetail;
 import dev.sayhi.agent.api.control.ExecutionPolicy;
+import dev.sayhi.agent.api.control.HubAccess.Identity;
+import dev.sayhi.agent.api.control.HubAccess.Source;
+import dev.sayhi.agent.api.control.HubAccess.Subject;
 import dev.sayhi.agent.api.control.HubInfo;
 import dev.sayhi.agent.tools.ContentHash;
 import dev.sayhi.agent.worker.ProjectProperties;
@@ -25,11 +28,16 @@ public class RunPolicies {
     private final JdbcTemplate db;
     private final ObjectMapper json;
     private final HubInfo info;
+    private final HubAuthority authority;
+    private final boolean separateApprover;
 
     public RunPolicies(JdbcTemplate db, ObjectMapper json, ProjectProperties settings, WorkspaceProvider workspace,
-                       @Value("${sayhi.hub.allowed-models:}") List<String> allowedModels) {
+                       HubAuthority authority, @Value("${sayhi.hub.allowed-models:}") List<String> allowedModels,
+                       @Value("${sayhi.hub.separate-approver:${SAYHI_SEPARATE_APPROVER:false}}") boolean separateApprover) {
         this.db = db;
         this.json = json;
+        this.authority = authority;
+        this.separateApprover = separateApprover;
         var models = new LinkedHashSet<String>();
         for (String model : allowedModels) {
             if (!model.isBlank()) models.add(model.strip());
@@ -80,10 +88,16 @@ public class RunPolicies {
         return ContentHash.sha256(info.configHash() + "|" + new TreeMap<>(models));
     }
 
-    public void save(String runId, ExecutionPolicy policy, long runTokenLimit) {
+    public void save(String runId, Subject subject, ExecutionPolicy policy, long runTokenLimit) {
+        if (!subject.actor().equals(policy.actor()) || policy.account() == null || policy.account().isBlank()
+                || policy.account().length() > 100) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "提交身份与授权账户不一致");
+        }
         try {
             db.update("INSERT INTO agent_run_policy (run_id,submitted_by,models,run_token_limit) VALUES (?,?,?,?)",
                     runId, policy.actor(), json.writeValueAsString(policy.models()), runTokenLimit);
+            db.update("INSERT INTO agent_run_subject (run_id,source_kind,source_id,account) VALUES (?,?,?,?)",
+                    runId, subject.source().name(), subject.id(), policy.account());
         } catch (JsonProcessingException e) {
             throw new IllegalStateException("无法保存模型策略", e);
         }
@@ -108,5 +122,52 @@ public class RunPolicies {
                 && (policy.agentSha() == null || policy.agentSha().isBlank() || run.agentSha().equals(policy.agentSha()))
                 && run.configHash().equals(configHash(policy.models()))
                 && info.allowedModels().containsAll(policy.models().values());
+    }
+
+    private record Submission(Subject subject, String account, String approvedBy) {}
+
+    private Submission submission(String id) {
+        var rows = db.query("""
+                SELECT s.source_kind,s.source_id,s.account,p.decided_by
+                FROM agent_run_subject s JOIN agent_run_policy p ON p.run_id=s.run_id WHERE s.run_id=?
+                """, (rs, n) -> new Submission(new Subject(Source.valueOf(rs.getString(1)), rs.getString(2)),
+                rs.getString(3), rs.getString(4)), id);
+        if (rows.isEmpty()) throw new ResponseStatusException(HttpStatus.FORBIDDEN, "原始提交身份不完整");
+        return rows.getFirst();
+    }
+
+    /** 一次协作批次共用同一份多人策略。远程请求必须在进入步骤事务前完成。 */
+    public ExecutionPolicy refresh(RunDetail run) {
+        if (!authority.managed()) return new ExecutionPolicy("local", false, 0, "", Map.of());
+        var saved = submission(run.runId());
+        var policy = authority.policy(saved.subject(), run.type(), run.role());
+        if (!saved.subject().actor().equals(policy.actor()) || !saved.account().equals(policy.account())
+                || !matches(run, policy) || policy.approvalRequired() && saved.approvedBy() == null
+                || separateApprover && saved.account().equals(saved.approvedBy())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "提交身份、执行策略或审批条件已变化");
+        }
+        return policy;
+    }
+
+    public void checkApprover(String id, String approver) {
+        if (separateApprover && submission(id).account().equals(approver)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "需要另一位有审批权限的账户批准");
+        }
+    }
+
+    public boolean canManage(String id, Identity user) {
+        if (user.admin()) return true;
+        return user.canSubmit() && db.queryForObject("""
+                SELECT COUNT(*) FROM agent_run_subject s JOIN agent_run r ON r.run_id=s.run_id
+                WHERE r.project_id=? AND r.environment=? AND s.run_id=? AND s.account=?
+                """, Integer.class, info.projectId(), info.environment(), id, user.account()) > 0;
+    }
+
+    public static String interruption(ResponseStatusException e) {
+        return switch (e.getStatusCode().value()) {
+            case 429 -> "PROJECT_TOKEN_LIMIT_REACHED";
+            case 503 -> "POLICY_UNAVAILABLE";
+            default -> "POLICY_CHANGED";
+        };
     }
 }

@@ -24,6 +24,7 @@
     <div class="projectViews">
         <button id="projectTasks" type="button" aria-haspopup="dialog" disabled>项目任务</button>
         <button id="projectUsage" type="button" aria-haspopup="dialog" disabled>Token 用量</button>
+        <button id="projectAudit" type="button" aria-haspopup="dialog" hidden>审计</button>
     </div>
     <button id="new" class="primary">＋ 新建话题</button>
     <h2>历史话题</h2>
@@ -238,8 +239,25 @@
         <small>未确认值保留已记录的数字。即使记录为 0，也无法据此确定没有消耗。未发送步骤单列，外部客户端用量另计。</small>
     </div>
 </dialog>
+<dialog id="auditBoard" aria-labelledby="auditHeading">
+    <div class="line settingsHead">
+        <h2 id="auditHeading">操作审计</h2>
+        <button type="button" id="closeAudit" autofocus>关闭</button>
+    </div>
+    <p id="auditScope"></p>
+    <small>按记录编号从新到旧排列 · 北京时间 · 只显示已提交的操作</small>
+    <div class="line auditTools">
+        <button type="button" id="allAudit">返回项目</button>
+        <button type="button" id="refreshAudit">刷新</button>
+        <a id="downloadAudit" hidden download>下载已显示记录 ↓</a>
+    </div>
+    <p id="auditFeedback" role="status"></p>
+    <ol id="auditRows" aria-label="审计事件"></ol>
+    <button type="button" id="moreAudit" hidden>加载更早的记录</button>
+</dialog>
 <script src="/settings.js" defer></script>
 <script src="/tasks.js" defer></script>
 <script src="/usage.js" defer></script>
+<script src="/audit.js" defer></script>
 </body>
 </html>

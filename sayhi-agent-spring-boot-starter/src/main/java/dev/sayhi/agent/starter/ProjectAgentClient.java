@@ -1,5 +1,6 @@
 package dev.sayhi.agent.starter;
 
+import dev.sayhi.agent.api.AuditPage;
 import dev.sayhi.agent.api.CollabReceipt;
 import dev.sayhi.agent.api.RunAccepted;
 import dev.sayhi.agent.api.RunDetail;
@@ -47,4 +48,7 @@ public interface ProjectAgentClient {
 
     /** 允许已开始的步骤收尾。回执为 RUNNING 时仍需查询详情，直到状态变为 CANCELLED。 */
     RunAccepted stop(RunDetail run);
+
+    /** 管理员查询当前项目环境的操作记录。runId 可空，首页 before 传 null。 */
+    AuditPage audit(String runId, Long before, int limit);
 }

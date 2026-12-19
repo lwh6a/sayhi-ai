@@ -15,6 +15,7 @@ import dev.sayhi.agent.api.UsageReport;
 import dev.sayhi.agent.hub.business.DocumentReader;
 import dev.sayhi.agent.hub.business.RunBusiness;
 import dev.sayhi.agent.hub.control.HubAuthority;
+import dev.sayhi.agent.hub.control.RunPolicies;
 import dev.sayhi.agent.hub.dao.RunRepository;
 import dev.sayhi.agent.hub.manager.RunManager;
 import dev.sayhi.agent.hub.report.RunReportWriter;
@@ -58,10 +59,11 @@ public class RunController {
     private final WorkspaceProvider workspace;
     private final RunManager manager;
     private final HubAuthority authority;
+    private final RunPolicies policies;
 
     public RunController(ProjectProperties settings, RunBusiness business, RunRepository repository,
                          RunReportWriter reports, DocumentReader documents, WorkspaceProvider workspace, RunManager manager,
-                         HubAuthority authority) {
+                         HubAuthority authority, RunPolicies policies) {
         this.settings = settings;
         this.business = business;
         this.repository = repository;
@@ -70,6 +72,7 @@ public class RunController {
         this.workspace = workspace;
         this.manager = manager;
         this.authority = authority;
+        this.policies = policies;
     }
 
     @GetMapping("/roles")
@@ -112,6 +115,12 @@ public class RunController {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "该轮不存在或不属于此话题");
         }
         return run;
+    }
+
+    /** 仅返回当前用户能否撤回、停止或终止，不向其他项目成员公开外部身份的绑定账户。 */
+    @GetMapping("/runs/{id}/can-manage")
+    public boolean canManage(@PathVariable String id) {
+        return policies.canManage(id, authority.current());
     }
 
     @GetMapping(value = "/runs/{id}/attachments/{fileNo}", produces = "text/plain;charset=UTF-8")
@@ -186,7 +195,7 @@ public class RunController {
     public void summarize(@PathVariable String id) {
         var run = repository.getRun(id);
         authority.policy(authority.user(), run.type(), run.role());
-        manager.requestSummary(id);
+        manager.requestSummary(id, authority.current().account());
     }
 
     public record CollabAnswerRequest(String answer) {}
