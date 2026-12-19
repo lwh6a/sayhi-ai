@@ -10,9 +10,10 @@ import {editableSource, inspectSnapshots} from "./handoff-snapshot.mjs";
 import {hubClient} from "./handoff-hub.mjs";
 import {critique, critiques, requireCritique} from "./handoff-client.mjs";
 import {approve, candidate, checkStopped, childEnvironment, git, hash, publish, pullRequest, repo} from "./handoff-release.mjs";
+import {renderDeliveryReport} from "./handoff-delivery.mjs";
 
 process.umask(0o077);
-const help = "用法 node scripts/develop.mjs start 作业单.json 或 <requestId> status|resume [--to-review]|stop|review|critique|approve|publish|pr|unlock";
+const help = "用法 node scripts/develop.mjs start 作业单.json 或 <requestId> status|resume [--to-review]|stop|review|critique|approve|publish|pr|unlock|report";
 const fields = ["requestId", "message", "sources", "files", "implementation", "runTokenLimit", "externalTokenLimit", "requireCodeReview"];
 
 function validate(plan) {
@@ -241,6 +242,12 @@ async function main() {
     if (!validText(key) || key === "start" || !/^[a-z0-9][a-z0-9-]{0,79}$/.test(key)) stop("请使用小写字母、数字和短横线组成的 requestId");
     const data = dataRoot();
     const dir = join(data, "development", key);
+    // report 只读本机记录：在 Git、Hub 和作业锁之前分流，不启动子进程，也不写回执。Markdown 由维护者自行保存。
+    if (!start && action === "report") {
+        if (args.length) stop(help);
+        process.stdout.write(renderDeliveryReport({requestId:key, jobDir:dir, dataDir:data}) + "\n");
+        return;
+    }
     if (process.env.GIT_DIR || process.env.GIT_WORK_TREE || process.env.GIT_INDEX_FILE
             || git("rev-parse", "--show-toplevel") !== repo) stop("请从自评仓库的普通 Git 工作区启动");
     if (start) {
@@ -310,7 +317,8 @@ async function main() {
 }
 
 try {
-    console.log(JSON.stringify(await main(), null, 2));
+    const result = await main();
+    if (result !== undefined) console.log(JSON.stringify(result, null, 2));
 } catch (error) {
     console.error(error.constructor === Error && !error.code ? error.message : "操作未确认，请检查本机作业文件、依赖和连接");
     process.exitCode = 1;
