@@ -1,5 +1,5 @@
 package dev.sayhi.agent.api;
 
 public enum RunType {
-    ASK, REVIEW
+    ASK, REVIEW, DISCUSS, COLLAB
 }

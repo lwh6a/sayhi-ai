@@ -19,11 +19,17 @@ public class ReviewClient {
             System.out.printf("%s / %s / %s / %d 个会话 / %d 次任务%n",
                     run.runId(), run.status(), run.threadId(), thread.sessions().size(), thread.runs().size());
             for (var step : run.steps()) {
-                System.out.printf("%s / %s / %d + %d = %d token%n", step.role(), step.sessionId(),
+                System.out.printf("#%d %s / %s / %d + %d = %d token%n", step.stepNo(), step.role(), step.sessionId(),
                         step.previousTokens(), step.usage().getTotal(), step.sessionTokens());
+                if (step.turn() != null) {
+                    if (step.turn().replyTo() != null) System.out.println("回复 #" + step.turn().replyTo());
+                    if (step.answer() != null) System.out.println(step.answer());
+                    var question = step.turn().question();
+                    if (question != null) System.out.println("@" + question.to() + " " + question.text());
+                }
             }
             if (args.length > 1 && "ask".equals(args[1])) {
-                if (run.type() != RunType.REVIEW || run.status() != RunStatus.SUCCEEDED) {
+                if (run.type() == RunType.ASK || run.status() != RunStatus.SUCCEEDED) {
                     throw new IllegalArgumentException("请选择一次已完成的三方评审");
                 }
                 var request = new SubmitRunRequest(run.runId() + "-backend-1", run.threadId(), RunType.ASK,

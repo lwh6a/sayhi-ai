@@ -77,6 +77,21 @@ public class PlatformAccess {
         return user;
     }
 
+    /** 外部身份必须由管理员显式绑定，不能拿群昵称冒充平台用户。 */
+    public User resolve(String project, String subject, boolean external) {
+        String name = subject;
+        if (external) {
+            name = settings.bindings().stream()
+                    .filter(b -> project.equals(b.project()) && subject.equals(b.subject()))
+                    .map(PlatformSettings.Binding::account).findFirst().orElse("");
+        }
+        var user = users.get(name);
+        if (user == null || !user.allows(project)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "此身份没有项目权限");
+        }
+        return user;
+    }
+
     public User login(String token) {
         var user = authenticate(token);
         logout();

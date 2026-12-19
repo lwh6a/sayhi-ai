@@ -1,0 +1,12 @@
+# 从本仓库根目录启动，和默认笔记示例分开存储。
+sayhi:
+  hub:
+    self-review: true
+    project-id: ${SAYHI_PROJECT_ID:sayhi-ai}
+    data-dir: ${SAYHI_DATA_DIR:${user.dir}/.local/self}
+    source-dir: ${user.dir}
+    definitions-dir: ${user.dir}/sayhi-agents
+    required-docs:
+      - projects/sayhi-ai/PROJECT.md
+      - projects/sayhi-ai/KNOWLEDGE.md
+      - projects/sayhi-ai/CONVENTIONS.md

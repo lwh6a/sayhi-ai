@@ -1,6 +1,7 @@
 package dev.sayhi.agent.platform.gateway;
 
 import dev.sayhi.agent.api.control.HubInfo;
+import dev.sayhi.agent.api.control.HubAccess;
 import dev.sayhi.agent.platform.access.PlatformSettings;
 import dev.sayhi.agent.platform.project.Project;
 import java.net.http.HttpClient;
@@ -30,7 +31,8 @@ public class HubClient {
         var info = connect(port, null).get().uri("/control/info").retrieve().body(HubInfo.class);
         if (info == null || info.projectId() == null || !info.projectId().matches("[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}")
                 || info.environment() == null || !info.environment().matches("[A-Za-z0-9_-][A-Za-z0-9._-]{0,49}")
-                || info.roles() == null || info.roles().isEmpty() || info.allowedModels() == null || info.agentSha() == null) {
+                || info.mode() != HubAccess.Mode.MANAGED || info.roles() == null || info.roles().isEmpty()
+                || info.allowedModels() == null || info.agentSha() == null) {
             throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "请检查 Hub 版本、项目标识和环境");
         }
         return info;
@@ -45,8 +47,8 @@ public class HubClient {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请填写 1024 至 65535 之间的 Hub 端口");
         }
         String token = settings.hubTokens().getOrDefault(port, "");
-        if (!settings.localMode() && token.isBlank()) {
-            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "账号模式下需要为该端口配置 Hub 服务令牌");
+        if (token.length() < 32) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "请为此端口配置独立的 Hub 服务令牌");
         }
         var builder = RestClient.builder().requestFactory(requests)
                 .baseUrl("http://127.0.0.1:" + port + "/api/v1")
@@ -54,10 +56,13 @@ public class HubClient {
                     throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Hub 不允许重定向");
                 });
         if (projectKey != null) builder.defaultHeader("X-SayHi-Project", projectKey);
-        if (!token.isBlank()) {
-            builder.defaultHeader("X-SayHi-Require-Auth", "true");
-            builder.defaultHeaders(headers -> headers.setBearerAuth(token));
-        }
+        builder.defaultHeaders(headers -> headers.setBearerAuth(token));
         return builder.build();
+    }
+
+    public HubAccess.Route grant(Project project, HubAccess.Identity identity) {
+        var grant = forProject(project).post().uri("/control/grants").body(identity)
+                .retrieve().body(HubAccess.Grant.class);
+        return new HubAccess.Route(project.key(), project.port(), grant);
     }
 }

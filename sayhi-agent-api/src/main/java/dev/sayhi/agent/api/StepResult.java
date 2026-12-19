@@ -7,4 +7,4 @@ public record StepResult(int stepNo, String role, String sessionId, RunStatus st
                          String provider, String model, String prompt, String answer,
                          int modelCalls, int toolCalls, int failedTools, int compactions,
                          TokenUsage usage, long previousTokens, long sessionTokens,
-                         Instant startedAt, Instant finishedAt, String error) {}
+                         Instant startedAt, Instant finishedAt, String error, DiscussionTurn turn) {}

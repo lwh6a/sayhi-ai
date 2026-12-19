@@ -8,7 +8,6 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestClientResponseException;
-import org.springframework.web.multipart.MaxUploadSizeExceededException;
 
 @RestControllerAdvice
 public class GatewayErrors {
@@ -38,10 +37,5 @@ public class GatewayErrors {
     @ExceptionHandler(RestClientException.class)
     public ProblemDetail unavailable() {
         return ProblemDetail.forStatusAndDetail(HttpStatus.BAD_GATEWAY, "无法读取 Hub，请检查端口、服务状态和版本");
-    }
-
-    @ExceptionHandler(MaxUploadSizeExceededException.class)
-    public ProblemDetail tooLarge() {
-        return ProblemDetail.forStatusAndDetail(HttpStatus.PAYLOAD_TOO_LARGE, "单个文件不超过 10 MB，合计不超过 20 MB");
     }
 }

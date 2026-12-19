@@ -18,3 +18,7 @@ CREATE TABLE IF NOT EXISTS platform_model_price (
     cache_read_rate DECIMAL(18,6) NOT NULL,
     cache_write_rate DECIMAL(18,6) NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS platform_detached (
+    project_key VARCHAR(160) PRIMARY KEY
+);

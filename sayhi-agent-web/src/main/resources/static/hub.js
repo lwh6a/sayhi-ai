@@ -1,22 +1,24 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const names = {pm:"产品经理", backend:"后端工程师", qa:"QA 工程师"};
+const teamModes = {DISCUSS:"群聊评审", REVIEW:"顺序评审", COLLAB:"自主协作"};
 const states = {QUEUED:"排队中", RUNNING:"回复中", SUCCEEDED:"已完成", FAILED:"失败", INTERRUPTED:"已中断",
-    PENDING_APPROVAL:"待审批", REJECTED:"已驳回"};
+    PENDING_APPROVAL:"待审批", REJECTED:"已驳回", WAITING_USER:"等你确认", CANCELLED:"已终止"};
 const projectPath = location.pathname.startsWith("/projects/") ? location.pathname : "";
 const baseUrl = projectPath + "/api/v1";
 const num = n => n.toLocaleString("zh-CN");
 const time = iso => new Date(iso).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false});
-const active = status => ["RUNNING","QUEUED","PENDING_APPROVAL"].includes(status);
+const active = status => ["RUNNING","QUEUED","PENDING_APPROVAL","WAITING_USER"].includes(status);
 const pageSize = 15;
 const completed = new Map();
 let threadId = "", refreshTimer, page = 0, visible = pageSize;
 let files = [], pending = null, sending = false;
 let canSend = true;
 let config;
+let listedThreads = [];
 
-async function api(path, data) {
-    const options = {};
+async function api(path, data, method = "GET") {
+    const options = {method};
     if (data !== undefined) {
         options.method = "POST";
         if (data instanceof FormData) {
@@ -26,7 +28,7 @@ async function api(path, data) {
             options.body = JSON.stringify(data);
         }
     }
-    const response = await fetch(baseUrl + path, options);
+    const response = await directHub.request(baseUrl + path, options);
     if (response.status === 401 && projectPath) {
         location.replace("/");
         throw new Error("请重新登录管理平台");
@@ -64,6 +66,7 @@ function shortTitle(title) {
 }
 
 function renderThreads(threads) {
+    listedThreads = threads;
     $("threads").replaceChildren();
     for (const t of threads) {
         const button = append($("threads"), "button", undefined, t.threadId === threadId ? "active" : "");
@@ -75,11 +78,12 @@ function renderThreads(threads) {
 
 function renderThread(detail) {
     const closed = detail.thread.closed;
-    const waiting = detail.runs.some(r => r.status === "PENDING_APPROVAL");
+    const waiting = detail.runs.some(r => r.status === "PENDING_APPROVAL" || (r.type === "COLLAB" && active(r.status)));
     $("title").textContent = shortTitle(detail.thread.title) + (closed ? " · 已关闭" : "");
     $("close").hidden = closed || config.canSubmit === false;
     $("close").disabled = detail.runs.some(r => active(r.status));
-    $("dialogue").href = baseUrl + "/threads/" + detail.thread.threadId + "/dialogue";
+    directHub.file($("dialogue"), baseUrl + "/threads/" + detail.thread.threadId + "/dialogue",
+        "conversation-" + detail.thread.threadId + ".md");
     $("dialogue").hidden = false;
     $("composer").hidden = $("privacy").hidden = closed || waiting || !canSend;
     $("sessions").replaceChildren();
@@ -93,11 +97,39 @@ function renderThread(detail) {
 
 function renderStep(parent, step, run, open) {
     const article = append(parent, "article", undefined, step.role);
+    const turn = step.turn;
+    article.id = run.runId + "-" + step.stepNo;
     const header = append(article, "div", undefined, "line");
+    if (turn || run.collaboration) {
+        append(header, "b", "#" + step.stepNo, "sequence");
+        article.classList.toggle("conclusion", turn?.phase === "SUMMARY");
+    }
     append(header, "h3", names[step.role] || step.role);
+    if (turn?.phase === "OPENING") append(header, "small", "首轮观点");
+    if (turn?.phase === "SUMMARY") append(header, "strong", "评审结论");
+    const collaboration = run.collaboration;
+    const summary = collaboration && run.status === "SUCCEEDED" && step.stepNo === run.steps.length;
+    if (collaboration) {
+        const task = collaboration.tasks.find(t => t.outputStep === step.stepNo);
+        if (task) append(header, "small", task.taskId + " · 任务产出");
+        if (step.stepNo === 1) append(header, "small", "任务拆解");
+        if (summary) {
+            article.classList.add("conclusion");
+            append(header, "strong", "协作结论");
+        }
+    }
+    if (turn?.replyTo) {
+        const source = run.steps.find(s => s.stepNo === turn.replyTo);
+        jumpTo(header, run, source, "回复 #" + source.stepNo + " " + names[source.role]);
+        append(article, "blockquote", source.turn.question.text);
+    }
     if (step.status !== "SUCCEEDED") append(header, "small", states[step.status]);
-    append(header, "small", num(step.usage.total) + " token");
+    append(header, "small", num(step.usage.total) + " token" + (step.status === "SUCCEEDED" ? "" : " · 暂计"));
     if (step.answer) {
+        if (config.admin && run.status === "SUCCEEDED" && (step.turn?.phase === "SUMMARY" || summary)) {
+            const remember = append(header, "button", "存为记忆", "remember");
+            remember.onclick = () => openSettings({sourceRun:run.runId, content:step.answer, audience:"project"});
+        }
         if (canSend && [...$("mode").options].some(option => option.value === step.role)) {
             const ask = append(header, "button", "追问", "ask");
             ask.onclick = () => {
@@ -113,8 +145,24 @@ function renderStep(parent, step, run, open) {
             else body.append(chunk);
         }
     }
+    if (turn?.question) {
+        const question = append(article, "div", undefined, "question");
+        const title = append(question, "div", undefined, "line");
+        append(title, "b", "提问 @" + names[turn.question.to]);
+        const reply = run.steps.find(s => s.turn?.replyTo === step.stepNo && s.status === "SUCCEEDED");
+        if (reply) jumpTo(title, run, reply, "查看答复 #" + reply.stepNo);
+        else append(title, "small", active(run.status) && !run.steps.some(s => s.turn.phase === "SUMMARY") ? "待回答" : "待确认");
+        append(question, "p", turn.question.text);
+    }
+    const decision = collaboration?.questions.find(q => q.stepNo === step.stepNo);
+    if (decision) {
+        const panel = append(article, "div", undefined, "question");
+        append(panel, "b", decision.taskId + " · 请求确认");
+        append(panel, "p", decision.question);
+        if (decision.answer) append(panel, "p", decision.responder + " 的补答　" + decision.answer);
+    }
     const details = append(article, "details");
-    details.dataset.id = run.runId + "-" + step.stepNo;
+    details.dataset.id = article.id;
     details.open = open.has(details.dataset.id);
     append(details, "summary", "查看输入、模型和用量");
     const u = step.usage;
@@ -131,17 +179,19 @@ function renderRun(run, open) {
     turn.className = "turn";
     turn.id = "run-" + run.runId;
     const user = append(turn, "div", undefined, "user");
-    const type = run.type === "REVIEW" ? "三角色评审" : names[run.role] || run.role;
+    const type = teamModes[run.type] || names[run.role] || run.role;
     append(user, "small", time(run.createdAt) + "　我 → " + type);
     append(user, "div", run.message, "request");
     const base = baseUrl + "/runs/" + run.runId;
     for (const file of run.attachments) {
         const link = append(user, "a", file.name + " · " + num(file.characters) + " 字符 ↗", "file");
-        link.href = base + "/attachments/" + file.fileNo;
+        directHub.file(link, base + "/attachments/" + file.fileNo);
         link.target = "_blank";
         link.rel = "noopener";
         link.title = "查看提取的正文";
     }
+    if (run.discussion) renderDiscussion(turn, run);
+    if (run.collaboration) renderCollaboration(turn, run, open);
     for (const step of run.steps) renderStep(turn, step, run, open);
     if (run.error) append(turn, "p", run.error, "bad");
     const footer = append(turn, "div", undefined, "line actions");
@@ -154,15 +204,34 @@ function renderRun(run, open) {
         if (projectPath) append(footer, "a", "查看审批").href = "/#approvals";
     }
     let stats = "本轮 " + num(run.usage.total) + " token";
+    if (run.steps.some(s => s.status !== "SUCCEEDED")) stats += " · 仅含已记录用量";
     if (run.finishedAt) stats += " · " + ((Date.parse(run.finishedAt) - Date.parse(run.createdAt))/1000).toFixed(1) + " 秒";
     append(footer, "small", stats);
-    if (!active(run.status)) {
+    if (run.discussion && run.status === "RUNNING" && !run.steps.some(s => s.turn.phase === "SUMMARY")) {
+        if (run.discussion.summaryRequested) {
+            append(footer, "small", "将在三人首轮和当前发言结束后汇总");
+        } else if (canSend && config.allowReview !== false) {
+            const summarize = append(footer, "button", "提前汇总", "summarize");
+            summarize.title = "完成三人首轮和当前发言后停止答疑，未答问题列为待确认";
+            summarize.onclick = async () => {
+                summarize.disabled = true;
+                try {
+                    await api("/runs/" + run.runId + "/summarize", {});
+                    summarize.textContent = "已请求汇总";
+                } catch (e) {
+                    summarize.disabled = false;
+                    error(e.message);
+                }
+            };
+        }
+    }
+    if (!active(run.status) || run.status === "WAITING_USER") {
         const report = append(footer, "a", "本轮报告 ↗");
-        report.href = base + "/report.html";
+        directHub.file(report, base + "/report.html");
         report.target = "_blank";
         report.rel = "noopener";
         const download = append(footer, "a", "下载本轮");
-        download.href = base + "/report";
+        directHub.file(download, base + "/report", "review-" + run.runId + ".md");
         download.download = "";
     }
     return turn;
@@ -176,6 +245,8 @@ async function refresh(version, action = "poll", anchor = "") {
     const runs = detail.runs;
     const from = runs.findIndex(r => r.runId === anchor);
     if (from >= visible) visible = from + 1;
+    const waiting = runs.findIndex(r => r.status === "WAITING_USER");
+    if (waiting >= visible) visible = waiting + 1;
     const recent = runs.slice(0, visible).reverse();
     const updates = await Promise.all(recent.filter(r => !completed.has(r.runId)).map(r => api("/runs/" + r.runId)));
     if (version !== page) return;
@@ -193,12 +264,13 @@ async function refresh(version, action = "poll", anchor = "") {
     }
 
     renderThread(detail);
+    renderDecision(updates.find(run => run.status === "WAITING_USER"));
     $("history").replaceChildren(...recent.map(r => cards.get(r.runId)));
     for (const ask of $("history").querySelectorAll(".ask")) ask.hidden = $("composer").hidden;
     $("older").hidden = runs.length <= visible;
     if (action === "open") {
         const last = runs[0];
-        chooseMode(last?.type === "ASK" ? last.role : "REVIEW");
+        chooseMode(last?.type === "ASK" ? last.role : last?.type || "DISCUSS");
         if (from > 0) $("run-" + anchor).scrollIntoView({block:"start"});
         else body.scrollTop = body.scrollHeight;
     } else if (action === "older") {
@@ -218,6 +290,7 @@ async function load() {
     clearTimeout(refreshTimer);
     error();
     $("composer").hidden = $("privacy").hidden = true;
+    $("decision").hidden = true;
     $("close").hidden = $("older").hidden = $("dialogue").hidden = true;
     const threads = await api("/threads");
     if (version !== page) return;
@@ -244,7 +317,7 @@ async function load() {
     } else {
         $("title").textContent = "新建话题";
         $("composer").hidden = $("privacy").hidden = !canSend;
-        chooseMode("REVIEW");
+        chooseMode("DISCUSS");
         if (canSend) $("prompt").focus();
     }
 }
@@ -340,8 +413,8 @@ document.addEventListener("drop", event => {
 
 $("new").onclick = () => navigate();
 $("sample").onclick = () => {
-    $("prompt").value = "笔记列表增加「只看收藏」开关。请评审它如何与关键词搜索、归档状态和排序配合，并给出验收场景。";
-    $("mode").value = "REVIEW";
+    $("prompt").value = "笔记列表新增「只看收藏」开关。开启时应看到所有已收藏笔记，但不能打破当前列表的搜索和归档规则。请产品、后端、QA 相互核对「所有」的边界、取消收藏后的列表行为和排序，必要时向能核实的角色提问，最后给出评审结论和可验收的场景。";
+    chooseMode("DISCUSS");
     $("prompt").focus();
 };
 $("older").onclick = () => {
@@ -361,8 +434,8 @@ $("composer").onsubmit = async event => {
     if (sending || $("composer").hidden || !canSend) return;
     const mode = $("mode").value, message = $("prompt").value.trim();
     if (!message && !files.length) return error("请输入问题或添加附件。");
-    const payload = {threadId:threadId || null, type:mode === "REVIEW" ? "REVIEW" : "ASK", message};
-    if (mode !== "REVIEW") payload.role = mode;
+    const payload = {threadId:threadId || null, type:teamModes[mode] ? mode : "ASK", message};
+    if (payload.type === "ASK") payload.role = mode;
     const key = JSON.stringify(payload);
     if (pending?.key !== key) pending = {key, requestId:crypto.randomUUID()};
     const request = {requestId:pending.requestId, ...payload};
@@ -401,15 +474,56 @@ function chooseMode(value) {
 }
 
 function updateMode() {
-    const mode = $("mode").value === "REVIEW" ? config.reviewMode : config.askMode;
+    const value = $("mode").value;
+    const mode = teamModes[value] ? config.reviewMode : config.askMode;
     $("submit").textContent = mode === "APPROVAL" ? "提交审批" : "发送";
-    $("privacy").textContent = mode === "APPROVAL" ? "审批通过后才会发送给模型 · 经授权的审批人可查看附件正文"
-        : "本话题可继续引用附件正文 · 发送会调用模型并消耗额度";
+    if (!canSend) return;
+    let limit = "";
+    if (value === "DISCUSS") {
+        $("introText").textContent = "上传 PRD 或直接输入问题。产品、后端和 QA 会在这里交换意见、互相提问，最后由产品经理汇总评审结论。";
+        limit = "首轮 3 人 · 最多 " + config.discussionReplyLimit + " 次答疑 · 1 次汇总　";
+    } else if (value === "COLLAB") {
+        $("introText").textContent = "产品拆解任务，后端和 QA 按依赖逐项处理，必要时向你提问。你可以在原话题补答，最后由产品汇总。";
+        limit = "只读协作 · 最多 12 个任务、16 步" + (mode === "APPROVAL" ? " · 缺少决策时本轮中断，须另开话题审批" : "") + "　";
+    } else if (value === "REVIEW") {
+        $("introText").textContent = "产品经理、后端工程师、QA 依次评审，每人发言一次。";
+    } else {
+        $("introText").textContent = "本次由" + (names[value] || value) + "单独回答，后续可在同一话题切换角色。";
+    }
+    $("privacy").textContent = limit + (mode === "APPROVAL" ? "审批通过后才会发送给模型 · 审批人可查看附件正文"
+        : "本话题可继续引用附件正文 · 发送会调用模型并消耗额度");
+}
+
+function jumpTo(parent, run, step, label) {
+    const button = append(parent, "button", label, "jump");
+    button.onclick = () => $(run.runId + "-" + step.stepNo).scrollIntoView({block:"start"});
+}
+
+function renderDiscussion(parent, run) {
+    const bar = append(parent, "div", undefined, "discussion");
+    const progress = append(bar, "div", undefined, "line");
+    const done = run.steps.filter(s => s.status === "SUCCEEDED");
+    const replies = done.filter(s => s.turn.phase === "REPLY").length;
+    const summary = run.steps.find(s => s.turn.phase === "SUMMARY");
+    const pending = run.discussion.pendingQuestions;
+    append(progress, "b", "群聊评审");
+    append(progress, "small", "首轮 " + Math.min(done.length, 3) + "/3　答疑 " + replies + "/" + run.discussion.replyLimit);
+    if (summary) jumpTo(progress, run, summary, run.discussion.conclusion ? "查看结论 ↓" : "查看汇总进度 ↓");
+    renderMembers(bar, run);
+    if (pending.length) {
+        const line = append(bar, "div", undefined, "line");
+        append(line, "small", summary || !active(run.status) ? "待确认" : "待回答");
+        for (const no of pending) {
+            const source = run.steps.find(s => s.stepNo === no);
+            jumpTo(line, run, source, "#" + no + " → " + names[source.turn.question.to]);
+        }
+    }
 }
 
 async function init() {
     $("platformBack").hidden = !projectPath;
     config = await api("/project");
+    $("hubSettings").hidden = !config.admin;
     $("project").textContent = config.projectId + " · " + config.environment;
     if (config.allowReview === false) $("mode").replaceChildren();
     if (config.askMode !== "DISABLED") {
@@ -424,5 +538,124 @@ async function init() {
     }
     window.addEventListener("hashchange", () => load().catch(e => error(e.message)));
     await load();
+    setTimeout(checkInbox, 10000);
 }
 init().catch(e => error(e.message));
+
+// 飞书和自主任务也会追加消息。更新列表时保留当前话题、输入内容和待上传附件。
+async function checkInbox() {
+    try {
+        if (document.hidden || sending) return;
+        const version = page;
+        const threads = await api("/threads");
+        if (version !== page || JSON.stringify(threads) === JSON.stringify(listedThreads)) return;
+        const previous = listedThreads.find(t => t.threadId === threadId);
+        const next = threads.find(t => t.threadId === threadId);
+        renderThreads(threads);
+        if (next && next.updatedAt !== previous?.updatedAt) await refresh(++page);
+    } catch (e) {
+        error(e.message);
+    } finally {
+        setTimeout(checkInbox, 10000);
+    }
+}
+
+function renderMembers(bar, run) {
+    const members = append(bar, "div", undefined, "members");
+    for (const role of ["pm", "backend", "qa"]) {
+        const steps = run.steps.filter(s => s.role === role);
+        const member = append(members, "div", undefined, role);
+        append(member, "b", names[role]);
+        const speaking = steps.some(s => s.status === "RUNNING");
+        const count = steps.filter(s => s.status === "SUCCEEDED").length;
+        append(member, "small", (speaking ? "发言中" : count + " 次发言") + " · "
+            + num(steps.reduce((sum,s) => sum + s.usage.total, 0)) + " token");
+    }
+}
+
+function renderCollaboration(parent, run, open) {
+    const c = run.collaboration;
+    const panel = append(parent, "div", undefined, "discussion");
+    const header = append(panel, "div", undefined, "line");
+    const done = c.tasks.filter(t => t.status === "SUCCEEDED").length;
+    append(header, "b", "自主协作");
+    append(header, "small", "完成 " + done + "/" + c.tasks.length + " 项　已用 " + run.steps.length + "/" + c.callLimit + " 步");
+    if (run.status === "SUCCEEDED") jumpTo(header, run, run.steps.at(-1), "查看结论 ↓");
+    renderMembers(panel, run);
+    const taskStates = {PENDING:"等待依赖", READY:"就绪", BLOCKED:"等待协助", RUNNING:"处理中"};
+    const list = append(panel, "ol", undefined, "taskList");
+    for (const task of c.tasks) {
+        const item = append(list, "li");
+        const row = append(item, "div", undefined, "line");
+        append(row, "b", task.taskId + "　" + names[task.owner]);
+        if (task.parentId) append(row, "small", "来自 " + task.parentId);
+        if (task.dependsOn.length) append(row, "small", "依赖 " + task.dependsOn.join("、"));
+        append(row, "span", taskStates[task.status] || states[task.status], "state " + task.status);
+        const step = run.steps.find(s => s.stepNo === task.outputStep);
+        if (step) jumpTo(row, run, step, "产出 #" + step.stepNo);
+        append(item, "p", task.goal);
+        const result = c.events.find(e => e.taskId === task.taskId && e.type === "COMPLETE");
+        if (result) {
+            const view = append(item, "details");
+            view.dataset.id = run.runId + "-" + task.taskId;
+            view.open = open.has(view.dataset.id);
+            append(view, "summary", "查看任务结论");
+            append(view, "p", result.payload);
+        }
+    }
+    if (c.exitReason && run.status !== "SUCCEEDED") append(panel, "p", c.summary || c.exitReason, "request");
+    if (!c.events.length) return;
+    const log = append(panel, "details");
+    log.dataset.id = run.runId + "-events";
+    log.open = open.has(log.dataset.id);
+    append(log, "summary", "任务流转 · " + c.events.length + " 条");
+    for (const event of c.events) {
+        const context = [event.stepNo && "#" + event.stepNo, event.taskId, names[event.actor] || event.actor].filter(Boolean);
+        append(log, "p", time(event.at) + "　" + context.join(" · ") + "　" + event.type + "　" + (event.payload || ""));
+    }
+}
+
+// 表单独立于轮询刷新的历史区，只有待答问题变化时才清空输入。
+function renderDecision(run) {
+    const form = $("decision");
+    const question = run?.collaboration?.questions.find(q => q.status === "OPEN");
+    form.hidden = !question;
+    if (!question) return;
+    const key = run.runId + "/" + question.questionId;
+    if (form.dataset.question === key) return;
+    form.dataset.question = key;
+    const approved = run.collaboration.approvalRequired || config.reviewMode === "APPROVAL";
+    const own = run.collaboration.submittedBy === config.account;
+    const canAnswer = own && config.canSubmit && config.allowReview && !approved;
+    $("decisionHeading").textContent = "需要你确认 · " + question.taskId;
+    $("decisionText").textContent = question.question;
+    $("decisionAnswer").value = "";
+    $("decisionAnswer").hidden = $("resumeCollab").hidden = !canAnswer;
+    $("stopCollab").hidden = !config.admin && !(own && config.canSubmit);
+    $("decisionHint").textContent = approved ? "有审批要求，须终止后另开话题提交完整需求。"
+        : canAnswer ? "Pi 已释放。补答后沿用本轮任务继续，调用模型会消耗额度。" : "等待提交人处理。";
+    const submit = async stop => {
+        const answer = $("decisionAnswer").value.trim();
+        if (!stop && !canAnswer) return;
+        if (!stop && !answer) return error("请先填写补充决策。");
+        if (stop && !confirm("终止后会保留已完成的步骤和用量。本轮无法继续，确定终止？")) return;
+        const base = "/runs/" + run.runId + "/collab/";
+        const version = page;
+        $("resumeCollab").disabled = $("stopCollab").disabled = true;
+        error();
+        try {
+            if (stop) await api(base + "terminate", {questionId:question.questionId});
+            else await api(base + "questions/" + encodeURIComponent(question.questionId) + "/answer", {answer});
+            if (version === page) await refresh(++page);
+        } catch (e) {
+            if (threadId === run.threadId) error(e.message);
+        } finally {
+            $("resumeCollab").disabled = $("stopCollab").disabled = false;
+        }
+    };
+    form.onsubmit = event => {
+        event.preventDefault();
+        submit(false);
+    };
+    $("stopCollab").onclick = () => submit(true);
+}

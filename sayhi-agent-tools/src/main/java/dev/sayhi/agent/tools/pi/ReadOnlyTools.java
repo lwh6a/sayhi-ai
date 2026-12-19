@@ -21,8 +21,19 @@ public final class ReadOnlyTools {
         }
     }
 
-    public void configure(ProcessBuilder builder, Path definitions, List<String> attachments) {
-        builder.command().addAll(List.of("--tools", "read,grep,find,ls",
+    /** 群聊轮只注册 ask_peer，协作轮只注册协作提议工具，两种模式互不混用。 */
+    public void configure(ProcessBuilder builder, Path definitions, List<String> attachments, String discussionRole,
+                          String collabRole) {
+        String tools = "read,grep,find,ls";
+        if (discussionRole != null) {
+            builder.environment().put("SAYHI_DISCUSSION_ROLE", discussionRole);
+            tools += ",ask_peer";
+        }
+        if (collabRole != null) {
+            builder.environment().put("SAYHI_COLLAB_ROLE", collabRole);
+            tools += ",propose_tasks,delegate,request_help,complete_task,ask_user";
+        }
+        builder.command().addAll(List.of("--tools", tools,
                 "--no-approve", "--no-extensions", "--extension", extension.toString()));
         builder.environment().put("SAYHI_DEFINITIONS", definitions.toString());
         builder.environment().put("SAYHI_ATTACHMENTS", String.join("\n", attachments));

@@ -12,7 +12,16 @@ mvn -B -ntp -DskipTests package
 java -jar sayhi-agent-hub/target/sayhi-agent-hub.jar
 ```
 
-服务监听 `127.0.0.1:8098`。请从同一台电脑的 [工作页](http://127.0.0.1:8098/) 或 HTTP 客户端访问。当前没有多用户身份验证，请勿将端口转发到公网。
+服务监听 `127.0.0.1:8098`。请从同一台电脑的 [工作页](http://127.0.0.1:8098/) 或 HTTP 客户端访问。独立模式默认信任本机使用者，请勿将端口转发到公网。若单独设置 `SAYHI_HUB_TOKEN`，本机 HTTP 访问需要发送对应的 Bearer 令牌，浏览器工作页建议使用托管模式。
+
+| 入口 | 启动方式 |
+| --- | --- |
+| 独立模式 | `./start.command`，默认 `SAYHI_MODE=standalone` |
+| 独立模式与飞书 | `./start.command --feishu`，详见[群消息接入](../docs/feishu.md) |
+| 托管模式 | `./start-platform.command --with-hub`，自动配置 `SAYHI_MODE=managed` 和共享服务令牌 |
+| 托管模式与飞书 | 完成[身份绑定](../docs/platform.md#外部身份绑定)后运行 `./start-platform.command --with-hub --feishu` |
+
+两种模式均可在「Hub 设置」中维护[长期记忆与自主任务](../docs/autonomy.md)。独立与托管切换前先停止旧 Hub，保持相同的项目、环境和数据目录。已经启用的规则也会保留。
 
 只构建 Hub 及其依赖时，在根目录执行 `mvn -B -ntp -DskipTests -pl sayhi-agent-hub -am package`。Worker、Tools、Bot 和 Web 的 JAR 都会打入可执行包。Web 由同一个端口提供，Pi 仍按角色步骤启动。运行 Java 客户端示例时请用上面的全量构建命令同时编译 Starter。
 
@@ -52,6 +61,10 @@ export SAYHI_DATA_DIR="$HOME/.sayhi/my-notes"
 
 默认使用 Pi 的模型设置。若需固定模型，请将 `SAYHI_MODEL` 设置成 Pi 可用的 `provider/model` 标识。也可以分别设置 `SAYHI_PM_MODEL`、`SAYHI_BACKEND_MODEL` 和 `SAYHI_QA_MODEL`。单个角色的配置优先。若使用自备的 Pi，请把 `SAYHI_PI_EXECUTABLE` 设为可执行文件的绝对路径。
 
+Hub 常驻期间，只有执行角色发言才启动 Pi 进程。默认安装从 npm 包清单读取版本。自定义启动脚本或独立二进制使用 `custom-` 加文件内容摘要作为版本标识。如果脚本内容没变，脚本调用的外部程序更新不会改变该标识。
+
+通过 `SAYHI_DISCUSSION_REPLY_LIMIT` 设置每场群聊的额外答疑次数，范围 1 至 12，默认 6。三人首轮和最后一次产品汇总单独计算。比如 `SAYHI_DISCUSSION_REPLY_LIMIT=3 ./start.command` 最多安排 7 次发言。已提交的任务沿用提交时的次数上限。
+
 配置入口是 [application.yml](../sayhi-agent-hub/src/main/resources/application.yml)。修改设置后重启服务。登录凭据留在 Pi 的用户目录。
 
 ## 本机记录
@@ -60,7 +73,7 @@ export SAYHI_DATA_DIR="$HOME/.sayhi/my-notes"
 
 | 位置 | 数据 |
 | --- | --- |
-| `db/hub.mv.db` | 话题、任务、会话、步骤及附件元数据 |
+| `db/hub.mv.db` | 话题、任务、会话、步骤、附件元数据、飞书话题映射与投递状态、记忆和自主任务 |
 | `sessions/` | 各角色的 Pi 原始会话 |
 | `workspaces/` | 固定版本的源码与角色资料 |
 | `runs/<runId>/attachments/<fileNo>.txt` | 编号保存的附件正文。Hub 不归档原始上传文件 |
@@ -69,7 +82,7 @@ export SAYHI_DATA_DIR="$HOME/.sayhi/my-notes"
 | `runs/<runId>/trace.jsonl` | 模型可见输出、工具参数、结果和用量事件 |
 | `runs/<runId>/run.json`、`usage.json` | 任务详情及分角色统计 |
 
-首次启动会自动创建 `agent_attachment` 表，原话题和会话继续保留。关闭话题后仍能查看已上传的正文。运行记录可能包含代码原文、文件路径、附件和对话内容。请将整个数据目录视为私有资料。发布项目时只取源码，避免直接压缩运行过的目录。
+启动时自动补建缺少的表。群聊使用 `agent_discussion` 保存答疑上限及提前汇总标记，使用 `agent_discussion_turn` 保存发言阶段、提问与答复关系。升级时保留原有话题和会话，同时更新 Hub、平台与使用方 SDK。关闭话题后仍能查看已上传的正文。运行记录可能包含代码原文、文件路径、附件和对话内容。请将整个数据目录视为私有资料。发布项目时只取源码，避免直接压缩运行过的目录。
 
 ## 可选的 MySQL 存储
 
@@ -84,4 +97,5 @@ export SAYHI_DATA_DIR="$HOME/.sayhi/my-notes"
 - **本地 H2**　在每个项目的数据目录下，将 `db/runner.mv.db` 复制为 `db/hub.mv.db`，保留原文件。如果目标库已存在，请先确认使用哪一份，避免覆盖新数据。项目标识、环境和数据目录保持不变。
 - **平台数据库**　仅当已有 `platform_project` 表且端口列仍为 `runner_port` 时，在平台库执行 `ALTER TABLE platform_project RENAME COLUMN runner_port TO hub_port`。项目业务库无需改表。
 - **私有配置**　将 `sayhi.runner` 改为 `sayhi.hub`，将 `sayhi.platform.runner-tokens` 改为 `sayhi.platform.hub-tokens`。环境变量改用 `SAYHI_HUB_PORT` 和 `SAYHI_HUB_TOKEN`。启用了服务令牌的部署，请在启动前确认 Hub 和平台都已使用新名称，旧变量不会生效。
-- **调用方**　原项目接口仍使用 `/api/v1`。如自行读取平台项目概览，响应中的 `runner` 字段已改为 `hub`。联合启动命令为 `./start-platform.command --with-hub`。
+- **调用方**　Hub 项目接口仍使用 `/api/v1`。平台概览的 `runner` 字段已改为 `hub`。托管部署请同步更新平台、Hub、Starter，并按[直连协议](../docs/platform.md#直连协议)替换原有业务转发地址。独立 Hub 不能作为托管项目登记。
+- **新增表**　Hub 新增 `hub_feishu_message`、`hub_memory`、`hub_routine`、`hub_trigger_run`，Platform 新增 `platform_detached`。默认启动时执行各自 `schema.sql` 的建表语句。自行管理 MySQL 建表权限时请提前应用新增定义。

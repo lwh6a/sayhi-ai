@@ -22,7 +22,8 @@ public class PiCommand {
         this.tools = new ReadOnlyTools(settings.dataDir());
     }
 
-    public ProcessBuilder build(String sessionId, String role, String model, List<String> attachments) throws IOException {
+    public ProcessBuilder build(String sessionId, String role, String model, List<String> attachments,
+                                boolean allowQuestions, boolean collab) throws IOException {
         var profile = settings.roles().get(role);
         Path docs = workspace.definitions();
         Path roleDir = docs.resolve("agents").resolve(profile.directory());
@@ -33,7 +34,7 @@ public class PiCommand {
         builder.directory(workspace.source().toFile());
         builder.environment().keySet().retainAll(Set.of("HOME", "PATH", "USER", "LANG", "TMPDIR",
                 "PI_CODING_AGENT_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "NODE_EXTRA_CA_CERTS"));
-        tools.configure(builder, docs, attachments);
+        tools.configure(builder, docs, attachments, allowQuestions ? role : null, collab ? role : null);
 
         List<String> command = builder.command();
         command.addAll(List.of("--no-mcp", "--no-prompt-templates", "--no-context-files", "--no-skills"));

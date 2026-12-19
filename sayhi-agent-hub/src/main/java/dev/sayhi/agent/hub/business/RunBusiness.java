@@ -6,8 +6,11 @@ import dev.sayhi.agent.api.RunAccepted;
 import dev.sayhi.agent.api.RunType;
 import dev.sayhi.agent.api.SubmitRunRequest;
 import dev.sayhi.agent.api.control.ExecutionPolicy;
+import dev.sayhi.agent.api.control.HubAccess.Subject;
+import dev.sayhi.agent.hub.control.HubAuthority;
 import dev.sayhi.agent.hub.business.DocumentReader.Document;
 import dev.sayhi.agent.hub.manager.RunManager;
+import dev.sayhi.agent.hub.job.Routine.Trigger;
 import dev.sayhi.agent.tools.ContentHash;
 import dev.sayhi.agent.tools.SecretRedactor;
 import dev.sayhi.agent.worker.ProjectProperties;
@@ -21,19 +24,31 @@ public class RunBusiness {
     private final ProjectProperties settings;
     private final RunManager manager;
     private final ObjectMapper json;
+    private final HubAuthority authority;
 
-    public RunBusiness(ProjectProperties settings, RunManager manager, ObjectMapper json) {
+    public RunBusiness(ProjectProperties settings, RunManager manager, ObjectMapper json, HubAuthority authority) {
         this.settings = settings;
         this.manager = manager;
         this.json = json;
+        this.authority = authority;
     }
 
     public RunAccepted submit(SubmitRunRequest request, List<Document> files) {
-        return submit(request, files, ExecutionPolicy.LOCAL);
+        return submitAs(request, files, authority.user());
+    }
+
+    public RunAccepted submitAs(SubmitRunRequest request, List<Document> files, Subject subject) {
+        if (request == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "缺少请求");
+        return save(request, files, authority.policy(subject, request.type(), request.role()), null);
+    }
+
+    public RunAccepted trigger(SubmitRunRequest request, Subject subject, Trigger trigger) {
+        return save(request, List.of(), authority.policy(subject, request.type(), request.role()), trigger);
     }
 
     // 提交和关闭在同一把锁内完成短事务，避免并发关闭后仍插入任务。
-    public synchronized RunAccepted submit(SubmitRunRequest request, List<Document> files, ExecutionPolicy policy) {
+    private synchronized RunAccepted save(SubmitRunRequest request, List<Document> files, ExecutionPolicy policy,
+                                          Trigger trigger) {
         if (request == null || policy == null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "缺少请求或执行策略");
         }
@@ -54,15 +69,16 @@ public class RunBusiness {
         if (request.type() == RunType.ASK && (request.role() == null || !settings.roles().containsKey(request.role()))) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择可用的提问角色");
         }
-        if (request.type() == RunType.REVIEW && request.role() != null) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "三方评审不需要指定单个角色");
+        if (request.type() != RunType.ASK && request.role() != null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "多人评审不需要指定单个角色");
         }
         try {
             StringBuilder payload = new StringBuilder(json.writeValueAsString(request));
+            if (!"local".equals(policy.actor())) payload.append('\n').append(policy.actor());
             for (Document file : files) {
                 payload.append('\n').append(file.name()).append(':').append(file.sha256());
             }
-            return manager.submit(request, ContentHash.sha256(payload.toString()), files, policy);
+            return manager.submit(request, ContentHash.sha256(payload.toString()), files, policy, trigger);
         } catch (JsonProcessingException e) {
             throw new IllegalStateException(e);
         }

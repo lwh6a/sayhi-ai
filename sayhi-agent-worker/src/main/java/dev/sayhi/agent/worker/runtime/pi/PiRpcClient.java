@@ -2,6 +2,8 @@ package dev.sayhi.agent.worker.runtime.pi;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.sayhi.agent.api.CollabDecision;
+import dev.sayhi.agent.api.DiscussionTurn.Question;
 import dev.sayhi.agent.api.TokenUsage;
 import dev.sayhi.agent.tools.SecretRedactor;
 import dev.sayhi.agent.tools.pi.ReadOnlyTools;
@@ -14,6 +16,7 @@ import dev.sayhi.agent.worker.workspace.WorkspaceProvider;
 import java.io.BufferedWriter;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.StringJoiner;
@@ -38,15 +41,25 @@ public class PiRpcClient {
         this.workspace = workspace;
     }
 
-    public record Reply(String answer, long sessionTokens) {}
+    public record Reply(String answer, long sessionTokens, Question question, CollabDecision decision) {}
+
+    /** 协作轮每次步骤只接受一次结构化决定，工具名与动作必须一致。 */
+    private static final Map<String, CollabDecision.Action> COLLAB_TOOLS = Map.of(
+            "propose_tasks", CollabDecision.Action.PLAN,
+            "delegate", CollabDecision.Action.DELEGATE,
+            "request_help", CollabDecision.Action.HELP,
+            "complete_task", CollabDecision.Action.COMPLETE,
+            "ask_user", CollabDecision.Action.ASK_USER);
 
     public Reply ask(String runId, int step, String role, String model, Session session, String prompt,
-                     List<String> attachments, Consumer<Progress> onProgress) throws InterruptedException, IOException {
+                     List<String> attachments, boolean allowQuestions, boolean collab, Consumer<Progress> onProgress)
+            throws InterruptedException, IOException {
         try (var trace = new RunTrace(json, workspace.runDirectory(runId), step, role);
              var executor = Executors.newVirtualThreadPerTaskExecutor()) {
-            Process process = command.build(session.id(), role, model, attachments).start();
+            Process process = command.build(session.id(), role, model, attachments, allowQuestions, collab).start();
             try {
-                var future = executor.submit(() -> exchange(process, session, prompt, trace, onProgress));
+                var future = executor.submit(() -> exchange(process, session, prompt, trace, onProgress,
+                        allowQuestions ? role : null, collab ? role : null));
                 Reply reply = future.get(settings.stepTimeout().toMillis(), TimeUnit.MILLISECONDS);
                 process.waitFor(3, TimeUnit.SECONDS);
                 return reply;
@@ -67,11 +80,13 @@ public class PiRpcClient {
     }
 
     private Reply exchange(Process process, Session session, String prompt, RunTrace trace,
-                           Consumer<Progress> onProgress) throws IOException {
+                           Consumer<Progress> onProgress, String discussionRole, String collabRole) throws IOException {
         try (var reader = process.inputReader(StandardCharsets.UTF_8);
              var writer = process.outputWriter(StandardCharsets.UTF_8)) {
             send(writer, Map.of("id", "scope", "type", "get_commands"));
             TokenUsage before = null;
+            Question question = null;
+            CollabDecision decision = null;
             TokenUsage current = TokenUsage.ZERO;
             String provider = "", model = "", answer = "", reason = "";
             int calls = 0, tools = 0, failed = 0, compactions = 0;
@@ -117,7 +132,7 @@ public class PiRpcClient {
                                 if (!"stop".equals(reason) || answer.isBlank()) {
                                     throw new WorkerException("Pi 未返回完整答复，结束原因 " + reason);
                                 }
-                                return new Reply(answer, total.getTotal());
+                                return new Reply(answer, total.getTotal(), question, decision);
                             }
                         }
                         continue;
@@ -145,6 +160,24 @@ public class PiRpcClient {
                     }
                     case "tool_execution_end" -> {
                         boolean error = event.path("isError").asBoolean();
+                        if (!error && "ask_peer".equals(event.path("toolName").asText())) {
+                            JsonNode details = event.path("result").path("details");
+                            String to = details.path("to").asText("");
+                            String text = details.path("text").asText("").strip();
+                            if (discussionRole == null || question != null || to.equals(discussionRole)
+                                    || !List.of("pm", "backend", "qa").contains(to)
+                                    || text.isBlank() || text.codePointCount(0, text.length()) > 400) {
+                                throw new WorkerException("群聊提问的发言人、接收人或内容无效");
+                            }
+                            question = new Question(to, SecretRedactor.redact(text));
+                        }
+                        if (!error && collabRole != null && COLLAB_TOOLS.containsKey(event.path("toolName").asText())) {
+                            if (decision != null) {
+                                throw new WorkerException("每次协作步骤只接受一次结构化决定");
+                            }
+                            decision = collabDecision(COLLAB_TOOLS.get(event.path("toolName").asText()),
+                                    event.path("result").path("details"));
+                        }
                         tools++;
                         if (error) failed++;
                         trace.write("tool_end", calls, Map.of("id", event.path("toolCallId").asText(),
@@ -172,6 +205,39 @@ public class PiRpcClient {
             }
             throw new WorkerException("Pi 在任务完成前退出，请检查本机运行环境");
         }
+    }
+
+    /** 只做结构校验：角色、引用、防环和限额由 Hub 决定，模型给的编号一律不采信为正式编号。 */
+    private CollabDecision collabDecision(CollabDecision.Action action, JsonNode details) {
+        if (!action.name().equals(details.path("action").asText())) {
+            throw new WorkerException("协作提议的动作与工具不一致");
+        }
+        if (action == CollabDecision.Action.COMPLETE || action == CollabDecision.Action.ASK_USER) {
+            String text = SecretRedactor.redact(details.path("text").asText("").strip());
+            if (text.isBlank() || text.length() > 1200) {
+                throw new WorkerException("协作提议的内容为空或过长");
+            }
+            return new CollabDecision(action, text, List.of());
+        }
+        var proposals = new ArrayList<CollabDecision.Proposal>();
+        for (JsonNode item : details.path("tasks")) {
+            String id = item.path("id").asText("").strip();
+            String owner = item.path("owner").asText("").strip();
+            String goal = SecretRedactor.redact(item.path("goal").asText("").strip());
+            if (id.isBlank() || id.length() > 16 || owner.isBlank() || goal.isBlank() || goal.length() > 600) {
+                throw new WorkerException("协作提议的任务编号、负责人或目标无效");
+            }
+            var dependsOn = new ArrayList<String>();
+            for (JsonNode dependency : item.path("dependsOn")) {
+                String value = dependency.asText("").strip();
+                if (!value.isBlank()) dependsOn.add(value);
+            }
+            proposals.add(new CollabDecision.Proposal(id, owner, goal, List.copyOf(dependsOn)));
+        }
+        if (proposals.isEmpty() || proposals.size() > 12) {
+            throw new WorkerException("协作提议的任务数量无效");
+        }
+        return new CollabDecision(action, null, List.copyOf(proposals));
     }
 
     private void send(BufferedWriter writer, Map<String, String> request) throws IOException {

@@ -10,6 +10,8 @@ server:
         http-only: true
 
 spring:
+  config:
+    import: "optional:file:./.local/platform-private.yml"
   application:
     name: sayhi-agent-platform
   web:
@@ -17,8 +19,7 @@ spring:
       static-locations: classpath:/platform/,classpath:/static/
   servlet:
     multipart:
-      max-file-size: 10MB
-      max-request-size: 21MB
+      enabled: false
   datasource:
     url: jdbc:h2:file:${SAYHI_PLATFORM_DATA_DIR:${user.dir}/.local/platform}/db/platform;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_ON_EXIT=FALSE
     username: sa
@@ -32,6 +33,8 @@ spring:
 sayhi:
   platform:
     admin-token: "${SAYHI_PLATFORM_ADMIN_TOKEN:}"
-    hub-tokens:
-      8098: "${SAYHI_HUB_TOKEN:}"
+    hub-port: ${SAYHI_HUB_PORT:8098}
+    hub-token: "${SAYHI_HUB_TOKEN:}"
+    hub-tokens: {}
     accounts: []
+    bindings: []

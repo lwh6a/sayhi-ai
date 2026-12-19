@@ -7,18 +7,19 @@ const roleNames = {pm:"产品经理", backend:"后端工程师", qa:"QA 工程�
 const accounts = {ADMIN:"管理员", MEMBER:"项目成员", REVIEWER:"审批人", VIEWER:"只读用户"};
 const modes = {OPEN:"直接执行", APPROVAL:"审批后执行", DISABLED:"停用"};
 const states = {PENDING_APPROVAL:"待审批", QUEUED:"排队中", RUNNING:"执行中", SUCCEEDED:"已完成",
-    FAILED:"失败", INTERRUPTED:"已中断", REJECTED:"已驳回"};
-const tones = {PENDING_APPROVAL:"warn", QUEUED:"live", RUNNING:"live", SUCCEEDED:"good", FAILED:"bad", REJECTED:"bad"};
+    FAILED:"失败", INTERRUPTED:"已中断", REJECTED:"已驳回", WAITING_USER:"等待确认", CANCELLED:"已终止"};
+const tones = {PENDING_APPROVAL:"warn", WAITING_USER:"warn", QUEUED:"live", RUNNING:"live", SUCCEEDED:"good", FAILED:"bad", REJECTED:"bad"};
 const number = value => value.toLocaleString("zh-CN");
 const money = value => value == null ? "未定价" : value === 0 ? "$0" : value < 0.000001 ? "< $0.000001"
     : "$" + value.toLocaleString("en-US", {minimumFractionDigits:2, maximumFractionDigits:6});
 const time = value => new Date(value).toLocaleString("zh-CN", {timeZone:"Asia/Shanghai", hour12:false});
 const roleName = code => roleNames[code] || code;
+const taskName = task => ({DISCUSS:"群聊评审", REVIEW:"顺序评审", COLLAB:"自主协作"})[task.type] || roleName(task.role);
 const prefix = "/api/platform";
 const projectPath = p => "/projects/" + encodeURIComponent(p.key);
 const projectApi = p => projectPath(p) + "/api/v1";
 const admin = () => user?.role === "ADMIN";
-const active = status => ["PENDING_APPROVAL", "QUEUED", "RUNNING"].includes(status);
+const active = status => ["PENDING_APPROVAL", "QUEUED", "RUNNING", "WAITING_USER"].includes(status);
 let user, page = "overview", projects = [], prices = [], revision = 0, timer;
 let selectedProject, selectedTask, roleFields = [];
 
@@ -53,6 +54,7 @@ function error(message = "") {
 }
 
 function requireLogin() {
+    directHub.clear();
     clearTimeout(timer);
     user = null;
     projects = [];
@@ -70,7 +72,7 @@ async function api(path, method = "GET", data) {
         options.headers = {"Content-Type":"application/json"};
         options.body = JSON.stringify(data);
     }
-    const response = await fetch(path, options);
+    const response = await directHub.request(path, options);
     if (response.status === 204) return;
     if (response.status === 401 && path !== prefix + "/login") {
         requireLogin();
@@ -103,6 +105,14 @@ async function loadProject(project) {
         const data = await api(prefix + projectPath(project) + "/overview");
         const result = {...project, ...data};
         if (page === "threads") result.threads = await api(projectApi(project) + "/threads");
+        if (["overview", "tasks", "approvals"].includes(page)) {
+            const visible = result.hub.tasks.filter(task => page !== "approvals" || task.status === "PENDING_APPROVAL");
+            for (let i = 0; i < visible.length; i += 200) {
+                const batch = visible.slice(i, i + 200);
+                const labels = await api(projectApi(project) + "/runs/titles", "POST", batch.map(t => t.runId));
+                for (const task of batch) task.title = labels[task.runId] || task.title;
+            }
+        }
         return result;
     } catch (e) {
         return {...project, error:e.message};
@@ -238,7 +248,7 @@ function renderTasks(list) {
         ([title,project,status,userCell,usage,actions], {p,task:t}) => {
             action(title, t.title || t.runId, () => openTask(p,t), "link title").title = t.title;
             element(title, "small", time(t.createdAt));
-            label(project, p.name, t.type === "REVIEW" ? "三角色评审" : roleName(t.role));
+            label(project, p.name, taskName(t));
             tag(status, states[t.status], tones[t.status]);
             userCell.textContent = t.submittedBy || "本机";
             usage.textContent = number(t.tokens);
@@ -264,7 +274,9 @@ function renderThreads(list) {
             updated.textContent = time(t.updatedAt);
             const row = element(actions,"div",null,"row");
             link(row, "查看", projectPath(p) + "#" + t.threadId);
-            link(row, "下载对话", projectApi(p) + "/threads/" + t.threadId + "/dialogue").download = "";
+            const download = link(row, "下载对话", "#");
+            directHub.file(download, projectApi(p) + "/threads/" + t.threadId + "/dialogue", "conversation-" + t.threadId + ".md");
+            download.download = "";
         }, "暂无匹配的会话");
 }
 
@@ -407,25 +419,53 @@ async function openTask(project, task) {
         body.replaceChildren();
         const header = element(body,"div",null,"row");
         tag(header,states[run.status],tones[run.status]);
-        element(header,"b",project.name + " · " + (run.type === "REVIEW" ? "三角色评审" : roleName(run.role)));
+        element(header,"b",project.name + " · " + taskName(run));
         element(body,"p",(task.submittedBy || "本机") + " 发起　" + time(run.createdAt),"muted");
         element(body,"code",run.runId);
         element(body,"h3","原始消息");
         element(body,"pre",run.message);
         for (const file of run.attachments) {
-            const attachment = link(element(body,"div",null,"row"),file.name + " · 查看正文 ↗",base + "/attachments/" + file.fileNo);
+            const attachment = link(element(body,"div",null,"row"),file.name + " · 查看正文 ↗","#");
+            directHub.file(attachment, base + "/attachments/" + file.fileNo);
             attachment.target = "_blank";
             attachment.rel = "noopener";
         }
         element(body,"h3","执行范围");
         element(body,"p",run.projectId + " · " + run.environment + "　代码 " + run.codeSha.slice(0,12)
             + "　角色 " + run.agentSha.slice(0,12) + "　Pi " + run.piVersion,"muted");
-        const roles = run.type === "REVIEW" ? ["pm","backend","qa"] : [run.role];
+        if (run.discussion) {
+            element(body,"p","3 人首轮发言 · 最多 " + run.discussion.replyLimit + " 次答疑 · 产品经理汇总");
+        }
+        if (run.collaboration) {
+            const c = run.collaboration;
+            element(body,"p","自主协作 · 任务 " + c.tasks.length + "/" + c.taskLimit + " · 步数 " + c.piCalls + "/" + c.callLimit);
+            if (run.status === "WAITING_USER") element(body,"p","请原提交人打开话题补答或终止本轮。","warning");
+            if (run.status === "PENDING_APPROVAL") element(body,"p","本次授权仅含当前需求，后续补充决策需要重新提交审批。","muted");
+        }
+        const roles = run.type === "ASK" ? [run.role] : ["pm","backend","qa"];
         for (const role of roles) {
-            const step = run.steps.find(s => s.role === role);
+            const steps = run.steps.filter(s => s.role === role);
+            const step = steps.at(-1);
             const model = step?.model ? step.provider + "/" + step.model
                 : task.models[role] || project.hub.info.roles.find(r => r.name === role)?.model || "Pi 默认模型";
-            element(body,"p",roleName(role) + " · " + model + (step ? " · " + number(step.usage.total) + " Token" : ""));
+            const tokens = steps.reduce((sum, s) => sum + s.usage.total, 0);
+            element(body,"p",roleName(role) + " · " + model + (step ? " · " + steps.length + " 步 · " + number(tokens) + " Token" : ""));
+        }
+        if (run.discussion?.conclusion) {
+            element(body,"h3","评审结论");
+            element(body,"pre",run.discussion.conclusion);
+        }
+        if (run.collaboration?.summary) {
+            element(body,"h3",run.status === "SUCCEEDED" ? "协作结论" : "部分结果");
+            element(body,"pre",run.collaboration.summary);
+        }
+        if (run.discussion?.pendingQuestions.length) {
+            element(body,"h3",active(run.status) ? "待回答" : "待确认");
+            for (const no of run.discussion.pendingQuestions) {
+                const source = run.steps.find(s => s.stepNo === no);
+                const question = source.turn.question;
+                element(body,"pre","#" + no + " " + roleName(source.role) + " → " + roleName(question.to) + "　" + question.text);
+            }
         }
         if (task.decidedBy) {
             element(body,"h3",run.status === "REJECTED" ? "已驳回" : "审批已通过");
@@ -435,8 +475,9 @@ async function openTask(project, task) {
         if (run.error && run.error !== task.note) element(body,"p",run.error,"warning");
         const row = element(body,"div",null,"row");
         link(row,"打开原话题 →",projectPath(project) + "#" + task.threadId + "/" + task.runId);
-        if (!active(run.status)) {
-            const report = link(row,"查看报告 ↗",base + "/report.html");
+        if (!active(run.status) || run.status === "WAITING_USER") {
+            const report = link(row,"查看报告 ↗","#");
+            directHub.file(report, base + "/report.html");
             report.target = "_blank";
             report.rel = "noopener";
         }
@@ -516,7 +557,7 @@ function start() {
         $("emptyHint").textContent = "请联系管理员为当前账号分配项目。";
     } else {
         $("emptyTitle").textContent = "接入第一个项目";
-        $("emptyHint").textContent = "先启动本机 Hub，填写它的端口。平台会读取项目、环境和 Agent 角色，保留原有会话与评审记录。";
+        $("emptyHint").textContent = "托管 Hub 启动后会自动登记。首次使用可运行 ./start-platform.command --with-hub，稍后刷新。";
     }
     navigate();
 }

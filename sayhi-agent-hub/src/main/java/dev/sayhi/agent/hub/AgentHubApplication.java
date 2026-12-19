@@ -22,6 +22,7 @@ public class AgentHubApplication {
 
     @Bean
     AgentBot agentBot(RunBusiness business, RunRepository repository) {
-        return new AgentBot(request -> business.submit(request, List.of()), repository::getRun);
+        return new AgentBot(request -> business.submit(request, List.of()), repository::getRun,
+                (request, sender) -> business.submitAs(request, List.of(), sender));
     }
 }

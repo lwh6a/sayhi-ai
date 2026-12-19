@@ -4,6 +4,10 @@ server:
   shutdown: graceful
 
 spring:
+  task:
+    scheduling:
+      pool:
+        size: 5
   application:
     name: sayhi-agent-hub
   servlet:
@@ -22,6 +26,21 @@ spring:
 
 sayhi:
   hub:
+    mode: ${SAYHI_MODE:standalone}
+    platform-endpoint: "${SAYHI_PLATFORM_ENDPOINT:http://127.0.0.1:${SAYHI_PLATFORM_PORT:8099}}"
+    feishu:
+      enabled: ${SAYHI_FEISHU_ENABLED:false}
+      app-id: "${SAYHI_FEISHU_APP_ID:}"
+      app-secret: "${SAYHI_FEISHU_APP_SECRET:}"
+      chats: "${SAYHI_FEISHU_CHATS:}"
+      users: "${SAYHI_FEISHU_USERS:}"
+      notify-chat: "${SAYHI_FEISHU_NOTIFY_CHAT:}"
+      collab-notices: ${SAYHI_FEISHU_COLLAB_NOTICES:false}
+    autonomy:
+      zone: "${SAYHI_TIME_ZONE:Asia/Shanghai}"
+      event-token: "${SAYHI_EVENT_TOKEN:}"
+      active-from: "${SAYHI_HEARTBEAT_FROM:00:00}"
+      active-until: "${SAYHI_HEARTBEAT_UNTIL:00:00}"
     project-id: ${SAYHI_PROJECT_ID:notes-demo}
     environment: ${SAYHI_ENVIRONMENT:local}
     service-token: "${SAYHI_HUB_TOKEN:}"
@@ -32,6 +51,8 @@ sayhi:
     definitions-dir: "${SAYHI_DEFINITIONS_DIR:}"
     pi-executable: ${SAYHI_PI_EXECUTABLE:${user.dir}/node_modules/.bin/pi}
     step-timeout: 12m
+    # 仅计入三人首轮发言之后的定向答疑，最后另留一次产品汇总。
+    discussion-reply-limit: ${SAYHI_DISCUSSION_REPLY_LIMIT:6}
     required-docs: [PROJECT.md, KNOWLEDGE.md, CONVENTIONS.md]
     roles:
       pm:
@@ -44,3 +65,8 @@ sayhi:
       qa:
         directory: qa-engineer
         model: "${SAYHI_QA_MODEL:${SAYHI_MODEL:}}"
+
+# SDK 调试日志可能包含消息正文和长连接地址，连接情况由 Hub 输出。
+logging:
+  level:
+    com.lark.oapi: "OFF"

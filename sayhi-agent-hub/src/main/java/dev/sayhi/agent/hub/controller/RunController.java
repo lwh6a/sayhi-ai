@@ -2,19 +2,25 @@ package dev.sayhi.agent.hub.controller;
 
 import dev.sayhi.agent.api.RunAccepted;
 import dev.sayhi.agent.api.RunDetail;
+import dev.sayhi.agent.api.RunStatus;
+import dev.sayhi.agent.api.RunType;
 import dev.sayhi.agent.api.SubmitRunRequest;
 import dev.sayhi.agent.api.ThreadDetail;
 import dev.sayhi.agent.api.ThreadSummary;
 import dev.sayhi.agent.hub.business.DocumentReader;
 import dev.sayhi.agent.hub.business.RunBusiness;
+import dev.sayhi.agent.hub.control.HubAuthority;
 import dev.sayhi.agent.hub.dao.RunRepository;
+import dev.sayhi.agent.hub.manager.RunManager;
 import dev.sayhi.agent.hub.report.RunReportWriter;
+import dev.sayhi.agent.tools.SecretRedactor;
 import dev.sayhi.agent.worker.ProjectProperties;
 import dev.sayhi.agent.worker.workspace.WorkspaceProvider;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -42,20 +48,25 @@ public class RunController {
     private final RunReportWriter reports;
     private final DocumentReader documents;
     private final WorkspaceProvider workspace;
+    private final RunManager manager;
+    private final HubAuthority authority;
 
     public RunController(ProjectProperties settings, RunBusiness business, RunRepository repository,
-                         RunReportWriter reports, DocumentReader documents, WorkspaceProvider workspace) {
+                         RunReportWriter reports, DocumentReader documents, WorkspaceProvider workspace, RunManager manager,
+                         HubAuthority authority) {
         this.settings = settings;
         this.business = business;
         this.repository = repository;
         this.reports = reports;
         this.documents = documents;
         this.workspace = workspace;
+        this.manager = manager;
+        this.authority = authority;
     }
 
     @GetMapping("/roles")
     public Set<String> roles() {
-        return settings.roles().keySet();
+        return authority.managed() ? authority.current().roles() : settings.roles().keySet();
     }
 
     @PostMapping(value = "/runs", consumes = MediaType.APPLICATION_JSON_VALUE)
@@ -66,6 +77,7 @@ public class RunController {
     @PostMapping(value = "/runs", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public ResponseEntity<RunAccepted> upload(@RequestPart("request") SubmitRunRequest request,
                                              @RequestPart("files") List<MultipartFile> files) {
+        authority.requireSubmit();
         return accepted(business.submit(request, documents.read(files)));
     }
 
@@ -76,6 +88,7 @@ public class RunController {
     @PostMapping(value = "/attachments/preview", consumes = MediaType.MULTIPART_FORM_DATA_VALUE,
             produces = "text/plain;charset=UTF-8")
     public String preview(@RequestPart("file") MultipartFile file) {
+        authority.requireSubmit();
         return documents.read(List.of(file)).getFirst().text();
     }
 
@@ -121,6 +134,7 @@ public class RunController {
     @PostMapping("/threads/{id}/close")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void close(@PathVariable String id) {
+        authority.requireSubmit();
         business.closeThread(id);
     }
 
@@ -136,10 +150,63 @@ public class RunController {
         return reports.html(repository.getRun(id));
     }
 
-    public record Project(String projectId, String environment, Set<String> roles) {}
+    public record Project(String projectId, String environment, Set<String> roles, int discussionReplyLimit,
+                          boolean canSubmit, boolean allowReview, String askMode, String reviewMode,
+                          String mode, boolean admin, String account) {}
 
     @GetMapping("/project")
     public Project project() {
-        return new Project(settings.projectId(), settings.environment(), roles());
+        var identity = authority.current();
+        return new Project(settings.projectId(), settings.environment(), roles(), settings.discussionReplyLimit(),
+                identity.canSubmit(), !"DISABLED".equals(identity.reviewMode()), identity.askMode(), identity.reviewMode(),
+                settings.mode().name(), identity.admin(), identity.account());
+    }
+
+    @PostMapping("/runs/{id}/summarize")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void summarize(@PathVariable String id) {
+        var run = repository.getRun(id);
+        authority.policy(authority.user(), run.type(), run.role());
+        manager.requestSummary(id);
+    }
+
+    public record CollabAnswerRequest(String answer) {}
+    public record TerminationRequest(String questionId) {}
+
+    /** 补答按 runId + questionId 定位。鉴权沿用审批入口，并复核当前策略是否仍免审批。 */
+    @PostMapping("/runs/{id}/collab/questions/{questionId}/answer")
+    public RunManager.CollabReceipt answer(@PathVariable String id, @PathVariable String questionId,
+                                           @RequestBody CollabAnswerRequest request) {
+        var run = repository.getRun(id);
+        if (run.type() != RunType.COLLAB) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "该任务不是协作轮");
+        }
+        var policy = authority.policy(authority.user(), run.type(), run.role());
+        String text = request == null || request.answer() == null ? "" : request.answer().strip();
+        if (text.isBlank() || text.length() > 4000 || !SecretRedactor.redact(text).equals(text)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请填写 1 到 4000 字的脱敏答复");
+        }
+        var receipt = manager.answerQuestion(id, questionId, text, policy);
+        if (receipt.status() == RunStatus.INTERRUPTED) {
+            reports.publish(repository.getRun(id));
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "项目、角色或模型策略已变化，协作已停止，请重新提交");
+        }
+        return receipt;
+    }
+
+    @PostMapping("/runs/{id}/collab/terminate")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void terminate(@PathVariable String id, @RequestBody TerminationRequest request) {
+        var run = repository.getRun(id);
+        if (run.type() != RunType.COLLAB) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "该任务不是协作轮");
+        }
+        manager.terminate(id, request.questionId(), authority.current());
+        reports.publish(repository.getRun(id));
+    }
+
+    @PostMapping("/runs/titles")
+    public Map<String, String> titles(@RequestBody List<String> ids) {
+        return repository.titles(ids);
     }
 }

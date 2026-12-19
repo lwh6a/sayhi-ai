@@ -49,10 +49,10 @@ public class OverviewQuery {
     // 审批和执行中的任务始终可见。历史列表只取最近 50 轮，完整历史通过话题查询。
     private List<HubOverview.Task> tasks(boolean active) {
         var info = policies.info();
-        String filter = active ? "IN ('PENDING_APPROVAL','QUEUED','RUNNING') ORDER BY r.seq DESC"
-                : "NOT IN ('PENDING_APPROVAL','QUEUED','RUNNING') ORDER BY r.seq DESC LIMIT 50";
+        String filter = active ? "IN ('PENDING_APPROVAL','QUEUED','RUNNING','WAITING_USER') ORDER BY r.seq DESC"
+                : "NOT IN ('PENDING_APPROVAL','QUEUED','RUNNING','WAITING_USER') ORDER BY r.seq DESC LIMIT 50";
         return db.query("""
-                SELECT r.run_id,r.thread_id,SUBSTRING(r.message,1,100) AS title,r.run_type,r.role_name,r.status,
+                SELECT r.run_id,r.thread_id,r.run_type,r.role_name,r.status,
                        r.created_at,p.submitted_by,p.decided_by,p.decided_at,p.decision_note,p.models,
                        (SELECT COALESCE(SUM(input_tokens+output_tokens+cache_read+cache_write),0)
                         FROM agent_step WHERE run_id=r.run_id) AS tokens
@@ -60,7 +60,7 @@ public class OverviewQuery {
                 WHERE r.project_id=? AND r.environment=? AND r.status
                 """ + filter, (rs, row) -> {
             Long decisionTime = rs.getObject("decided_at", Long.class);
-            return new HubOverview.Task(rs.getString("run_id"), rs.getString("thread_id"), rs.getString("title"),
+            return new HubOverview.Task(rs.getString("run_id"), rs.getString("thread_id"), "任务 " + rs.getString("run_id").substring(0, 8),
                     RunType.valueOf(rs.getString("run_type")), rs.getString("role_name"),
                     RunStatus.valueOf(rs.getString("status")), Instant.ofEpochMilli(rs.getLong("created_at")),
                     rs.getString("submitted_by"), rs.getString("decided_by"),

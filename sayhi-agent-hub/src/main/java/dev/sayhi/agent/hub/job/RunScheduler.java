@@ -1,6 +1,7 @@
 package dev.sayhi.agent.hub.job;
 
 import dev.sayhi.agent.api.RunStatus;
+import dev.sayhi.agent.api.RunType;
 import dev.sayhi.agent.hub.business.workflow.AgentWorkflow;
 import dev.sayhi.agent.hub.control.RunPolicies;
 import dev.sayhi.agent.hub.dao.RunRepository;
@@ -8,7 +9,6 @@ import dev.sayhi.agent.hub.manager.RunManager;
 import dev.sayhi.agent.hub.report.RunReportWriter;
 import dev.sayhi.agent.worker.WorkerException;
 import dev.sayhi.agent.worker.workspace.WorkspaceProvider;
-import java.io.IOException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
@@ -63,10 +63,11 @@ public class RunScheduler {
             if (!version.codeSha().equals(run.codeSha()) || !version.agentSha().equals(run.agentSha())
                     || !policies.configHash(models).equals(run.configHash())
                     || !policies.info().allowedModels().containsAll(models.values())) {
-                manager.finish(id, RunStatus.INTERRUPTED, "排队期间项目或配置版本已变更，请确认后重新提交");
+                manager.finish(id, RunStatus.INTERRUPTED, run.type() == RunType.COLLAB ? "POLICY_CHANGED"
+                        : "排队期间项目或配置版本已变更，请确认后重新提交");
             } else {
                 workflow.execute(run, models);
-                manager.finish(id, RunStatus.SUCCEEDED, null);
+                if (run.type() != RunType.COLLAB) manager.finish(id, RunStatus.SUCCEEDED, null);
             }
         } catch (InterruptedException e) {
             manager.finish(id, RunStatus.INTERRUPTED, "执行被中断");
@@ -82,11 +83,7 @@ public class RunScheduler {
 
     private void publish(String id) {
         var run = repository.getRun(id);
-        log.info("任务 {} 结束，{}，累计 {} token", id, run.status(), run.usage().getTotal());
-        try {
-            reports.save(run);
-        } catch (IOException e) {
-            log.error("任务 {} 无法导出文件，仍可从接口查询", id);
-        }
+        log.info("任务 {} 状态 {}，累计 {} token", id, run.status(), run.usage().getTotal());
+        reports.publish(run);
     }
 }

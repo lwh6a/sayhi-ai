@@ -1,14 +1,23 @@
 package dev.sayhi.agent.hub.manager;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.sayhi.agent.api.CollabDecision;
+import dev.sayhi.agent.api.CollabState;
+import dev.sayhi.agent.api.CollabState.QuestionStatus;
+import dev.sayhi.agent.api.DiscussionTurn;
 import dev.sayhi.agent.api.RunAccepted;
 import dev.sayhi.agent.api.RunDetail;
 import dev.sayhi.agent.api.RunStatus;
+import dev.sayhi.agent.api.RunType;
 import dev.sayhi.agent.api.SubmitRunRequest;
 import dev.sayhi.agent.api.control.ApprovalDecision;
 import dev.sayhi.agent.api.control.ExecutionPolicy;
+import dev.sayhi.agent.api.control.HubAccess.Identity;
 import dev.sayhi.agent.hub.business.DocumentReader.Document;
 import dev.sayhi.agent.hub.control.RunPolicies;
 import dev.sayhi.agent.hub.dao.RunRepository;
+import dev.sayhi.agent.hub.job.Routine.Trigger;
 import dev.sayhi.agent.tools.ContentHash;
 import dev.sayhi.agent.tools.SecretRedactor;
 import dev.sayhi.agent.worker.ProjectProperties;
@@ -21,6 +30,7 @@ import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -37,17 +47,23 @@ public class RunManager implements StepRecorder {
     private final ProjectProperties settings;
     private final WorkspaceProvider workspace;
     private final RunPolicies policies;
+    private final ObjectMapper json;
 
     public RunManager(JdbcTemplate db, RunRepository repository, ProjectProperties settings,
-                      WorkspaceProvider workspace, RunPolicies policies) {
+                      WorkspaceProvider workspace, RunPolicies policies, ObjectMapper json) {
         this.db = db;
         this.repository = repository;
         this.settings = settings;
         this.workspace = workspace;
         this.policies = policies;
+        this.json = json;
     }
 
-    public RunAccepted submit(SubmitRunRequest request, String hash, List<Document> files, ExecutionPolicy policy) {
+    /** 补答受理结果。同内容重试返回原受理回执，不会重新入队。 */
+    public record CollabReceipt(String questionId, String receipt, RunStatus status) {}
+
+    public RunAccepted submit(SubmitRunRequest request, String hash, List<Document> files, ExecutionPolicy policy,
+                              Trigger trigger) {
         var existing = db.query("""
                 SELECT run_id,thread_id,status,payload_hash FROM agent_run
                 WHERE project_id=? AND environment=? AND request_id=?
@@ -75,6 +91,10 @@ public class RunManager implements StepRecorder {
             if (repository.requireThread(thread).closed()) {
                 throw new ResponseStatusException(HttpStatus.CONFLICT, "话题已关闭，请新建话题");
             }
+            lockThread(thread);
+            if (frozenThread(thread)) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "话题内的协作轮尚未结束，请先补答或终止");
+            }
             if (db.queryForObject("SELECT COUNT(*) FROM agent_run WHERE thread_id=? AND status='PENDING_APPROVAL'",
                     Integer.class, thread) > 0) {
                 throw new ResponseStatusException(HttpStatus.CONFLICT, "话题内有待审批的消息，请先处理审批");
@@ -91,6 +111,31 @@ public class RunManager implements StepRecorder {
                 request.type().name(), request.role(), request.message(), status.name(), version.codeSha(), version.agentSha(),
                 policies.configHash(policy.models()), version.piVersion(), now);
         policies.save(runId, policy);
+        if (trigger != null) {
+            int changed = db.update("""
+                    UPDATE hub_routine SET last_run=?,last_at=?,last_result='已受理'
+                    WHERE project_id=? AND environment=? AND routine_name=? AND enabled=TRUE AND trigger_kind=?
+                      AND notify_group=?
+                    """, runId, now, settings.projectId(), settings.environment(), trigger.name(), trigger.kind().name(),
+                    trigger.destination() != null);
+            if (changed == 0) throw new ResponseStatusException(HttpStatus.CONFLICT, "此任务已停用或变更");
+            db.update("""
+                    INSERT INTO hub_trigger_run(run_id,routine_name,trigger_kind,fired_at,delivery,destination)
+                    VALUES (?,?,?,?,?,?)
+                    """, runId, trigger.name(), trigger.kind().name(), now,
+                    trigger.destination() == null ? "LOCAL" : "PENDING", trigger.destination());
+        }
+        if (request.type() == RunType.DISCUSS) {
+            db.update("INSERT INTO agent_discussion(run_id,reply_limit) VALUES (?,?)",
+                    runId, settings.discussionReplyLimit());
+        }
+        if (request.type() == RunType.COLLAB) {
+            // 协作状态按 run 保存为一行有界 JSON，任务图与限额由 CollabEngine 在内存中裁决。
+            db.update("""
+                    INSERT INTO agent_collab(run_id,state_version,approval_required,frozen_at,updated_at,state_json)
+                    VALUES (?,0,?,NULL,?,?)
+                    """, runId, policy.approvalRequired(), now, writeState(CollabEngine.initial()));
+        }
         int fileNo = 0;
         for (Document file : files) {
             saveAttachment(runId, ++fileNo, file);
@@ -120,7 +165,8 @@ public class RunManager implements StepRecorder {
     public void closeThread(String thread) {
         repository.requireThread(thread);
         int pending = db.queryForObject("""
-                SELECT COUNT(*) FROM agent_run WHERE thread_id=? AND status IN ('PENDING_APPROVAL','QUEUED','RUNNING')
+                SELECT COUNT(*) FROM agent_run WHERE thread_id=?
+                  AND status IN ('PENDING_APPROVAL','QUEUED','RUNNING','WAITING_USER')
                 """, Integer.class, thread);
         if (pending != 0) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "请等待话题内的任务结束");
@@ -129,23 +175,52 @@ public class RunManager implements StepRecorder {
         db.update("UPDATE agent_session SET active=FALSE WHERE thread_id=?", thread);
     }
 
+    private void lockThread(String thread) {
+        db.queryForObject("SELECT thread_id FROM agent_thread WHERE thread_id=? FOR UPDATE", String.class, thread);
+    }
+
+    /** 协作轮从首次领取起独占整个话题，直到进入终态。等待补答和重新排队期间同样冻结。 */
+    private boolean frozenThread(String thread) {
+        return db.queryForObject("""
+                SELECT COUNT(*) FROM agent_collab c JOIN agent_run r ON r.run_id=c.run_id
+                WHERE r.thread_id=? AND c.frozen_at IS NOT NULL AND r.status IN ('QUEUED','RUNNING','WAITING_USER')
+                """, Integer.class, thread) > 0;
+    }
+
     public String claim() {
+        // 跳过被同话题其他冻结轮挡住的任务：留在队列里，不领取后再拒绝。
         var queued = db.queryForList("""
-                SELECT run_id FROM agent_run WHERE project_id=? AND environment=? AND status='QUEUED'
-                ORDER BY seq LIMIT 1
+                SELECT r.run_id FROM agent_run r
+                WHERE r.project_id=? AND r.environment=? AND r.status='QUEUED'
+                  AND NOT EXISTS (SELECT 1 FROM agent_collab c JOIN agent_run f ON f.run_id=c.run_id
+                                  WHERE f.thread_id=r.thread_id AND c.frozen_at IS NOT NULL AND c.run_id<>r.run_id
+                                    AND f.status IN ('QUEUED','RUNNING','WAITING_USER'))
+                ORDER BY r.seq LIMIT 1
                 """, String.class, settings.projectId(), settings.environment());
         if (queued.isEmpty()) {
             return null;
         }
         String id = queued.getFirst();
+        lockThread(db.queryForObject("SELECT thread_id FROM agent_run WHERE run_id=?", String.class, id));
         int changed = db.update("""
-                UPDATE agent_run SET status='RUNNING',started_at=? WHERE run_id=? AND status='QUEUED'
+                UPDATE agent_run SET status='RUNNING',started_at=COALESCE(started_at,?) WHERE run_id=? AND status='QUEUED'
                 """, System.currentTimeMillis(), id);
-        return changed == 1 ? id : null;
+        if (changed != 1) {
+            return null;
+        }
+        db.update("UPDATE agent_collab SET frozen_at=? WHERE run_id=? AND frozen_at IS NULL",
+                System.currentTimeMillis(), id);
+        return id;
     }
 
     @Override
-    public Session startStep(RunDetail run, int step, String role, String prompt) {
+    public Optional<Session> startStep(RunDetail run, int step, String role, String prompt, DiscussionTurn turn) {
+        // 与提前汇总共用同一行锁。仅在写入步骤的短事务中持锁，不跨越 Pi 调用。
+        if (turn != null && turn.phase() == DiscussionTurn.Phase.REPLY) {
+            boolean requested = db.queryForObject("SELECT summary_requested FROM agent_discussion WHERE run_id=? FOR UPDATE",
+                    Boolean.class, run.runId());
+            if (requested) return Optional.empty();
+        }
         long now = System.currentTimeMillis();
         String context = ContentHash.sha256(run.codeSha() + "|" + run.agentSha() + "|" + run.configHash());
         db.update("""
@@ -169,34 +244,185 @@ public class RunManager implements StepRecorder {
                 INSERT INTO agent_step(run_id,step_no,role_name,session_id,status,prompt,started_at,previous_tokens,session_tokens)
                 VALUES (?,?,?,?,'RUNNING',?,?,?,?)
                 """, run.runId(), step, role, session.id(), prompt, now, session.previousTokens(), session.previousTokens());
-        return session;
+        if (turn != null) {
+            db.update("INSERT INTO agent_discussion_turn(run_id,step_no,phase,reply_to) VALUES (?,?,?,?)",
+                    run.runId(), step, turn.phase().name(), turn.replyTo());
+        }
+        if (run.type() == RunType.COLLAB) {
+            var locked = lockCollab(run.runId());
+            var state = CollabEngine.start(locked.state(), step, role, now);
+            saveState(run.runId(), state, locked.version() + 1, now);
+        }
+        return Optional.of(session);
     }
 
     @Override
-    public void finishStep(String runId, int step, String sessionId, String answer, long sessionTokens) {
+    public void finishStep(RunDetail run, int step, String sessionId, String answer, long sessionTokens,
+                           DiscussionTurn.Question question) {
         long now = System.currentTimeMillis();
         db.update("""
                 UPDATE agent_step SET status='SUCCEEDED',answer=?,finished_at=? WHERE run_id=? AND step_no=?
-                """, answer, now, runId, step);
+                """, answer, now, run.runId(), step);
+        // 同一问题只派发一次。发言和提问一起提交，失败或中断的工具调用不能唤起其他角色。
+        if (question != null && run.steps().stream().noneMatch(s -> question.equals(s.turn().question()))) {
+            db.update("UPDATE agent_discussion_turn SET ask_role=?,question=? WHERE run_id=? AND step_no=?",
+                    question.to(), question.text(), run.runId(), step);
+        }
         db.update("""
                 UPDATE agent_session SET session_tokens=?,exchanges=exchanges+1,updated_at=? WHERE session_id=?
                 """, sessionTokens, now, sessionId);
     }
 
-    public void finish(String runId, RunStatus status, String reason) {
+    @Override
+    public void finishCollabStep(RunDetail run, int step, String sessionId, String answer, long sessionTokens,
+                                 String taskId, CollabDecision decision) {
         long now = System.currentTimeMillis();
-        if (status != RunStatus.SUCCEEDED) {
-            // 故障后的会话可能只写入部分对话。保留历史，后续追问创建新的会话。
-            db.update("""
-                    UPDATE agent_session SET active=FALSE,updated_at=? WHERE session_id IN
-                    (SELECT session_id FROM agent_step WHERE run_id=? AND status='RUNNING')
-                    """, now, runId);
-            db.update("""
-                    UPDATE agent_step SET status=?,failure=?,finished_at=? WHERE run_id=? AND status='RUNNING'
-                    """, status.name(), reason, now, runId);
+        String id = run.runId();
+        var locked = lockCollab(id);
+        finishStep(run, step, sessionId, answer, sessionTokens, null);
+        String role = db.queryForObject("SELECT role_name FROM agent_step WHERE run_id=? AND step_no=?",
+                String.class, id, step);
+        var applied = CollabEngine.apply(locked.state(), role, step, taskId, decision, answer,
+                settings.roles().keySet(), now);
+        var state = applied.state();
+        // 汇总、状态和步骤一起提交，调度器不再代替协作轮标记成功。
+        if (taskId == null && (applied.rejected() || step > 1)) {
+            var status = applied.rejected() ? RunStatus.FAILED : RunStatus.SUCCEEDED;
+            var result = CollabEngine.conclude(state, applied.rejected() ? "INVALID_DECISION" : null, answer, now);
+            closeCollab(id, locked, result, status, applied.reason(), now);
+            return;
         }
-        db.update("UPDATE agent_run SET status=?,failure=?,finished_at=? WHERE run_id=?",
-                status.name(), reason, now, runId);
+        boolean waiting = CollabEngine.hasOpenQuestion(state);
+        if (waiting && (run.collaboration().approvalRequired() || !CollabEngine.canResume(state))) {
+            boolean approval = run.collaboration().approvalRequired();
+            String code = approval ? "REQUIRES_NEW_APPROVAL" : "BUDGET_EXHAUSTED";
+            String reason = approval ? "需要补充决策，请另开话题提交完整需求并重新审批"
+                    : "剩余步数不足以在补答后完成任务和汇总，请缩小范围后重新提交";
+            var result = CollabEngine.conclude(state, code, null, now);
+            closeCollab(id, locked, result, RunStatus.INTERRUPTED, reason, now);
+            return;
+        }
+        saveState(id, state, locked.version() + 1, now);
+        if (waiting) {
+            db.update("UPDATE agent_run SET status='WAITING_USER' WHERE run_id=? AND status='RUNNING'", id);
+            db.update("UPDATE agent_thread SET updated_at=? WHERE thread_id=?", now, run.threadId());
+        }
+    }
+
+    private record Locked(CollabState state, int version) {}
+
+    private Locked lockCollab(String runId) {
+        return db.queryForObject("SELECT state_json,state_version FROM agent_collab WHERE run_id=? FOR UPDATE",
+                (rs, n) -> new Locked(readState(rs.getString(1)), rs.getInt(2)), runId);
+    }
+
+    private void saveState(String runId, CollabState state, int version, long now) {
+        db.update("UPDATE agent_collab SET state_json=?,state_version=?,updated_at=? WHERE run_id=?",
+                writeState(state), version, now, runId);
+    }
+
+    private CollabState readState(String value) {
+        try {
+            return json.readValue(value, CollabState.class);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("无法读取协作状态", e);
+        }
+    }
+
+    private String writeState(CollabState state) {
+        try {
+            return json.writeValueAsString(state);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("无法保存协作状态", e);
+        }
+    }
+
+    /** 同一问题只补答一次。先核对提交人，再判定幂等，重复请求不会再次消耗预算。 */
+    public CollabReceipt answerQuestion(String id, String questionId, String answer, ExecutionPolicy policy) {
+        var locked = lockCollab(id);
+        var run = repository.getRun(id);
+        if (!policy.actor().equals(run.collaboration().submittedBy())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "只有原提交人可以补答");
+        }
+        var state = locked.state();
+        var question = state.questions().stream().filter(q -> q.questionId().equals(questionId)).findFirst()
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "问题不存在"));
+        if (question.status() == QuestionStatus.ANSWERED) {
+            if (!answer.equals(question.answer())) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "该问题已用其他内容回答");
+            }
+            return new CollabReceipt(questionId, question.receipt(), RunStatus.QUEUED);
+        }
+        if (run.status() != RunStatus.WAITING_USER || question.status() != QuestionStatus.OPEN) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "当前不在等待补答状态");
+        }
+        if (run.collaboration().approvalRequired() || policy.approvalRequired()) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "需审批的协作轮不支持同轮补答，请终止后另开话题");
+        }
+        long now = System.currentTimeMillis();
+        if (!policies.matches(run, policy)) {
+            var changed = CollabEngine.conclude(state, "POLICY_CHANGED", null, now);
+            closeCollab(id, locked, changed, RunStatus.INTERRUPTED, "项目、角色或模型策略已变化，请重新提交", now);
+            return new CollabReceipt(questionId, null, RunStatus.INTERRUPTED);
+        }
+        policies.check(policy);
+        String receipt = UUID.randomUUID().toString();
+        var answered = CollabEngine.answer(state, questionId, answer, policy.actor(), receipt, now);
+        saveState(id, answered, locked.version() + 1, now);
+        db.update("UPDATE agent_run SET status='QUEUED' WHERE run_id=? AND status='WAITING_USER'", id);
+        db.update("UPDATE agent_thread SET updated_at=? WHERE thread_id=?", now, run.threadId());
+        return new CollabReceipt(questionId, receipt, RunStatus.QUEUED);
+    }
+
+    /** 终止不调用模型。检查原问题，避免过期页面终止下一次等待。 */
+    public void terminate(String id, String questionId, Identity user) {
+        var locked = lockCollab(id);
+        var run = repository.getRun(id);
+        if (!user.admin() && !(user.canSubmit() && user.account().equals(run.collaboration().submittedBy()))) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "只有原提交人和管理员可以终止");
+        }
+        if (run.status() != RunStatus.WAITING_USER || locked.state().questions().stream().noneMatch(q ->
+                q.status() == QuestionStatus.OPEN && q.questionId().equals(questionId))) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "待确认问题已变化，请刷新后处理");
+        }
+        long now = System.currentTimeMillis();
+        var cancelled = CollabEngine.terminate(locked.state(), user.account(), now);
+        closeCollab(id, locked, cancelled, RunStatus.CANCELLED, "用户终止了等待中的协作轮", now);
+    }
+
+    private void closeCollab(String id, Locked locked, CollabState result, RunStatus status, String reason, long now) {
+        saveState(id, result, locked.version() + 1, now);
+        db.update("UPDATE agent_collab SET frozen_at=NULL WHERE run_id=?", id);
+        db.update("UPDATE agent_run SET status=?,failure=?,finished_at=? WHERE run_id=?", status.name(), reason, now, id);
+        db.update("""
+                UPDATE agent_thread SET updated_at=? WHERE thread_id=(SELECT thread_id FROM agent_run WHERE run_id=?)
+                """, now, id);
+    }
+
+    public void finish(String id, RunStatus status, String reason) {
+        long now = System.currentTimeMillis();
+        // 等待或重新排队的轮次绝不能被上一次 poll 覆盖为终态。
+        int changed = db.update("""
+                UPDATE agent_run SET status=?,failure=?,finished_at=? WHERE run_id=? AND status='RUNNING'
+                """, status.name(), reason, now, id);
+        if (changed == 0 || status == RunStatus.SUCCEEDED) return;
+        db.update("""
+                UPDATE agent_session SET active=FALSE,updated_at=? WHERE session_id IN
+                (SELECT session_id FROM agent_step WHERE run_id=? AND status='RUNNING')
+                """, now, id);
+        db.update("""
+                UPDATE agent_step SET status=?,failure=?,finished_at=? WHERE run_id=? AND status='RUNNING'
+                """, status.name(), reason, now, id);
+        if (db.queryForObject("SELECT COUNT(*) FROM agent_collab WHERE run_id=?", Integer.class, id) == 0) return;
+        var locked = lockCollab(id);
+        String code = switch (reason == null ? "" : reason) {
+            case "BUDGET_EXHAUSTED", "NO_PROGRESS", "PARTIAL_FAILURE", "POLICY_CHANGED" -> reason;
+            default -> status == RunStatus.INTERRUPTED ? "CRASH_INTERRUPTED"
+                    : reason != null && reason.contains("超时") ? "STEP_TIMEOUT" : "PARTIAL_FAILURE";
+        };
+        var result = CollabEngine.conclude(locked.state(), code, null, now);
+        saveState(id, result, locked.version() + 1, now);
+        db.update("UPDATE agent_collab SET frozen_at=NULL WHERE run_id=?", id);
     }
 
     public List<String> recover() {
@@ -253,5 +479,15 @@ public class RunManager implements StepRecorder {
         db.update("UPDATE agent_run_policy SET decided_by=?,decision_note=?,decided_at=? WHERE run_id=?",
                 policy.actor(), note, now, id);
         return accepted(id, run.threadId(), next);
+    }
+
+    public void requestSummary(String runId) {
+        var run = repository.getRun(runId);
+        if (run.type() != RunType.DISCUSS || run.status() != RunStatus.RUNNING) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "只能对正在进行的群聊请求提前汇总");
+        }
+        if (run.discussion().summaryRequested() || run.steps().stream()
+                .anyMatch(step -> step.turn().phase() == DiscussionTurn.Phase.SUMMARY)) return;
+        db.update("UPDATE agent_discussion SET summary_requested=TRUE WHERE run_id=?", runId);
     }
 }

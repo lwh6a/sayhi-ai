@@ -1,6 +1,12 @@
 package dev.sayhi.agent.hub.dao;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.sayhi.agent.api.AttachmentInfo;
+import dev.sayhi.agent.api.CollabInfo;
+import dev.sayhi.agent.api.CollabState;
+import dev.sayhi.agent.api.DiscussionInfo;
+import dev.sayhi.agent.api.DiscussionTurn;
 import dev.sayhi.agent.api.RunDetail;
 import dev.sayhi.agent.api.RunStatus;
 import dev.sayhi.agent.api.RunSummary;
@@ -14,10 +20,14 @@ import dev.sayhi.agent.worker.ProjectProperties;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
@@ -26,10 +36,25 @@ import org.springframework.web.server.ResponseStatusException;
 public class RunRepository {
     private final JdbcTemplate db;
     private final ProjectProperties settings;
+    private final ObjectMapper json;
 
-    public RunRepository(JdbcTemplate db, ProjectProperties settings) {
+    public RunRepository(JdbcTemplate db, ProjectProperties settings, ObjectMapper json) {
         this.db = db;
         this.settings = settings;
+        this.json = json;
+    }
+
+    /** 任务标题可能含需求正文，只给已取得本项目授权的客户端。 */
+    public Map<String, String> titles(List<String> ids) {
+        if (ids.isEmpty()) return Map.of();
+        if (ids.size() > 200) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "一次最多查询 200 个标题");
+        var result = new HashMap<String, String>();
+        new NamedParameterJdbcTemplate(db).query("""
+                SELECT run_id, SUBSTRING(message,1,80) AS title FROM agent_run
+                WHERE project_id=:project AND environment=:environment AND run_id IN (:ids)
+                """, Map.of("project", settings.projectId(), "environment", settings.environment(), "ids", ids),
+                rs -> { result.put(rs.getString("run_id"), rs.getString("title")); });
+        return result;
     }
 
     @Transactional(readOnly = true)
@@ -45,15 +70,40 @@ public class RunRepository {
 
     private RunDetail detail(ResultSet rs) throws SQLException {
         String id = rs.getString("run_id");
-        var steps = db.query("SELECT * FROM agent_step WHERE run_id=? ORDER BY step_no", this::step, id);
+        var steps = db.query("""
+                SELECT s.*,t.phase,t.reply_to,t.ask_role,t.question FROM agent_step s
+                LEFT JOIN agent_discussion_turn t ON t.run_id=s.run_id AND t.step_no=s.step_no
+                WHERE s.run_id=? ORDER BY s.step_no
+                """, this::step, id);
+        var type = RunType.valueOf(rs.getString("run_type"));
         TokenUsage total = steps.stream().map(StepResult::usage).reduce(TokenUsage.ZERO, TokenUsage::plus);
         return new RunDetail(id, rs.getString("thread_id"), rs.getString("request_id"),
-                RunType.valueOf(rs.getString("run_type")), rs.getString("role_name"), rs.getString("message"),
+                type, rs.getString("role_name"), rs.getString("message"),
                 RunStatus.valueOf(rs.getString("status")), rs.getString("project_id"), rs.getString("environment"),
                 rs.getString("code_sha"), rs.getString("agent_sha"), rs.getString("config_hash"),
                 rs.getString("pi_version"), time(rs, "created_at"), time(rs, "started_at"),
                 time(rs, "finished_at"), rs.getString("failure"), steps, total,
-                db.query("SELECT * FROM agent_attachment WHERE run_id=? ORDER BY file_no", this::attachment, id));
+                db.query("SELECT * FROM agent_attachment WHERE run_id=? ORDER BY file_no", this::attachment, id),
+                type == RunType.DISCUSS ? discussion(id, steps) : null,
+                type == RunType.COLLAB ? collab(id) : null);
+    }
+
+    /** 协作状态按 run 一行保存，读取时直接反序列化；非协作轮没有这一行。 */
+    private CollabInfo collab(String id) {
+        var rows = db.query("""
+                SELECT c.state_json,c.state_version,c.frozen_at,c.approval_required,p.submitted_by
+                FROM agent_collab c JOIN agent_run_policy p ON c.run_id=p.run_id WHERE c.run_id=?
+                """,
+                (rs, n) -> {
+                    try {
+                        CollabState state = json.readValue(rs.getString("state_json"), CollabState.class);
+                        return CollabInfo.of(rs.getInt("state_version"), rs.getObject("frozen_at") != null,
+                                rs.getBoolean("approval_required"), rs.getString("submitted_by"), state);
+                    } catch (JsonProcessingException e) {
+                        throw new IllegalStateException("无法读取协作状态", e);
+                    }
+                }, id);
+        return rows.isEmpty() ? null : rows.getFirst();
     }
 
     private AttachmentInfo attachment(ResultSet rs, int row) throws SQLException {
@@ -78,11 +128,16 @@ public class RunRepository {
     private StepResult step(ResultSet rs, int row) throws SQLException {
         TokenUsage usage = new TokenUsage(rs.getLong("input_tokens"), rs.getLong("output_tokens"),
                 rs.getLong("cache_read"), rs.getLong("cache_write"));
+        String phase = rs.getString("phase");
+        var question = rs.getString("ask_role") == null ? null
+                : new DiscussionTurn.Question(rs.getString("ask_role"), rs.getString("question"));
+        var turn = phase == null ? null : new DiscussionTurn(DiscussionTurn.Phase.valueOf(phase),
+                rs.getObject("reply_to", Integer.class), question);
         return new StepResult(rs.getInt("step_no"), rs.getString("role_name"), rs.getString("session_id"),
                 RunStatus.valueOf(rs.getString("status")), rs.getString("provider"), rs.getString("model_name"),
                 rs.getString("prompt"), rs.getString("answer"), rs.getInt("model_calls"), rs.getInt("tool_calls"),
                 rs.getInt("failed_tools"), rs.getInt("compactions"), usage, rs.getLong("previous_tokens"),
-                rs.getLong("session_tokens"), time(rs, "started_at"), time(rs, "finished_at"), rs.getString("failure"));
+                rs.getLong("session_tokens"), time(rs, "started_at"), time(rs, "finished_at"), rs.getString("failure"), turn);
     }
 
     public List<ThreadSummary> threads() {
@@ -121,13 +176,20 @@ public class RunRepository {
     public String handoff(RunDetail run, String role) {
         record Exchange(long seq, String question, String role, String answer) {}
         var replies = db.query("""
-                SELECT r.seq,r.message,s.role_name,s.answer FROM agent_run r
+                SELECT r.seq,r.message,s.role_name,s.answer,t.ask_role,t.question FROM agent_run r
                 JOIN agent_step s ON s.run_id=r.run_id
+                LEFT JOIN agent_discussion_turn t ON t.run_id=s.run_id AND t.step_no=s.step_no
                 WHERE r.thread_id=? AND r.seq < (SELECT seq FROM agent_run WHERE run_id=?)
                   AND r.code_sha=? AND r.agent_sha=? AND r.config_hash=?
                   AND s.role_name<>? AND s.status='SUCCEEDED'
                 ORDER BY r.seq DESC,s.step_no DESC LIMIT 8
-                """, (rs, n) -> new Exchange(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getString(4)),
+                """, (rs, n) -> {
+                    String answer = rs.getString("answer");
+                    if (rs.getString("ask_role") != null) {
+                        answer += "\n向 " + rs.getString("ask_role") + " 提问：" + rs.getString("question");
+                    }
+                    return new Exchange(rs.getLong(1), rs.getString(2), rs.getString(3), answer);
+                },
                 run.threadId(), run.runId(), run.codeSha(), run.agentSha(), run.configHash(), role);
         Collections.reverse(replies);
         StringBuilder history = new StringBuilder();
@@ -150,5 +212,21 @@ public class RunRepository {
     private Instant time(ResultSet rs, String column) throws SQLException {
         long value = rs.getLong(column);
         return rs.wasNull() ? null : Instant.ofEpochMilli(value);
+    }
+
+    /** 提问所在步骤即问题编号。只有成功答复才移出队列，汇总本身不代表解决了遗留问题。 */
+    private DiscussionInfo discussion(String id, List<StepResult> steps) {
+        var pending = new ArrayList<Integer>();
+        String conclusion = null;
+        for (var step : steps) {
+            if (step.status() != RunStatus.SUCCEEDED) continue;
+            var turn = step.turn();
+            if (turn.replyTo() != null) pending.remove(turn.replyTo());
+            if (turn.question() != null) pending.add(step.stepNo());
+            if (turn.phase() == DiscussionTurn.Phase.SUMMARY) conclusion = step.answer();
+        }
+        String summary = conclusion;
+        return db.queryForObject("SELECT reply_limit,summary_requested FROM agent_discussion WHERE run_id=?",
+                (rs, n) -> new DiscussionInfo(rs.getInt(1), rs.getBoolean(2), pending, summary), id);
     }
 }

@@ -24,4 +24,6 @@ public interface ProjectAgentClient {
     void closeThread(String threadId);
 
     String getReport(String runId);
+
+    void requestSummary(String runId);
 }

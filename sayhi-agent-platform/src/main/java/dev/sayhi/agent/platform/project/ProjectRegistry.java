@@ -16,6 +16,7 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
 @Service
@@ -40,8 +41,31 @@ public class ProjectRegistry {
         return projects.getFirst();
     }
 
-    public Project register(int port, String name) {
+    @Transactional
+    public synchronized Project register(int port, String name) {
         HubInfo info = hubs.inspect(port);
+        var project = register(port, name, info);
+        db.update("DELETE FROM platform_detached WHERE project_key=?", project.key());
+        return project;
+    }
+
+    public synchronized void announce(int port, String key) {
+        var ports = db.queryForList("SELECT hub_port FROM platform_project WHERE project_key=?", Integer.class, key);
+        if (!ports.isEmpty()) {
+            if (ports.getFirst() != port) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "请由管理员确认项目端口变更");
+            }
+            return;
+        }
+        if (db.queryForObject("SELECT COUNT(*) FROM platform_detached WHERE project_key=?", Integer.class, key) > 0) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "项目已解除登记，请由管理员重新接入");
+        }
+        HubInfo info = hubs.inspect(port);
+        if (!key.equals(info.projectKey())) throw new ResponseStatusException(HttpStatus.CONFLICT, "Hub 身份不匹配");
+        register(port, info.projectId(), info);
+    }
+
+    private Project register(int port, String name, HubInfo info) {
         var rules = new LinkedHashMap<String, RoleRule>();
         for (var role : info.roles()) rules.put(role.name(), new RoleRule(true, ""));
         var project = new Project(info.projectKey(), name == null || name.isBlank() ? info.projectId() : name.strip(),
@@ -117,8 +141,11 @@ public class ProjectRegistry {
         }
     }
 
-    /** 只解除路由登记，Hub 的数据库、排队任务和工作区保留在原处。 */
-    public void detach(String key) {
-        db.update("DELETE FROM platform_project WHERE project_key=?", key);
+    /** 管理员解除登记后，Hub 的重启或定期登记不能恢复默认开放策略。 */
+    @Transactional
+    public synchronized void detach(String key) {
+        if (db.update("DELETE FROM platform_project WHERE project_key=?", key) > 0) {
+            db.update("INSERT INTO platform_detached(project_key) VALUES(?)", key);
+        }
     }
 }

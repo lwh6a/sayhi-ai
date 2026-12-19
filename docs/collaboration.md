@@ -1,0 +1,84 @@
+# 用 SayHi AI 评审和开发 SayHi AI
+
+有两种工作要分清。工作页里的角色通过 Pi 只读分析项目。开发者在本机确认需求后，单独把评审交给 Kun、Claude Code 和 MiniMax Code。聊天、飞书消息、事件和定时任务都不会直接启动能改代码的客户端。
+
+## 让 Hub 读取自己的源码
+
+在仓库根目录运行 `./start.command --self`。在 IDEA 启动 `AgentHubApplication` 时，把工作目录设为仓库根目录，启用 Spring Profile `self`。保留原来的笔记示例，使用 `./start.command` 即可。
+
+- 自评默认使用 `sayhi-ai` 项目和 `.local/self/` 数据目录。使用 `SAYHI_DATA_DIR` 覆盖时，给不同项目分配不同目录。
+- 启动时读取当前 Git 工作区已跟踪和未忽略的新文件，只复制 [WorkspaceProvider](../sayhi-agent-worker/src/main/java/dev/sayhi/agent/worker/workspace/WorkspaceProvider.java) 允许的源码、POM、页面、数据库结构、工具扩展和指定文档。配置、凭据、构建文件、运行记录和 Git 元数据都不在清单内。快照标识按内容计算，可能包含未提交改动，不能当成 Git 提交号。
+- 三份角色定义与 [项目资料](../sayhi-agents/projects/sayhi-ai/) 单独生成快照。改完代码或角色后重启 Hub 才会读到新版本。提交前确认允许将相应资料发送给选定模型。
+- 在 [工作页](http://127.0.0.1:8098/) 选择「群聊评审」收敛方案，或选择「自主协作」处理需要分工的需求。通过「下载整段对话」查看角色发言。每轮报告还能展开真实输入、工具调用、各步用量和会话编号。
+
+## 自主协作如何推进
+
+产品先通过 `propose_tasks` 提交计划。Hub 分配正式编号、核验负责人和依赖，拒绝非法引用、自委派和依赖环。多个任务可同时就绪，一个 Hub 一次只执行一个 Pi 步骤。项目上限为每轮 12 个任务、16 个角色步骤，预留最后一步给产品汇总。一次 Pi 步骤可能包含多次模型响应。
+
+| 角色决定 | Hub 的处理 |
+| --- | --- |
+| `complete_task` | 记录产出步骤，释放满足依赖条件的任务 |
+| `delegate` | 交给其他角色一项独立工作，当前任务可继续 |
+| `request_help` | 交给其他角色一项前置工作，原任务等它成功后继续 |
+| `ask_user` | 记录待答问题，释放 Pi，保留当前轮次与角色会话 |
+
+工作流只采纳成功步骤中的结构化工具决定。普通文字不能改任务、执行命令或提升权限。全部任务完成后由产品汇总。达到限额、运行中断、校验失败或用户终止时，保留已有结果和已确认用量。进程重启时不重放正在执行的步骤。
+
+首次领取后，原话题独占至本轮结束。等待期间其他话题继续执行，同话题已排队的轮次暂缓。提交人可以在原页面补答，原提交人或管理员可以终止等待。补答需复核当前身份、策略、源码、角色和模型。
+
+提交时要求审批或剩余步数不足以完成任务与汇总时，Hub 会保留所提问题、标明原因并结束本轮，释放话题。请另开话题提交完整需求。若等待期间策略改为需要审批，也不能直接补答，可先终止等待再提交。
+
+### HTTP 调用
+
+沿用 `POST /api/v1/runs` 和 `GET /api/v1/runs/{runId}`。网页与 API 都通过同一个 Hub 处理，托管项目沿用原项目授权。以下为独立 Hub 的请求示例。
+
+```bash
+curl -sS http://127.0.0.1:8098/api/v1/runs \
+  -H 'Content-Type: application/json' \
+  -d '{"requestId":"collab-docs-01","type":"COLLAB","message":"根据当前代码审查协作任务中断后的恢复流程，给出后端与 QA 的改进建议。"}'
+```
+
+详情中的 `collaboration.tasks` 记录任务和依赖，`outputStep` 指向 `steps` 中的发言，`questions` 保留问题和补答，`events` 记录流转。出现 `WAITING_USER` 时，使用当前状态为 `OPEN` 的 `questionId`。以下操作二选一。
+
+| 路径，相对于 `/api/v1/runs/{runId}` | POST 正文 |
+| --- | --- |
+| `/collab/questions/{questionId}/answer` | `{"answer":"首版只支持原话题内续跑"}` |
+| `/collab/terminate` | `{"questionId":"填入当前问题的完整编号"}` |
+
+同一问题重发相同补答会得到原受理回执，内容不同则返回 HTTP 409。取最新状态仍以 GET 为准。补答和终止本身不占用 Pi 步数。
+
+### 飞书通知
+
+按 [飞书配置](feishu.md) 绑定群和用户。需要发送协作状态时，显式设置 `SAYHI_FEISHU_NOTIFY_CHAT` 为允许的群，并启用 `SAYHI_FEISHU_COLLAB_NOTICES=true`，再运行 `./start.command --self --feishu`。默认关闭。通知只含状态、任务短编号和本机页面链接，须在运行服务的电脑上打开。通知失败不改变任务结果。飞书普通消息不能补答，也不会自动发起自主协作。
+
+## 开发者按阶段交接
+
+在本机打开已登录的 Kun 桌面端，确保 `claude`、`mcode` 已登录。脚本还会查找 `~/.minimax-code/bin/mcode`。三个工具使用各自当前模型，客户端名和模型名需分别核对。每个阶段均会消耗该工具的模型额度。
+
+先完成一次包含三个角色的群聊或协作。打开该轮的发言详情，复制「本轮」编号作为 `RUN_ID`。逐条运行下方命令，每一步完成后先审查产物。Claude Code 的文件参数请换成本次设计涉及的文件，路径相对于源码快照根目录。
+
+```bash
+RUN_ID='替换为已完成的评审编号'
+node scripts/handoff.mjs "$RUN_ID" kun
+node scripts/handoff.mjs "$RUN_ID" claude \
+  sayhi-agent-hub/src/main/java/dev/sayhi/agent/hub/manager/RunManager.java \
+  sayhi-agent-hub/src/main/java/dev/sayhi/agent/hub/business/workflow/CollabWorkflow.java
+node scripts/handoff.mjs "$RUN_ID" minimax
+```
+
+1. Kun 通过已运行的本机服务接收三方发言，在 `planning/` 内核对快照并给出设计。需要人工确认时回到 Kun 处理，再运行相同命令获取结果。
+2. Claude Code 接收原讨论、Kun 方案和指定的带行号源码，不开放工具权限。检查它提出的修订和未核实事项。
+3. MiniMax Code 在 `implementation/` 副本中编写代码，使用客户端的 `smart` 权限策略。副本用于隔离工作文件，权限边界以本机客户端为准。只对信任的材料执行此阶段。
+
+数据保存在 `.local/self/handoff/<runId>/`。`history/` 放公开发言，`records/` 放阶段输入、模型与用量，已存在的阶段回执不会被新运行覆盖。可用以下命令查看差异，有差异时 `git diff --no-index` 返回 1 属正常行为。
+
+```bash
+cd ".local/self/handoff/$RUN_ID"
+git diff --no-index -- planning implementation
+```
+
+审查后把需要的改动合入工作区，在仓库根目录执行 `mvn -DskipTests clean package` 编译主代码与测试源码。脚本不自动合入、提交、推送或部署。不要公开包含需求和源码片段的本机记录。
+
+## Token 口径
+
+`runs/<runId>/usage.json` 按角色汇总当前轮次的增量。输入、输出、缓存读和缓存写相加为合计。多次发言会复用会话，不能把各步的累计会话值重复相加。Kun 的 `input_tokens` 已包含缓存命中，取 `total_tokens`；Claude Code 分开返回普通输入、输出、缓存读写；MiniMax Code 以 `totalTokens` 和 `usageIncomplete` 为准。发生中断时应保留已知用量，注明不完整。不同渠道的 Token 合计仅表示工具报告的用量，不等同于账单金额。

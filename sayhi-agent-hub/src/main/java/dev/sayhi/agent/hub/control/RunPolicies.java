@@ -3,6 +3,7 @@ package dev.sayhi.agent.hub.control;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.sayhi.agent.api.RunDetail;
 import dev.sayhi.agent.api.control.ExecutionPolicy;
 import dev.sayhi.agent.api.control.HubInfo;
 import dev.sayhi.agent.tools.ContentHash;
@@ -41,7 +42,7 @@ public class RunPolicies {
         }).toList();
         var version = workspace.revision();
         this.info = new HubInfo(settings.projectId(), settings.environment(), version.codeSha(), version.agentSha(),
-                version.configHash(), version.piVersion(), roles, models);
+                version.configHash(), version.piVersion(), roles, models, settings.discussionReplyLimit(), settings.mode());
     }
 
     public HubInfo info() {
@@ -100,5 +101,12 @@ public class RunPolicies {
         } catch (JsonProcessingException e) {
             throw new IllegalStateException("无法读取模型策略", e);
         }
+    }
+
+    public boolean matches(RunDetail run, ExecutionPolicy policy) {
+        return run.codeSha().equals(info.codeSha()) && run.agentSha().equals(info.agentSha())
+                && (policy.agentSha() == null || policy.agentSha().isBlank() || run.agentSha().equals(policy.agentSha()))
+                && run.configHash().equals(configHash(policy.models()))
+                && info.allowedModels().containsAll(policy.models().values());
     }
 }

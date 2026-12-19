@@ -62,6 +62,8 @@ footer{color:var(--hint);font-size:13px;padding:5px 0 35px}
 #versions{font:12px/1.75 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;margin-bottom:18px}
 article{--role:#087767;--tint:#f2faf7}
 article.backend{--role:#31599c;--tint:#f3f7fd}article.qa{--role:#865191;--tint:#faf5fc}
+.peer{padding:13px 26px;background:var(--tint);border-top:1px solid var(--line);color:var(--role);overflow-wrap:anywhere}
+.conclusion{border:2px solid var(--role)}
 </style>
 </head>
 <body>
@@ -89,14 +91,51 @@ const pretty=obj=>JSON.stringify(obj,null,2);
 const usage=u=>"输入 "+num(u.input)+"　输出 "+num(u.output)+"　缓存读 "+num(u.cacheRead)+"　缓存写 "+num(u.cacheWrite);
 const sum=key=>run.steps.reduce((n,s)=>n+s[key],0);
 let selected="all",query="";
-byId("title").textContent=(run.type==="REVIEW"?"三方需求评审":"单角色问答")+"  ·  "+run.projectId;
+const types={DISCUSS:"群聊评审",REVIEW:"顺序评审",ASK:"单角色问答",COLLAB:"自主协作"};
+byId("title").textContent=types[run.type]+"  ·  "+run.projectId;
 byId("headline").textContent=time(run.createdAt)+"　/　"+run.status+"　/　"+sum("modelCalls")+" 次模型响应　/　"+sum("toolCalls")+" 次工具调用";
 byId("scope").textContent=num(run.usage.total)+" token　·　"+usage(run.usage);
+if(run.steps.some(s=>s.status!=="SUCCEEDED"))byId("scope").textContent+="　·　未完成步骤仅含已记录用量";
 byId("question").textContent=run.message+(run.error?"\n\n"+run.error:"");
 if(run.attachments.length){
   byId("question").textContent+="\n\n本轮附件\n"+run.attachments.map(f=>f.name+" · "+num(f.characters)+" 字符").join("\n");
 }
+if(run.discussion||run.collaboration){
+  const members=Object.keys(names).map(role=>{
+    const steps=run.steps.filter(s=>s.role===role);
+    return names[role]+" "+steps.length+" 步 · "+num(steps.reduce((sum,s)=>sum+s.usage.total,0))+" token";
+  });
+  byId("question").textContent+="\n\n"+members.join("　/　");
+}
+if(run.discussion){
+  byId("question").textContent+="\n答疑上限 "+run.discussion.replyLimit+" 次";
+  if(run.discussion.summaryRequested)byId("question").textContent+=" · 已请求提前汇总";
+  for(const number of run.discussion.pendingQuestions){
+    const source=run.steps.find(s=>s.stepNo===number);
+    byId("question").textContent+="\n待确认 #"+number+" "+names[source.role]+" → "+names[source.turn.question.to]+"　"+source.turn.question.text;
+  }
+}
 byId("versions").textContent=["话题 "+run.threadId+"　任务 "+run.runId,"代码 "+run.codeSha+"　角色 "+run.agentSha,"Pi "+run.piVersion+"　环境 "+run.environment].join("\n");
+if(run.collaboration){
+  const c=run.collaboration;
+  const lines=["","协作任务　"+c.tasks.length+" / "+c.taskLimit+" 项　"+run.steps.length+" / "+c.callLimit+" 步"];
+  for(const t of c.tasks){
+    const parts=[t.taskId,names[t.owner],t.status];
+    if(t.parentId)parts.push("来自 "+t.parentId);
+    if(t.dependsOn.length)parts.push("依赖 "+t.dependsOn.join("、"));
+    if(t.outputStep)parts.push("产出 #"+t.outputStep);
+    lines.push(parts.join(" · ")+"　"+t.goal);
+    const result=c.events.find(e=>e.taskId===t.taskId&&e.type==="COMPLETE");
+    if(result)lines.push("任务结论　"+result.payload);
+  }
+  if(c.exitReason)lines.push("结束原因　"+c.exitReason);
+  byId("question").textContent+="\n"+lines.join("\n");
+  const log=add(byId("question"),"details");
+  add(log,"summary","","任务流转 · "+c.events.length+" 条");
+  for(const e of c.events){
+    add(log,"div","info",[time(e.at),e.taskId,e.stepNo&&"#"+e.stepNo,e.actor,e.type,e.payload].filter(Boolean).join(" · "));
+  }
+}
 function turnsFor(step){
   const turns=[], tools=new Map();
   for(const e of events.filter(e=>e.step===step.stepNo)){
@@ -158,7 +197,7 @@ function displayTool(step,t){
   const title=d.firstElementChild;
   add(title,"span","name",t.tool);
   const path=(t.args.path||"").split("/").pop();
-  const hint=t.tool==="read" ? path+" · L"+(t.args.offset||1) : (t.args.pattern || path || "工作目录");
+  const hint=t.tool==="ask_peer" ? "@"+names[t.args.to] : t.tool==="read" ? path+" · L"+(t.args.offset||1) : (t.args.pattern || path || "工作目录");
   title.append(" "+hint+"　");
   add(title,"small","",t.error?"调用失败":(t.durationMs??"—")+" ms");
   add(d,"small","","请求参数");
@@ -175,17 +214,34 @@ function draw(){
     if(selected!=="all"&&selected!==s.role) continue;
     const role=s.role,name=names[role]||role,turns=turnsFor(s);
     const visible=turns.map(t=>matches(t.text)||t.tools.some(tool=>matches(tool.tool+" "+pretty(tool.args)+" "+tool.result)));
-    if(query&&!matches(name+s.sessionId+s.prompt+s.answer)&&!visible.some(Boolean)) continue;
+    const question=s.turn?.question, summary=s.turn?.phase==="SUMMARY"||
+        (run.collaboration && run.status==="SUCCEEDED" && s.stepNo===run.steps.length);
+    const label=summary?"最终评审结论":s.turn?.replyTo?"回复 #"+s.turn.replyTo:s.turn?"首轮观点":"";
+    const decision=run.collaboration?.questions.find(q=>q.stepNo===s.stepNo);
+    if(query&&!matches(name+label+s.sessionId+s.prompt+s.answer+(question?.text||"")+(decision?.question||"")+(decision?.answer||""))&&!visible.some(Boolean)) continue;
     shown++;
     const article=add(host,"article",role);
+    article.classList.toggle("conclusion",summary);
     const heading=add(article,"div","heading");
     const row=add(heading,"div","row");
     add(row,"span","number",String(s.stepNo).padStart(2,"0"));
-    add(row,"h2","",name);
+    add(row,"h2","",name+(label?" · "+label:""));
     add(row,"span","meta",s.modelCalls+" 轮　·　"+s.toolCalls+" 次工具　·　"+num(s.usage.total)+" token");
     add(heading,"div","info",s.sessionId+"　/　"+(s.model||s.status)+"　/　"+time(s.startedAt).slice(11)+" – "+(s.finishedAt?time(s.finishedAt).slice(11):"执行中"));
     add(heading,"div","info",usage(s.usage)+"　·　会话累计 "+num(s.previousTokens)+" → "+num(s.sessionTokens));
-    if(s.answer) message(article,name+"回复",time(s.finishedAt),s.answer,true);
+    if(s.turn?.replyTo) {
+      const source=run.steps.find(previous=>previous.stepNo===s.turn.replyTo);
+      show(add(article,"div","peer"),"回应 "+names[source.role]+" 的问题　"+source.turn.question.text);
+    }
+    if(s.answer) message(article,summary?"最终评审结论":name+"发言",time(s.finishedAt),s.answer,true);
+    if(decision){
+      show(add(article,"div","peer"),"请求确认 · "+decision.taskId+"　"+decision.question);
+      if(decision.answer)show(add(article,"div","peer"),decision.responder+" 补答　"+decision.answer);
+    }
+    if(question) {
+      const reply=run.steps.find(step=>step.turn?.replyTo===s.stepNo && step.status==="SUCCEEDED");
+      show(add(article,"div","peer"),"提问 @"+names[question.to]+(reply?" · 见答复 #"+reply.stepNo:" · 待确认")+"　"+question.text);
+    }
     if(s.error) add(article,"div","area",s.error);
     const prompt=details(article,"notes","Java → "+name+"　·　实际发送的消息",matches(s.prompt));
     show(add(prompt,"pre"),s.prompt);
@@ -205,6 +261,17 @@ for(const role of ["all",...new Set(run.steps.map(s=>s.role))]){
   b.type="button";b.textContent=role==="all"?"全部对话":names[role]||role;b.dataset.role=role;
   b.onclick=()=>{selected=role;draw();window.scrollTo(0,0)};
   byId("bar").insertBefore(b,byId("search"));
+}
+if(run.discussion?.conclusion){
+  const button=document.createElement("button");
+  button.textContent="查看结论";
+  button.onclick=()=>{
+    selected="all";
+    byId("search").value=query="";
+    draw();
+    document.querySelector(".conclusion").scrollIntoView({block:"start"});
+  };
+  byId("bar").insertBefore(button,byId("search"));
 }
 byId("search").addEventListener("input",e=>{query=e.target.value.trim().toLowerCase();draw()});
 byId("print").onclick=()=>window.print();

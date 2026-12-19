@@ -93,3 +93,97 @@ CREATE TABLE IF NOT EXISTS agent_run_policy (
     decided_at BIGINT,
     FOREIGN KEY (run_id) REFERENCES agent_run(run_id)
 );
+
+CREATE TABLE IF NOT EXISTS agent_discussion (
+    run_id VARCHAR(36) PRIMARY KEY,
+    reply_limit INT NOT NULL,
+    summary_requested BOOLEAN NOT NULL DEFAULT FALSE,
+    FOREIGN KEY (run_id) REFERENCES agent_run(run_id)
+);
+
+CREATE TABLE IF NOT EXISTS agent_discussion_turn (
+    run_id VARCHAR(36) NOT NULL,
+    step_no INT NOT NULL,
+    phase VARCHAR(16) NOT NULL,
+    reply_to INT,
+    ask_role VARCHAR(50),
+    question TEXT,
+    PRIMARY KEY (run_id, step_no),
+    FOREIGN KEY (run_id, step_no) REFERENCES agent_step(run_id, step_no)
+);
+
+CREATE TABLE IF NOT EXISTS hub_feishu_message (
+    seq BIGINT AUTO_INCREMENT PRIMARY KEY,
+    scope_key VARCHAR(64) NOT NULL,
+    message_id VARCHAR(120) NOT NULL,
+    root_id VARCHAR(120),
+    chat_id VARCHAR(120) NOT NULL,
+    sender_id VARCHAR(120) NOT NULL,
+    content MEDIUMTEXT,
+    thread_id VARCHAR(36),
+    run_id VARCHAR(36),
+    delivery VARCHAR(16) NOT NULL,
+    notice TEXT,
+    step_sent INT NOT NULL DEFAULT 0,
+    attempts INT NOT NULL DEFAULT 0,
+    next_at BIGINT NOT NULL DEFAULT 0,
+    UNIQUE (scope_key, message_id),
+    FOREIGN KEY (run_id) REFERENCES agent_run(run_id),
+    INDEX idx_feishu_delivery (scope_key, delivery, next_at, seq),
+    INDEX idx_feishu_topic (scope_key, chat_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS hub_memory (
+    memory_id VARCHAR(36) PRIMARY KEY,
+    project_id VARCHAR(100) NOT NULL,
+    environment VARCHAR(50) NOT NULL,
+    audience VARCHAR(50) NOT NULL,
+    content TEXT NOT NULL,
+    source_run VARCHAR(36),
+    author VARCHAR(100) NOT NULL,
+    updated_at BIGINT NOT NULL,
+    FOREIGN KEY (source_run) REFERENCES agent_run(run_id),
+    INDEX idx_memory (project_id, environment, audience, updated_at)
+);
+
+CREATE TABLE IF NOT EXISTS hub_routine (
+    project_id VARCHAR(100) NOT NULL,
+    environment VARCHAR(50) NOT NULL,
+    routine_name VARCHAR(48) NOT NULL,
+    trigger_kind VARCHAR(16) NOT NULL,
+    schedule_spec VARCHAR(128) NOT NULL,
+    run_type VARCHAR(16) NOT NULL,
+    role_name VARCHAR(50),
+    instruction TEXT NOT NULL,
+    enabled BOOLEAN NOT NULL,
+    notify_group BOOLEAN NOT NULL,
+    next_at BIGINT,
+    last_at BIGINT,
+    last_result VARCHAR(160),
+    last_run VARCHAR(36),
+    PRIMARY KEY (project_id, environment, routine_name),
+    INDEX idx_routine (project_id, environment, enabled, next_at)
+);
+
+CREATE TABLE IF NOT EXISTS hub_trigger_run (
+    run_id VARCHAR(36) PRIMARY KEY,
+    routine_name VARCHAR(48) NOT NULL,
+    trigger_kind VARCHAR(16) NOT NULL,
+    fired_at BIGINT NOT NULL,
+    delivery VARCHAR(16) NOT NULL,
+    destination VARCHAR(64),
+    attempts INT NOT NULL DEFAULT 0,
+    next_at BIGINT NOT NULL DEFAULT 0,
+    FOREIGN KEY (run_id) REFERENCES agent_run(run_id),
+    INDEX idx_trigger_delivery (delivery, next_at)
+);
+
+CREATE TABLE IF NOT EXISTS agent_collab (
+    run_id VARCHAR(36) PRIMARY KEY,
+    state_version INT NOT NULL DEFAULT 0,
+    approval_required BOOLEAN NOT NULL DEFAULT FALSE,
+    frozen_at BIGINT,
+    updated_at BIGINT NOT NULL,
+    state_json MEDIUMTEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES agent_run(run_id)
+);

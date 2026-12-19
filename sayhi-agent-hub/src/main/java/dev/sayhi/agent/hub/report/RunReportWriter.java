@@ -2,7 +2,9 @@ package dev.sayhi.agent.hub.report;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.sayhi.agent.api.RunDetail;
+import dev.sayhi.agent.api.RunStatus;
 import dev.sayhi.agent.api.StepResult;
+import dev.sayhi.agent.api.TokenUsage;
 import dev.sayhi.agent.worker.workspace.WorkspaceProvider;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -11,17 +13,31 @@ import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.stereotype.Component;
 
 @Component
 public class RunReportWriter {
+    private static final Logger log = LoggerFactory.getLogger(RunReportWriter.class);
     private final ObjectMapper json;
     private final WorkspaceProvider workspace;
+    private final ApplicationEventPublisher events;
 
-    public RunReportWriter(ObjectMapper json, WorkspaceProvider workspace) {
+    public RunReportWriter(ObjectMapper json, WorkspaceProvider workspace, ApplicationEventPublisher events) {
         this.json = json;
         this.workspace = workspace;
+        this.events = events;
+    }
+
+    public void publish(RunDetail run) {
+        try {
+            save(run);
+        } catch (IOException e) {
+            log.error("任务 {} 无法导出文件，仍可从接口查询", run.runId());
+        }
     }
 
     public void save(RunDetail run) throws IOException {
@@ -29,16 +45,14 @@ public class RunReportWriter {
         Files.createDirectories(directory);
         var pretty = json.writerWithDefaultPrettyPrinter();
         Files.writeString(directory.resolve("run.json"), pretty.writeValueAsString(run));
-        Map<String, Object> usage = new LinkedHashMap<>();
-        for (StepResult step : run.steps()) {
-            usage.put(step.role(), Map.of("usage", step.usage(), "modelCalls", step.modelCalls(),
-                    "toolCalls", step.toolCalls(), "previousTokens", step.previousTokens(),
-                    "sessionTokens", step.sessionTokens()));
-        }
+        Map<String, Object> usage = new LinkedHashMap<>(roleUsage(run));
         usage.put("total", run.usage());
         Files.writeString(directory.resolve("usage.json"), pretty.writeValueAsString(usage));
         Files.writeString(directory.resolve("dialogue.md"), markdown(run));
         Files.writeString(directory.resolve("report.html"), html(run));
+        if (run.collaboration() != null && (run.status() == RunStatus.WAITING_USER || run.finishedAt() != null)) {
+            events.publishEvent(new CollabReport(run.runId(), run.threadId(), run.status(), run.steps().size()));
+        }
     }
 
     /** 整段对话仅保留用户可见的内容，避免重复导出每轮交接给模型的历史。 */
@@ -54,9 +68,13 @@ public class RunReportWriter {
                 text.append(block("附件 " + file.name() + " · " + file.characters() + " 字符"));
             }
             for (var step : run.steps()) {
-                text.append("### ").append(step.role()).append(" · ").append(step.usage().getTotal()).append(" token\n\n");
+                text.append("### ").append(speaker(step)).append(" · ").append(step.usage().getTotal()).append(" token\n\n");
                 if (step.answer() != null) text.append(block(step.answer()));
+                appendQuestion(text, step);
+                appendDecision(text, run, step);
             }
+            appendPending(text, run);
+            appendTasks(text, run);
             if (run.error() != null) text.append(block(run.error()));
             text.append(run.status()).append(" · 本轮 ").append(run.usage().getTotal()).append(" token\n\n");
         }
@@ -75,25 +93,30 @@ public class RunReportWriter {
                 text.append(block(file.name() + " · " + file.characters() + " 字符"));
             }
         }
-        if (run.error() != null) {
-            text.append("任务未完成，以下只统计已确认用量。\n\n").append(block(run.error()));
+        if (run.error() != null) text.append(block(run.error()));
+        if (run.steps().stream().anyMatch(s -> s.status() != RunStatus.SUCCEEDED)) {
+            text.append("未完成步骤的用量为暂计值，仅包括已经落盘的数据。\n\n");
         }
         text.append("## 本次用量\n\n")
                 .append("| 角色 | 模型轮次 | 工具次数 | 输入 | 输出 | 缓存读 | 缓存写 | 合计 |\n")
                 .append("|---|---:|---:|---:|---:|---:|---:|---:|\n");
-        for (var step : run.steps()) {
-            var u = step.usage();
-            text.append("| %s | %d | %d | %d | %d | %d | %d | %d |\n".formatted(step.role(), step.modelCalls(),
-                    step.toolCalls(), u.input(), u.output(), u.cacheRead(), u.cacheWrite(), u.getTotal()));
-        }
+        roleUsage(run).forEach((role, total) -> {
+            var u = total.usage();
+            text.append("| %s | %d | %d | %d | %d | %d | %d | %d |\n".formatted(role, total.modelCalls(),
+                    total.toolCalls(), u.input(), u.output(), u.cacheRead(), u.cacheWrite(), u.getTotal()));
+        });
         text.append("\n本次任务共 ").append(run.usage().getTotal()).append(" token，已计入缓存读取与写入。\n\n");
+        appendPending(text, run);
+        appendTasks(text, run);
         for (var step : run.steps()) {
-            text.append("## ").append(step.stepNo()).append(". ").append(step.role()).append(" · ")
+            text.append("## ").append(speaker(step)).append(" · ")
                     .append(step.status()).append("\n\n会话 `").append(step.sessionId()).append("`　")
                     .append(step.provider()).append("/").append(step.model()).append("\n\n")
                     .append("累计用量从 ").append(step.previousTokens()).append(" 到 ")
                     .append(step.sessionTokens()).append(" token。\n\n### 实际发送的消息\n\n").append(block(step.prompt()));
-            if (step.answer() != null) text.append("### 角色结论\n\n").append(block(step.answer()));
+            if (step.answer() != null) text.append("### 公开发言\n\n").append(block(step.answer()));
+            appendQuestion(text, step);
+            appendDecision(text, run, step);
             if (step.error() != null) text.append("### 中断原因\n\n").append(block(step.error()));
         }
         return text.toString();
@@ -119,4 +142,82 @@ public class RunReportWriter {
         String data = json.writeValueAsString(Map.of("run", run, "events", events)).replace("<", "\\u003c");
         return template.replace("<!--RUN-->", data);
     }
+
+    private String speaker(StepResult step) {
+        String name = "#" + step.stepNo() + " " + step.role();
+        if (step.turn() == null) return name;
+        return name + switch (step.turn().phase()) {
+            case OPENING -> " · 首轮观点";
+            case REPLY -> " · 回复 #" + step.turn().replyTo();
+            case SUMMARY -> " · 最终评审结论";
+        };
+    }
+
+    private void appendQuestion(StringBuilder text, StepResult step) {
+        if (step.turn() == null || step.turn().question() == null) return;
+        var question = step.turn().question();
+        text.append(block("提问 @" + question.to() + "　" + question.text()));
+    }
+
+    private void appendPending(StringBuilder text, RunDetail run) {
+        if (run.discussion() == null || run.discussion().pendingQuestions().isEmpty()) return;
+        text.append("**待确认的问题**\n\n");
+        for (int number : run.discussion().pendingQuestions()) {
+            var step = run.steps().get(number - 1);
+            var question = step.turn().question();
+            text.append(block("#" + number + " " + step.role() + " → " + question.to() + "　" + question.text()));
+        }
+    }
+
+    private record RoleUsage(TokenUsage usage, int modelCalls, int toolCalls, long previousTokens, long sessionTokens) {}
+
+    private Map<String, RoleUsage> roleUsage(RunDetail run) {
+        var totals = new LinkedHashMap<String, RoleUsage>();
+        for (var step : run.steps()) {
+            var next = new RoleUsage(step.usage(), step.modelCalls(), step.toolCalls(), step.previousTokens(), step.sessionTokens());
+            // 同一角色可能发言多次。消耗按步相加，会话累计值只取首尾。
+            totals.merge(step.role(), next, (first, last) -> new RoleUsage(first.usage().plus(last.usage()),
+                    first.modelCalls() + last.modelCalls(), first.toolCalls() + last.toolCalls(),
+                    first.previousTokens(), last.sessionTokens()));
+        }
+        return totals;
+    }
+
+    private void appendDecision(StringBuilder text, RunDetail run, StepResult step) {
+        if (run.collaboration() == null) return;
+        for (var question : run.collaboration().questions()) {
+            if (question.stepNo() != step.stepNo()) continue;
+            text.append(block("请求确认 · " + question.taskId() + "　" + question.question()));
+            if (question.answer() != null) {
+                text.append(block(question.responder() + " 补答　" + question.answer()));
+            }
+        }
+    }
+
+    private void appendTasks(StringBuilder text, RunDetail run) {
+        var info = run.collaboration();
+        if (info == null) return;
+        text.append("### 协作任务\n\n");
+        for (var task : info.tasks()) {
+            String label = task.taskId() + " " + task.owner() + " · " + task.status();
+            if (task.parentId() != null) label += " · 来自 " + task.parentId();
+            if (!task.dependsOn().isEmpty()) label += " · 依赖 " + String.join("、", task.dependsOn());
+            if (task.outputStep() != null) label += " · 产出 #" + task.outputStep();
+            text.append(block(label + "\n" + task.goal()));
+            info.events().stream().filter(e -> task.taskId().equals(e.taskId()) && "COMPLETE".equals(e.type()))
+                    .findFirst().ifPresent(e -> text.append(block("任务结论　" + e.payload())));
+        }
+        if (info.exitReason() != null) text.append(block("结束原因　" + info.exitReason()));
+        text.append("### 任务流转\n\n");
+        for (var event : info.events()) {
+            String label = event.seq() + ". " + event.actor() + " · " + event.type();
+            if (event.stepNo() != null) label += " · #" + event.stepNo();
+            if (event.taskId() != null) label += " · " + event.taskId();
+            if (event.payload() != null && !"COMPLETE".equals(event.type())) label += "　" + event.payload();
+            text.append(block(label));
+        }
+    }
+
+    /** 通知只携带状态和定位信息，不携带问题、补答、需求或源码。 */
+    public record CollabReport(String runId, String threadId, RunStatus status, int steps) {}
 }

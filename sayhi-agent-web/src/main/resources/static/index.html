@@ -3,9 +3,10 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' http://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'">
     <title>SayHi AI · 项目会话</title>
     <link rel="stylesheet" href="/hub.css">
+    <script src="/direct.js" defer></script>
     <script src="/hub.js" defer></script>
 </head>
 <body>
@@ -19,6 +20,7 @@
     </div>
     <div id="project"></div>
     <a id="platformBack" href="/" hidden>← 返回管理平台</a>
+    <button id="hubSettings" type="button" hidden>Hub 设置 · 记忆与任务</button>
     <button id="new" class="primary">＋ 新建话题</button>
     <h2>历史话题</h2>
     <nav id="threads" aria-label="历史话题"></nav>
@@ -36,13 +38,26 @@
     <section id="body" aria-label="话题内容">
         <div id="intro" hidden>
             <h2>一起看看这份需求</h2>
-            <p id="introText">上传 PRD 或直接输入问题。产品经理梳理验收条件，后端工程师检查源码，QA 独立复核。也可以选择一个角色单独聊。</p>
+            <p id="introText">上传 PRD 或直接输入问题。产品、后端和 QA 会在这里交换意见、互相提问，最后由产品经理汇总评审结论。</p>
             <button id="sample" type="button">填入「只看收藏」示例</button>
         </div>
         <button id="older" type="button" hidden>查看更早的对话</button>
         <div id="history" aria-label="对话记录"></div>
     </section>
     <p id="error" role="alert" hidden></p>
+    <form id="decision" hidden aria-labelledby="decisionHeading">
+        <div class="line">
+            <strong id="decisionHeading">需要你确认</strong>
+            <button type="button" id="stopCollab">终止本轮</button>
+        </div>
+        <p id="decisionText"></p>
+        <textarea id="decisionAnswer" rows="2" aria-label="补充决策" maxlength="4000"
+                  placeholder="补充本轮决定，勿提交密钥和个人信息"></textarea>
+        <div class="line">
+            <small id="decisionHint"></small>
+            <button class="primary" id="resumeCollab" type="submit">补答并继续</button>
+        </div>
+    </form>
     <form id="composer" hidden>
         <div id="attachments" class="line" aria-live="polite"></div>
         <textarea id="prompt" aria-label="需求或问题" maxlength="12000" rows="3"
@@ -54,7 +69,11 @@
                     <path d="M20.5 11.5 12 20a6 6 0 0 1-8.5-8.5L13 2a4 4 0 0 1 5.7 5.7L9.1 17.3a2 2 0 0 1-2.8-2.8L15 5.8"/>
                 </svg>附件
             </button>
-            <select id="mode" aria-label="选择评审或提问角色"><option value="REVIEW">三角色评审</option></select>
+            <select id="mode" aria-label="选择评审方式或提问角色">
+                <option value="DISCUSS">群聊评审</option>
+                <option value="COLLAB">自主协作</option>
+                <option value="REVIEW">顺序评审</option>
+            </select>
             <button id="submit" class="primary" type="submit">发送</button>
         </div>
         <small id="hint">DOCX、文字型 PDF、MD、TXT、CSV · 最多 5 个，单个 10 MB，共 20 MB</small>
@@ -68,6 +87,72 @@
         <p id="previewInfo">本机解析中…</p>
         <pre id="text"></pre>
     </dialog>
+    <dialog id="settings" aria-labelledby="settingsHeading">
+        <div class="line settingsHead">
+            <h2 id="settingsHeading">Hub 设置</h2>
+            <button id="refreshSettings" type="button">刷新</button>
+            <button id="closeSettings" type="button">关闭</button>
+        </div>
+        <div id="runtime" class="line"></div>
+        <div class="line switches">
+            <button id="memoryTab" type="button" aria-pressed="true">长期记忆</button>
+            <button id="routineTab" type="button" aria-pressed="false">自主任务</button>
+        </div>
+        <p id="settingsError" class="bad" role="alert" hidden></p>
+        <section id="memoryPanel" class="manage">
+            <form id="memoryForm">
+                <h3>保存已确认的约定</h3>
+                <p>下次提问时按项目和角色读取。群聊也能引用，请只保存适合在本项目公开的内容。</p>
+                <label>适用范围<select name="audience">
+                    <option value="project">全部角色</option>
+                    <option value="pm">产品经理</option>
+                    <option value="backend">后端工程师</option>
+                    <option value="qa">QA 工程师</option>
+                </select></label>
+                <label>记忆内容<textarea name="content" rows="7" maxlength="1200" required
+                    placeholder="例如：列表中的收藏筛选沿用当前搜索范围。"></textarea></label>
+                <small id="memorySource"></small>
+                <div class="line">
+                    <button class="primary">保存记忆</button>
+                    <button id="clearMemory" type="button">清空</button>
+                </div>
+            </form>
+            <div class="entries" id="memories"></div>
+        </section>
+        <section id="routinePanel" class="manage" hidden>
+            <form id="routineForm">
+                <h3>配置自主任务</h3>
+                <p id="routineHelp"></p>
+                <div class="pair">
+                    <label>规则名<input name="ruleName" required maxlength="48" pattern="[a-z][a-z0-9_\-]{0,47}" placeholder="daily-review"></label>
+                    <label>触发方式<select name="kind">
+                        <option value="HEARTBEAT">心跳巡检</option>
+                        <option value="CRON">Cron 定时</option>
+                        <option value="EVENT">外部事件</option>
+                    </select></label>
+                </div>
+                <label id="scheduleField"><span id="scheduleLabel">间隔（分钟）</span><input name="schedule" required value="30"></label>
+                <small id="eventPath" hidden></small>
+                <label>交给谁处理<select name="target">
+                    <option value="backend">后端工程师</option>
+                    <option value="pm">产品经理</option>
+                    <option value="qa">QA 工程师</option>
+                    <option value="DISCUSS">群聊评审</option>
+                    <option value="REVIEW">顺序评审</option>
+                </select></label>
+                <label>任务指令<textarea name="instruction" maxlength="4000" rows="4"
+                    placeholder="说明检查范围、证据要求和需要提醒的条件。"></textarea></label>
+                <label class="check"><input name="notifyGroup" type="checkbox">将结果发到已授权的飞书通知群</label>
+                <label class="check"><input name="enabled" type="checkbox">启用规则，触发时可能消耗模型额度</label>
+                <div class="line">
+                    <button class="primary">保存规则</button>
+                    <button id="clearRoutine" type="button">新建</button>
+                </div>
+            </form>
+            <div class="entries" id="routines"></div>
+        </section>
+    </dialog>
 </main>
+<script src="/settings.js" defer></script>
 </body>
 </html>

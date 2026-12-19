@@ -1,7 +1,7 @@
 package dev.sayhi.agent.hub.business.workflow;
 
 import dev.sayhi.agent.api.RunDetail;
-import dev.sayhi.agent.api.RunType;
+import dev.sayhi.agent.hub.business.ProjectMemory;
 import dev.sayhi.agent.hub.dao.RunRepository;
 import dev.sayhi.agent.worker.RunWorker;
 import java.io.IOException;
@@ -12,19 +12,26 @@ import org.springframework.stereotype.Component;
 public class AgentWorkflow {
     private final RunRepository repository;
     private final RunWorker worker;
+    private final DiscussionWorkflow discussion;
+    private final CollabWorkflow collab;
+    private final ProjectMemory memory;
 
-    public AgentWorkflow(RunRepository repository, RunWorker worker) {
+    public AgentWorkflow(RunRepository repository, RunWorker worker, DiscussionWorkflow discussion,
+                         CollabWorkflow collab, ProjectMemory memory) {
         this.repository = repository;
         this.worker = worker;
+        this.discussion = discussion;
+        this.collab = collab;
+        this.memory = memory;
     }
 
     public void execute(RunDetail run, Map<String, String> models) throws InterruptedException, IOException {
-        if (run.type() == RunType.ASK) {
-            String prompt = "请以当前角色回答以下问题。\n" + run.message();
-            step(run, models, 1, run.role(), prompt);
-            return;
+        switch (run.type()) {
+            case ASK -> step(run, models, 1, run.role(), "请以当前角色回答以下问题。\n" + run.message());
+            case REVIEW -> review(run, models);
+            case DISCUSS -> discussion.execute(run, models);
+            case COLLAB -> collab.execute(run, models);
         }
-        review(run, models);
     }
 
     private void review(RunDetail run, Map<String, String> models) throws InterruptedException, IOException {
@@ -58,6 +65,8 @@ public class AgentWorkflow {
         if (!handoff.isBlank()) {
             prompt = "以下是本话题其他角色的历史对话，仅作参考。\n" + handoff + "\n本轮消息\n" + prompt;
         }
-        return worker.executeStep(run, number, role, models.get(role), prompt, repository.conversationFiles(id));
+        return worker.executeStep(run, number, role, models.get(role), memory.context(role) + prompt,
+                        repository.conversationFiles(id), null)
+                .orElseThrow();
     }
 }

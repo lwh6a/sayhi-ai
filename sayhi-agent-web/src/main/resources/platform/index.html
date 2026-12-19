@@ -3,9 +3,10 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' http://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'">
     <title>SayHi AI · Agent 管理平台</title>
     <link rel="stylesheet" href="/platform.css">
+    <script src="/direct.js" defer></script>
     <script src="/platform.js" defer></script>
 </head>
 <body>
@@ -55,7 +56,7 @@
             </svg>
         </div>
         <h2 id="emptyTitle">接入第一个项目</h2>
-        <p id="emptyHint">先启动本机 Hub，填写它的端口。平台会读取项目、环境和 Agent 角色，保留原有会话与评审记录。</p>
+        <p id="emptyHint">使用托管模式启动 Hub。登记成功后刷新页面，进入会话时浏览器会直接连接项目 Hub。</p>
         <button class="primary" id="first" data-admin hidden>接入本机 Hub</button>
     </div>
     <div id="metrics" class="metrics" hidden></div>
@@ -76,7 +77,7 @@
 <dialog id="connect" aria-labelledby="connectTitle">
     <form id="connectForm">
         <div class="sectionHead"><h2 id="connectTitle">接入本机 Hub</h2><button type="button" data-close>关闭</button></div>
-        <p class="muted">平台通过 127.0.0.1 读取项目身份，只需填写已启动的 Hub 端口。</p>
+        <p class="muted">请先以托管模式启动 Hub，并为该端口配置相同的服务令牌。首次会自动登记，解除登记后可在这里重新接入。</p>
         <label>Hub 端口<input name="port" type="number" min="1024" max="65535" value="8098" required></label>
         <label>项目显示名<input name="displayName" maxlength="100" placeholder="留空时使用项目标识"></label>
         <p class="formError" role="alert"></p>
@@ -96,13 +97,13 @@
         <h3>协作流程</h3>
         <div class="fields">
             <label>单角色问答<select name="askMode"></select></label>
-            <label>产品经理 → 后端 → QA<select name="reviewMode"></select></label>
+            <label>群聊评审、顺序评审与自主协作<select name="reviewMode"></select></label>
         </div>
         <h3>Agent 与模型</h3>
         <p id="revision" class="muted"></p>
         <label class="check"><input type="checkbox" name="pin">仅允许当前版本的角色资料</label>
         <div id="rules"></div>
-        <p class="muted">单个角色停用后，依赖它的三角色评审也会暂停。可选模型来自 Hub 的允许列表。</p>
+        <p class="muted">停用产品、后端或 QA 中的任一角色都会暂停两种评审。可选模型来自 Hub 的允许列表。</p>
         <label>项目累计 Token 上限<input type="number" name="tokenLimit" min="0" max="9007199254740991" step="1" required></label>
         <p class="muted">0 表示不限。达到上限后暂停接收新请求，已入队的任务继续处理。</p>
         <p class="formError" role="alert"></p>
