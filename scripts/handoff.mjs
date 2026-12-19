@@ -7,27 +7,14 @@ import {basename, join, resolve, sep} from "node:path";
 import {setTimeout as pause} from "node:timers/promises";
 import {UUID, bodyOf, dataRoot, digest, sameAttempt, stages, succeeded, validText} from "./handoff-evidence.mjs";
 import {saveExclusive, unlockRun, withRunLock} from "./handoff-guard.mjs";
+import {allowedRun, discussionText, filesOf, folder, kunFiles, kunRefs, localText, read, requireHistory,
+    stop, uncertain, verifiedBody} from "./handoff-chain.mjs";
 
 process.umask(0o077);
 const [id, stage, ...args] = process.argv.slice(2);
 const note = process.env.SAYHI_HANDOFF_NOTE?.trim();
 delete process.env.SAYHI_HANDOFF_NOTE;
 const usage = "用法 node scripts/handoff.mjs <runId> kun|claude|minimax [源码路径或单个恢复选项]";
-const uncertain = "结果不明，未发新请求。请用 handoff-report.mjs 和原客户端核对，不要直接重试。";
-
-function stop(message) {
-    throw new Error(message);
-}
-
-function read(path) {
-    if (!lstatSync(path).isFile()) stop("记录不是普通文件，请人工核对");
-    return JSON.parse(readFileSync(path, "utf8"));
-}
-
-function folder(path) {
-    if (!lstatSync(path).isDirectory()) stop("资料目录异常，请人工核对");
-    return path;
-}
 
 function ensureFolder(path) {
     mkdirSync(path, {recursive:true});
@@ -44,7 +31,7 @@ try {
         unlockRun(records, id, args[0]);
         console.log("已解除占用。调用凭据仍保留，未启动客户端。");
     } else {
-        const run = allowedRun(data);
+        const run = allowedRun(data, id);
         const out = ensureFolder(join(ensureFolder(join(data, "handoff")), id));
         const records = ensureFolder(join(out, "records"));
         await withRunLock(records, id, () => execute(data, run, out, records));
@@ -55,41 +42,6 @@ try {
         ? error.message : "未能读取或发布交接记录，请检查本机目录、凭据和文件完整性。";
     console.error(message);
     process.exitCode = 1;
-}
-
-function filesOf(out, name) {
-    const {stem, history} = stages[name];
-    const prefix = join(out, "records", stem);
-    return {
-        input:prefix + "-input.md",
-        start:prefix + "-start.json",
-        result:prefix + ".json",
-        history:join(out, "history", history)
-    };
-}
-
-function allowedRun(data) {
-    const directory = folder(join(folder(join(data, "runs")), id));
-    const run = read(join(directory, "run.json"));
-    if (run.runId !== id || run.status !== "SUCCEEDED" || !["DISCUSS", "COLLAB"].includes(run.type)
-            || !["pm", "backend", "qa"].every(role => run.steps.some(s => s.role === role))) {
-        stop("请先让产品、后端、QA 在本机完成一轮群聊或协作");
-    }
-    return run;
-}
-
-function discussionText(run) {
-    const discussion = run.steps.map(s => {
-        const question = s.turn?.question;
-        const reply = s.turn?.replyTo ? " 回复 #" + s.turn.replyTo : "";
-        const ask = question ? "\n提问 @" + question.to + "　" + question.text : "";
-        const q = run.collaboration?.questions.find(q => q.stepNo === s.stepNo);
-        const decision = q ? "\n请求确认　" + q.question + "\n发起人答复　" + q.answer : "";
-        const result = run.collaboration?.events.find(e => e.type === "COMPLETE" && e.stepNo === s.stepNo);
-        const evidence = result ? "\n任务 " + result.taskId + " 的结论　" + result.payload : "";
-        return `## #${s.stepNo} ${s.role}${reply} · ${s.usage.total} Token\n\n${s.answer}${ask}${decision}${evidence}`;
-    }).join("\n\n");
-    return `# 原始需求\n\n${run.message}\n\n${discussion}`;
 }
 
 function inputFor(stage, task, source, design, review) {
@@ -169,21 +121,6 @@ function startAttempt(files, input) {
     return ref;
 }
 
-function kunFiles(records) {
-    return {
-        thread:join(records, "kun-thread.json"), turn:join(records, "kun-turn.json"),
-        turnStart:join(records, "02-kun-turn-start.json"), verified:join(records, "02-kun-verified.json")
-    };
-}
-
-function kunRefs(records) {
-    const refs = kunFiles(records);
-    const thread = read(refs.thread);
-    const turn = read(refs.turn);
-    if (!validText(thread.id) || !validText(turn.id)) stop(uncertain);
-    return {id:thread.id, turnId:turn.id, model:thread.model, providerId:thread.providerId};
-}
-
 async function startKun(records, input, ref, source, model) {
     const files = kunFiles(records);
     const options = {mode:"agent", sandboxMode:"read-only", approvalPolicy:"on-request"};
@@ -218,47 +155,6 @@ async function fetchKun(records) {
         const replies = turn.items.filter(x => x.kind === "assistant_text").map(x => x.text);
         return {...refs, status:turn.status, replies, usage};
     }
-}
-
-function localText(path) {
-    if (!lstatSync(path).isFile()) stop("交接材料不是普通文件");
-    return readFileSync(path, "utf8");
-}
-
-function verifiedBody(out, name) {
-    const files = filesOf(out, name);
-    if (!existsSync(files.result) || !existsSync(files.input)) stop("前序回执或输入缺失，请先核对交接报告");
-    const result = read(files.result);
-    const start = existsSync(files.start) ? read(files.start) : null;
-    if (!succeeded(name, result)) stop("成功条件不完整，不能补写正文或进入下一阶段");
-    const body = bodyOf(name, result);
-    const inputSha = digest(localText(files.input));
-    if (name === "kun") {
-        const records = join(out, "records");
-        const {id:thread, turnId} = kunRefs(records);
-        if (result.id !== thread || result.turnId !== turnId) stop("Kun 回执与原线程或轮次不一致");
-        const refs = kunFiles(records);
-        if (!start) {
-            // 旧版未保存发起凭据。只能用本机 Kun 原轮次的 GET 复核记录补充证明。
-            if (!existsSync(refs.verified)) stop("旧版 Kun 记录须先用 kun --recheck 回查原轮次");
-            const checked = read(refs.verified);
-            if (checked.runId !== id || checked.threadId !== thread || checked.turnId !== turnId
-                    || checked.bodySha !== digest(body) || checked.inputSha !== inputSha) stop(uncertain);
-            return body;
-        }
-        const turn = read(refs.turnStart);
-        if (!sameAttempt(id, name, result, turn) || turn.threadId !== thread) stop(uncertain);
-    }
-    if (!sameAttempt(id, name, result, start) || start.inputSha !== inputSha) stop(uncertain);
-    return body;
-}
-
-function requireHistory(out, name) {
-    const files = filesOf(out, name);
-    const body = verifiedBody(out, name);
-    if (!existsSync(files.history)) stop("缺少交接正文，请核对后执行 " + name + " --repair-history");
-    if (localText(files.history) !== body) stop("原正文与回执不一致，拒绝进入下一阶段");
-    return body;
 }
 
 // 明确执行才查询原轮次。回查结果与本机回执分开保存，不代替原结果、不修改 history。

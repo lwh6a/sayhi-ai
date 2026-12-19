@@ -37,6 +37,8 @@ SayHi AI 用 Spring Boot 和 Pi 组织有源码依据的群聊评审。产品经
 
 同一轮交接有进程互斥和发起记录。超时后请先[核对回执并恢复](docs/collaboration.md#中断后恢复交接)，避免重复发送。收到有效成功回执但缺少交接正文时，可以离线补齐。
 
+自评开发时，可在 MiniMax Code 完成后执行 `node scripts/handoff-git.mjs "$RUN_ID" prepare`，将改动导入单独的 Git 工作树。核对补丁并编译后，按[候选分支与本地合并](docs/development.md)批准具体版本。默认不推送。
+
 ## 四种协作方式
 
 | 工作页 | API 类型 | 一次提交的执行过程 |
