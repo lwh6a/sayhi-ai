@@ -84,6 +84,7 @@ sayhi-agent-hub
 | GET / POST / DELETE | `/memories`、`/routines` | 管理员维护记忆和规则，删除时追加 `/{id}` 或 `/{name}`，见[管理接口](autonomy.md#管理接口) |
 | POST | `/events/{name}` | 本机事件系统使用独立密钥触发已启用的规则 |
 | POST | `/runs/titles` | 项目客户端批量查询任务标题，请求体为最多 200 个任务 ID 组成的 JSON 数组 |
+| GET | `/runs` | [跨话题查看项目任务](#项目任务与分页)，支持按提交来源和状态筛选 |
 | POST | `/attachments/preview` | 表单传入单个 `file`，仅返回本机解析的纯文本 |
 | POST | `/runs` | 发起群聊评审、自主协作、顺序评审或单角色问答 |
 | GET | `/runs/{runId}/usage` | 下载[用量明细](collaboration.md#token-口径)，含角色汇总、四项增量、每步确认状态及实际软上限 |
@@ -91,7 +92,7 @@ sayhi-agent-hub
 | POST | `/runs/{runId}/collab/terminate` | 终止等待中的自主协作，传当前 `questionId`，保留历史用量 |
 | POST | `/runs/{runId}/cancel` | [撤回待审批或排队任务](collaboration.md#撤回与续办)，传 `expectedStatus`，协作轮另传 `expectedVersion` |
 | POST | `/runs/{runId}/summarize` | 运行中的群聊请求提前汇总，返回 HTTP 204。完成三人首轮和已开始的发言后进入汇总 |
-| GET | `/runs/{runId}` | 查询进度、各步用量和结论 |
+| GET | `/runs/{runId}` | 查询进度、各步用量和结论。可传 `threadId` 核对所属话题，不匹配返回 HTTP 404 |
 | GET | `/runs/{runId}/attachments/{fileNo}` | 查看本轮某份附件的提取正文，编号从 1 开始 |
 | GET | `/runs/{runId}/report` | 下载 Markdown 对话 |
 | GET | `/runs/{runId}/report.html` | 查看可离线保存的 HTML 报告 |
@@ -111,6 +112,37 @@ sayhi-agent-hub
   "message": "如果关闭只看收藏，如何保持已有的搜索结果和排序？"
 }
 ```
+
+## 项目任务与分页
+
+在独立 Hub 的工作页点击「项目任务」，或通过 SDK、HTTP 直连当前项目与环境的 Hub。托管模式沿用[短期项目凭据](platform.md#直连协议)。查看列表和打开原轮均不启动 Pi。
+
+```bash
+curl -sS 'http://127.0.0.1:8098/api/v1/runs?view=mine&status=WAITING_USER&limit=20'
+```
+
+| 参数 | 语义 |
+| --- | --- |
+| `view` | 默认 `activity` 包括所有来源。`mine` 只查当前身份提交的任务，提交人由服务端取值。独立模式共用 `local`，托管模式使用项目账号 |
+| `status` | 留空查全部六种状态，或指定一种 `WAITING_USER`、`PENDING_APPROVAL`、`QUEUED`、`RUNNING`、`INTERRUPTED`、`FAILED` |
+| `limit` | 默认 20，可选 1 到 50 |
+| `cursor` | 首页省略。下一页原样传回 `nextCursor`，使用相同筛选条件。游标是正整数的十进制字符串 |
+
+响应中的 `items` 只含 `runId`、`threadId`、`type`、`status` 和 `createdAt`。不包含标题、正文、附件、账号或失败详情。没有匹配项时返回 HTTP 200 和空数组。没有后续页时 `nextCursor` 为 `null`。非法筛选项或越界参数返回 HTTP 400。
+
+查询按数据库内唯一的提交序号倒序，每次只取一页和判断是否有下一页所需的一条记录。同一毫秒提交的任务也有稳定顺序。列表随任务进度变化，刷新首页可看到新提交或刚转入对应状态的任务。
+
+```java
+RunPage page = client.runs(false, null, null, 20);
+for (RunPage.Item item : page.items()) {
+    System.out.println(item.runId() + " " + item.status());
+}
+if (page.nextCursor() != null) {
+    RunPage older = client.runs(false, null, page.nextCursor(), 20);
+}
+```
+
+工作页通过 `#<threadId>/<runId>` 在新标签页打开原轮。页面核对话题和轮次，找不到目标时不展示其他轮的操作区。点击「查看完整话题」可继续对话。提交来源只用于筛选，打开任务后仍按最新权限和状态判断能否补答、终止或撤回。审批由托管平台处理。
 
 ## 附件与只读范围
 

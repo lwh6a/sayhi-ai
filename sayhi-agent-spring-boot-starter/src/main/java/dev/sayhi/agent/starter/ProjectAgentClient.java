@@ -3,6 +3,8 @@ package dev.sayhi.agent.starter;
 import dev.sayhi.agent.api.CollabReceipt;
 import dev.sayhi.agent.api.RunAccepted;
 import dev.sayhi.agent.api.RunDetail;
+import dev.sayhi.agent.api.RunPage;
+import dev.sayhi.agent.api.RunStatus;
 import dev.sayhi.agent.api.SubmitRunRequest;
 import dev.sayhi.agent.api.ThreadDetail;
 import dev.sayhi.agent.api.ThreadSummary;
@@ -34,4 +36,7 @@ public interface ProjectAgentClient {
     CollabReceipt answerQuestion(String runId, String questionId, String answer);
 
     void terminate(String runId, String questionId);
+
+    /** 只读项目任务。mine 按提交人筛选。status 传 null 查询六类状态，首页 cursor 传 null。 */
+    RunPage runs(boolean mine, RunStatus status, String cursor, int limit);
 }

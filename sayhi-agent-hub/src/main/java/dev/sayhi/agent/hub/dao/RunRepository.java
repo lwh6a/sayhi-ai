@@ -8,6 +8,7 @@ import dev.sayhi.agent.api.CollabState;
 import dev.sayhi.agent.api.DiscussionInfo;
 import dev.sayhi.agent.api.DiscussionTurn;
 import dev.sayhi.agent.api.RunDetail;
+import dev.sayhi.agent.api.RunPage;
 import dev.sayhi.agent.api.RunStatus;
 import dev.sayhi.agent.api.RunSummary;
 import dev.sayhi.agent.api.RunType;
@@ -235,5 +236,34 @@ public class RunRepository {
         String summary = conclusion;
         return db.queryForObject("SELECT reply_limit,summary_requested FROM agent_discussion WHERE run_id=?",
                 (rs, n) -> new DiscussionInfo(rs.getInt(1), rs.getBoolean(2), pending, summary), id);
+    }
+
+    /** 一次查询取摘要和分页游标。按提交人筛选不代表具有补答、审批或撤回权限。 */
+    public RunPage listRuns(boolean mine, String account, RunStatus status, Long cursor, int limit) {
+        record Row(long seq, RunPage.Item item) {}
+        var params = new HashMap<String, Object>();
+        params.put("project", settings.projectId());
+        params.put("environment", settings.environment());
+        var statuses = status == null ? RunPage.STATUSES : List.of(status);
+        params.put("statuses", statuses.stream().map(RunStatus::name).toList());
+        params.put("cursor", cursor);
+        params.put("account", account);
+        params.put("size", limit + 1);
+        String sql = """
+                SELECT r.seq,r.run_id,r.thread_id,r.run_type,r.status,r.created_at FROM agent_run r
+                %s
+                WHERE r.project_id=:project AND r.environment=:environment
+                  AND r.status IN (:statuses) %s
+                ORDER BY r.seq DESC LIMIT :size
+                """.formatted(mine ? "JOIN agent_run_policy p ON p.run_id=r.run_id AND p.submitted_by=:account" : "",
+                cursor == null ? "" : "AND r.seq<:cursor");
+        var rows = new NamedParameterJdbcTemplate(db).query(sql, params, (rs, n) -> new Row(
+                rs.getLong("seq"), new RunPage.Item(rs.getString("run_id"),
+                rs.getString("thread_id"), RunType.valueOf(rs.getString("run_type")),
+                RunStatus.valueOf(rs.getString("status")), time(rs, "created_at"))));
+        boolean more = rows.size() > limit;
+        var page = more ? rows.subList(0, limit) : rows;
+        return new RunPage(page.stream().map(Row::item).toList(),
+                more ? Long.toString(page.getLast().seq()) : null);
     }
 }

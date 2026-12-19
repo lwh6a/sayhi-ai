@@ -3,7 +3,7 @@ const $ = id => document.getElementById(id);
 const names = {pm:"产品经理", backend:"后端工程师", qa:"QA 工程师"};
 const teamModes = {DISCUSS:"群聊评审", REVIEW:"顺序评审", COLLAB:"自主协作"};
 const states = {QUEUED:"排队中", RUNNING:"回复中", SUCCEEDED:"已完成", FAILED:"失败", INTERRUPTED:"已中断",
-    PENDING_APPROVAL:"待审批", REJECTED:"已驳回", WAITING_USER:"等你确认", CANCELLED:"已终止"};
+    PENDING_APPROVAL:"待审批", REJECTED:"已驳回", WAITING_USER:"待补答", CANCELLED:"已终止"};
 const projectPath = location.pathname.startsWith("/projects/") ? location.pathname : "";
 const baseUrl = projectPath + "/api/v1";
 const num = n => n.toLocaleString("zh-CN");
@@ -17,6 +17,7 @@ let resumeDraft = null;
 let canSend = true;
 let config;
 let listedThreads = [];
+let focusedRunId = "";
 
 async function api(path, data, method = "GET") {
     const options = {method};
@@ -33,6 +34,10 @@ async function api(path, data, method = "GET") {
     if (response.status === 401 && projectPath) {
         location.replace("/");
         throw new Error("请重新登录管理平台");
+    }
+    if (response.status === 401) throw new Error("请先取得项目访问凭据");
+    if (response.status === 403 && !response.headers.get("Content-Type")?.includes("json")) {
+        throw new Error("当前身份无权访问该项目");
     }
     if (response.status === 204) return;
     if (response.status === 413) throw new Error("文件过大，单个文件不超过 10 MB，合计不超过 20 MB");
@@ -185,7 +190,8 @@ function renderRun(run, open) {
     turn.id = "run-" + run.runId;
     const user = append(turn, "div", undefined, "user");
     const type = teamModes[run.type] || names[run.role] || run.role;
-    append(user, "small", time(run.createdAt) + "　我 → " + type);
+    const sender = run.submittedBy === config.account ? (config.mode === "MANAGED" ? "我" : "本机") : "项目";
+    append(user, "small", time(run.createdAt) + "　" + sender + " → " + type);
     append(user, "div", run.message, "request");
     const base = baseUrl + "/runs/" + run.runId;
     for (const file of run.attachments) {
@@ -269,13 +275,12 @@ function renderRun(run, open) {
 }
 
 // 已完成的消息在当前话题内复用，轮询只读取仍在变化的轮次。
-async function refresh(version, action = "poll", anchor = "") {
+async function refresh(version, action = "poll") {
     clearTimeout(refreshTimer);
+    if (focusedRunId) return refreshFocusedRun(version, action);
     const detail = await api("/threads/" + threadId);
     if (version !== page) return;
     const runs = detail.runs;
-    const from = runs.findIndex(r => r.runId === anchor);
-    if (from >= visible) visible = from + 1;
     const waiting = runs.findIndex(r => r.status === "WAITING_USER");
     if (waiting >= visible) visible = waiting + 1;
     const recent = runs.slice(0, visible).reverse();
@@ -302,8 +307,7 @@ async function refresh(version, action = "poll", anchor = "") {
     if (action === "open") {
         const last = runs[0];
         chooseMode(last?.type === "ASK" ? last.role : last?.type || "DISCUSS");
-        if (from > 0) $("run-" + anchor).scrollIntoView({block:"start"});
-        else body.scrollTop = body.scrollHeight;
+        body.scrollTop = body.scrollHeight;
     } else if (action === "older") {
         body.scrollTop = previousTop + body.scrollHeight - previousHeight;
     } else if (stick) {
@@ -322,12 +326,20 @@ async function load() {
     error();
     $("composer").hidden = $("privacy").hidden = true;
     $("decision").hidden = true;
-    $("close").hidden = $("older").hidden = $("dialogue").hidden = true;
+    $("close").hidden = $("older").hidden = $("dialogue").hidden = $("focusedRun").hidden = true;
     const threads = await api("/threads");
     if (version !== page) return;
-    const [route, anchor] = location.hash.slice(1).split("/");
+    const [route, anchor = "", ...extra] = location.hash.slice(1).split("/");
+    if (extra.length || (anchor && (!route || route === "new"))) {
+        threadId = focusedRunId = "";
+        $("intro").hidden = $("draft").hidden = true;
+        $("title").textContent = "无法定位任务";
+        $("sessions").replaceChildren();
+        $("history").replaceChildren();
+        return error("请使用完整的话题和任务链接");
+    }
     const next = route === "new" ? "" : route || threads[0]?.threadId || "";
-    if (next !== threadId) {
+    if (next !== threadId || anchor !== focusedRunId) {
         $("prompt").value = "";
         $("runTokenLimit").value = "";
         updateBudgetHint();
@@ -337,6 +349,7 @@ async function load() {
         $("history").replaceChildren();
     }
     threadId = next;
+    focusedRunId = anchor;
     if (threadId) resumeDraft = null;
     $("draft").hidden = !resumeDraft;
     renderThreads(threads);
@@ -348,7 +361,7 @@ async function load() {
             $("title").textContent = "话题不存在";
             return;
         }
-        await refresh(version, "open", anchor);
+        await refresh(version, "open");
     } else {
         $("title").textContent = resumeDraft ? "续办中断的任务" : "新建话题";
         $("composer").hidden = $("privacy").hidden = !canSend;
@@ -584,6 +597,7 @@ async function init() {
     $("runTokenLimit").oninput = updateBudgetHint;
     updateBudgetHint();
     $("hubSettings").hidden = !config.admin;
+    $("projectTasks").disabled = false;
     $("project").textContent = config.projectId + " · " + config.environment;
     if (config.allowReview === false) $("mode").replaceChildren();
     if (config.askMode !== "DISABLED") {
@@ -693,7 +707,7 @@ function renderDecision(run) {
     const approved = run.collaboration.approvalRequired || config.reviewMode === "APPROVAL";
     const own = run.collaboration.submittedBy === config.account;
     const canAnswer = own && config.canSubmit && config.allowReview && !approved;
-    $("decisionHeading").textContent = "需要你确认 · " + question.taskId;
+    $("decisionHeading").textContent = (canAnswer ? "需要你确认" : "待补答") + " · " + question.taskId;
     $("decisionText").textContent = question.question;
     $("decisionAnswer").value = "";
     $("decisionAnswer").hidden = $("resumeCollab").hidden = !canAnswer;
@@ -789,4 +803,36 @@ function updateBudgetHint() {
     const ceiling = config.runTokenLimit ? "Hub 上限 " + num(config.runTokenLimit) + "，取较小值。" : "留空不限。";
     hint.textContent = ceiling + "每步开始前检查，单步可能超额。下一轮恢复 Hub 设置。";
     field.title = hint.textContent;
+}
+
+// 带轮次的链接只加载目标任务，不能用其他轮次的操作区代替。
+async function refreshFocusedRun(version, action) {
+    const thread = listedThreads.find(item => item.threadId === threadId);
+    const missing = "该轮不存在或不属于此话题";
+    let run;
+    try {
+        run = await api("/runs/" + encodeURIComponent(focusedRunId) + "?threadId=" + encodeURIComponent(threadId));
+    } catch (e) {
+        if (version !== page) return;
+        if (e.status !== 404) throw e;
+    }
+    if (version !== page) return;
+    if (!thread || !run || run.threadId !== threadId || run.runId !== focusedRunId) {
+        $("title").textContent = "无法定位任务";
+        $("history").replaceChildren();
+        $("decision").hidden = $("focusedRun").hidden = true;
+        return error(missing);
+    }
+    $("title").textContent = shortTitle(thread.title) + (thread.closed ? " · 已关闭" : "");
+    $("focusedId").textContent = states[run.status] + " · 仅查看任务 " + run.runId;
+    $("wholeThread").href = "#" + threadId;
+    $("focusedRun").hidden = false;
+    const open = new Set([...$("history").querySelectorAll("details[open]")].map(node => node.dataset.id));
+    const top = $("body").scrollTop;
+    $("history").replaceChildren(renderRun(run, open));
+    renderDecision(run.status === "WAITING_USER" ? run : null);
+    $("body").scrollTop = action === "open" ? 0 : top;
+    if (active(run.status)) {
+        refreshTimer = setTimeout(() => refresh(version).catch(e => error(e.message)), 2000);
+    }
 }

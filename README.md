@@ -94,6 +94,12 @@ SayHi AI 用 Spring Boot 和 Pi 组织有源码依据的群聊评审。产品经
 
 **数据边界**　发送后，Pi 会把需求、角色资料和按需读取的附件正文、代码片段交给你选择的模型，可能消耗额度。只使用你有权提供给该模型的资料。默认的 `.local/` 保存本机记录，请勿公开。
 
+## 跨话题找任务
+
+打开工作页「项目任务」，筛选待补答、待审批、排队中、运行中、已中断或失败的任务。选择「打开原轮」在新标签页查看该轮的最新状态和可用操作。原页面的草稿、附件和预算输入会保留。已完成的任务仍在「历史话题」中。
+
+独立 Hub 的「本机提交」包括共享 `local` 身份提交的任务。托管 Hub 的「我提交的」按当前账号筛选。审批、补答、撤回仍需分别鉴权。详见[项目任务与分页](docs/modules.md#项目任务与分页)。
+
 ## 使用 HTTP 提交
 
 以下示例用于本机独立模式。托管模式请先按[直连协议](docs/platform.md#直连协议)取得短期项目凭据。
@@ -150,6 +156,8 @@ RunDetail current = client.getRun(accepted.runId());
 提交后异步执行。运行中可以调用 `client.requestSummary(accepted.runId())` 提前汇总。任务成功后重新读取详情，通过 `current.discussion().conclusion()` 获取结论。
 
 撤回排队或待审批任务时使用 `client.cancel(current)`，传入用户确认时看到的详情。自主协作在等待确认时，可调用 `client.answerQuestion(runId, questionId, answer)` 补答或 `client.terminate(runId, questionId)` 终止。
+
+使用 `client.runs(true, RunStatus.WAITING_USER, null, 20)` 查看当前提交人待补答的任务。把第一个参数改为 `false` 可查看项目的所有来源。
 
 同一话题追加 PRD 并交给产品经理时，沿用前一轮返回的 `threadId`，给新消息分配独立的 `requestId`。
 

@@ -4,6 +4,7 @@ import dev.sayhi.agent.api.CancelRunRequest;
 import dev.sayhi.agent.api.CollabReceipt;
 import dev.sayhi.agent.api.RunAccepted;
 import dev.sayhi.agent.api.RunDetail;
+import dev.sayhi.agent.api.RunPage;
 import dev.sayhi.agent.api.RunStatus;
 import dev.sayhi.agent.api.RunType;
 import dev.sayhi.agent.api.SubmitRunRequest;
@@ -34,6 +35,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RequestPart;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
@@ -100,8 +102,12 @@ public class RunController {
     }
 
     @GetMapping("/runs/{id}")
-    public RunDetail getRun(@PathVariable String id) {
-        return repository.getRun(id);
+    public RunDetail getRun(@PathVariable String id, @RequestParam(required = false) String threadId) {
+        var run = repository.getRun(id);
+        if (threadId != null && !threadId.equals(run.threadId())) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "该轮不存在或不属于此话题");
+        }
+        return run;
     }
 
     @GetMapping(value = "/runs/{id}/attachments/{fileNo}", produces = "text/plain;charset=UTF-8")
@@ -227,5 +233,23 @@ public class RunController {
     @PostMapping("/runs/titles")
     public Map<String, String> titles(@RequestBody List<String> ids) {
         return repository.titles(ids);
+    }
+
+    @GetMapping("/runs")
+    public RunPage runs(@RequestParam(defaultValue = "activity") String view,
+                        @RequestParam(required = false) RunStatus status,
+                        @RequestParam(required = false) Long cursor,
+                        @RequestParam(defaultValue = "20") int limit) {
+        var identity = authority.current();
+        if (!view.equals("activity") && !view.equals("mine")) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "view 只支持 activity 或 mine");
+        }
+        if (status != null && !RunPage.STATUSES.contains(status)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "该状态不在项目任务列表中");
+        }
+        if ((cursor != null && cursor <= 0) || limit < 1 || limit > 50) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "cursor 须为正整数，limit 须在 1 到 50 之间");
+        }
+        return repository.listRuns(view.equals("mine"), identity.account(), status, cursor, limit);
     }
 }

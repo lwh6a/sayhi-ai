@@ -4,6 +4,8 @@ import dev.sayhi.agent.api.CancelRunRequest;
 import dev.sayhi.agent.api.CollabReceipt;
 import dev.sayhi.agent.api.RunAccepted;
 import dev.sayhi.agent.api.RunDetail;
+import dev.sayhi.agent.api.RunPage;
+import dev.sayhi.agent.api.RunStatus;
 import dev.sayhi.agent.api.SubmitRunRequest;
 import dev.sayhi.agent.api.ThreadDetail;
 import dev.sayhi.agent.api.ThreadSummary;
@@ -117,5 +119,15 @@ final class HttpProjectAgentClient implements ProjectAgentClient {
     public void terminate(String runId, String questionId) {
         http().post().uri("/api/v1/runs/{id}/collab/terminate", runId)
                 .body(Map.of("questionId", questionId)).retrieve().toBodilessEntity();
+    }
+
+    @Override
+    public RunPage runs(boolean mine, RunStatus status, String cursor, int limit) {
+        return http().get().uri(uri -> {
+            uri.path("/api/v1/runs").queryParam("view", mine ? "mine" : "activity").queryParam("limit", limit);
+            if (status != null) uri.queryParam("status", status);
+            if (cursor != null) uri.queryParam("cursor", cursor);
+            return uri.build();
+        }).retrieve().body(RunPage.class);
     }
 }
