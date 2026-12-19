@@ -12,9 +12,9 @@ for option in "$@"; do
 done
 mkdir -p .local
 if [ ! -x node_modules/.bin/pi ] && [ -z "${SAYHI_PI_EXECUTABLE:-}" ]; then
-    npm ci --ignore-scripts --no-audit --no-fund
+    env -u SAYHI_GITHUB_TOKEN npm ci --ignore-scripts --no-audit --no-fund
 fi
-mvn -B -ntp -DskipTests -pl sayhi-agent-hub,sayhi-agent-spring-boot-starter -am package
+env -u SAYHI_GITHUB_TOKEN mvn -B -ntp -DskipTests -pl sayhi-agent-hub,sayhi-agent-spring-boot-starter -am package
 if [[ "$feishu" == true ]]; then
     source deploy/feishu-env.zsh
 fi

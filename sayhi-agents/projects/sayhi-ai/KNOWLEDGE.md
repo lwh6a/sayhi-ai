@@ -4,7 +4,7 @@
 - Hub 的 RunBusiness、RunManager、RunScheduler 和 DiscussionWorkflow 负责提交、持久化、领取和发言调度。观察事务边界、可恢复性和人工干预。
 - Worker 负责 Pi 进程和用量差值。工具白名单和同伴提问位于 sayhi-agent-tools 的 read-scope.mjs。工作页在 sayhi-agent-web 的 static 目录中。
 - 工作区是启动时的只读快照，包括未提交且符合白名单的源码。不能从未包含的文件推断结果。
-- COLLAB 的任务、答复、状态和事件位于 collaboration。控制台发起的协作与开发者在本机手动执行的 Kun、Claude Code、MiniMax Code 交接相互独立。
+- COLLAB 的任务、答复、状态和事件位于 collaboration。普通会话只做讨论。显式开发需求可复用同一任务向 Kun 交接，Claude Code 以相互独立的会话进行设计复核、副本实施和补丁复核。
 - 任务状态与计量依据分开记录。StepResult.usageState 表示用量来源，runTokenLimit 在同一轮内固定，发起新步骤前核对已记录值。
 - scripts/handoff.mjs 在开发者本机发起各阶段。scripts/handoff-report.mjs 只读核对已有记录。评审快照只含脚本源码，无法从文件缺失推定客户端没有执行。
 - RunPage 按提交序号分页列出当前项目环境的六类任务。mine 只筛选提交来源，独立模式共用 local 身份。任务详情按 threadId 和 runId 定位。
