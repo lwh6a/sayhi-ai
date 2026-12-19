@@ -1,6 +1,6 @@
 # 用 SayHi AI 评审和开发 SayHi AI
 
-有两种工作要分清。工作页里的角色通过 Pi 只读分析项目。开发者在本机确认需求后，单独把评审交给 Kun、Claude Code 和 MiniMax Code。聊天、飞书消息、事件和定时任务都不会直接启动能改代码的客户端。
+有两种工作要分清。工作页里的角色通过 Pi 只读分析项目。开发者在本机确认需求后，单独把评审交给 Kun 和 Claude Code。聊天、飞书消息、事件和定时任务都不会直接启动能改代码的客户端。
 
 ## 让 Hub 读取自己的源码
 
@@ -103,7 +103,7 @@ curl -X POST "http://127.0.0.1:8098/api/v1/runs/$RUN_ID/stop" \
 
 ## 开发者按阶段交接
 
-在本机打开已登录的 Kun 桌面端，确保 `claude`、`mcode` 已登录。脚本还会查找 `~/.minimax-code/bin/mcode`。三个工具使用各自当前模型，客户端名和模型名需分别核对。每个阶段均会消耗该工具的模型额度。
+在本机打开已登录的 Kun 桌面端，确保 `claude` 已登录，且 `claude --help` 支持 [`--restricted`](https://code.claude.com/docs/en/cli-reference)。脚本优先使用 `~/.local/bin/claude`，并显式加载本机的 `~/.claude/settings.json`（若有）。请先核对受信任的本机配置和托管策略。客户端使用各自当前模型，客户端名和模型名需分别核对。每个阶段均会消耗该工具的模型额度。
 
 先完成一次包含三个角色的群聊或协作。打开该轮的发言详情，复制「本轮」编号作为 `RUN_ID`。逐条运行下方命令，每一步完成后先审查产物。Claude Code 的文件参数请换成本次设计涉及的文件，路径相对于源码快照根目录。
 
@@ -113,14 +113,14 @@ node scripts/handoff.mjs "$RUN_ID" kun
 node scripts/handoff.mjs "$RUN_ID" claude \
   sayhi-agent-hub/src/main/java/dev/sayhi/agent/hub/manager/RunManager.java \
   sayhi-agent-hub/src/main/java/dev/sayhi/agent/hub/business/workflow/CollabWorkflow.java
-node scripts/handoff.mjs "$RUN_ID" minimax
+node scripts/handoff.mjs "$RUN_ID" implement
 ```
 
 1. Kun 通过已运行的本机服务接收三方发言，在 `planning/` 内核对快照并给出设计。需要人工确认时回到 Kun 处理，再运行相同命令获取结果。
 2. Claude Code 接收原讨论、Kun 方案和指定的带行号源码，不开放工具权限。检查它提出的修订和未核实事项。
-3. MiniMax Code 在 `implementation/` 副本中编写代码，使用客户端的 `smart` 权限策略。副本用于隔离工作文件，权限边界以本机客户端为准。只对信任的材料执行此阶段。
+3. Claude Code 在新会话中编辑 `implementation/` 副本。仅启用 Read、Glob、Grep、Edit、Write 文件工具，关闭 MCP、技能和会话持久化。实施最多 50 轮，两次只读复核各最多 3 轮。副本用于隔离工作文件。客户端会读取显式指定的用户设置和设备管理策略，其中的钩子仍可能执行命令。只使用可信本机配置，在独立的低权限开发环境中处理可信项目。
 
-可选的 `SAYHI_HANDOFF_NOTE` 会把本次的额外要求写入该阶段输入。例如给 MiniMax Code 指明允许修改的文件，或给 Kun 限定本轮关注点。只放可发送给模型的内容。这是文本要求，操作系统权限仍由客户端与本机环境决定。
+可选的 `SAYHI_HANDOFF_NOTE` 会把本次的额外要求写入该阶段输入。例如给实施会话指明允许修改的文件，或给 Kun 限定本轮关注点。只放可发送给模型的内容。这是文本要求，操作系统权限仍由客户端与本机环境决定。
 
 数据保存在 `.local/self/handoff/<runId>/`。`history/` 放公开发言，`records/` 放阶段输入、模型与用量，已存在的阶段回执不会被新运行覆盖。可用以下命令查看差异，有差异时 `git diff --no-index` 返回 1 属正常行为。
 
@@ -209,7 +209,7 @@ node scripts/handoff.mjs "$RUN_ID" claude --resolve-unsent "$ATTEMPT_ID"
 
 除 `FINAL` 与 `NOT_SENT` 外的步骤均计入 `unconfirmedSteps`。未确认时，即使显示 0，也不能据此推断模型没有消耗。下载 `GET /api/v1/runs/{runId}/usage` 查看各角色、`total` 和 `metering` 明细。平台按记录值估算，未确认条目单独标识。
 
-`runs/<runId>/usage.json` 按角色汇总当前轮次的增量。输入、输出、缓存读和缓存写相加为合计。多次发言会复用会话，不能把各步的累计会话值重复相加。Kun 的 `input_tokens` 已包含缓存命中，取 `total_tokens`；Claude Code 分开返回普通输入、输出、缓存读写；MiniMax Code 以 `totalTokens` 和 `usageIncomplete` 为准。发生中断时应保留已知用量，注明不完整。不同渠道的 Token 合计仅表示工具报告的用量，不等同于账单金额。
+`runs/<runId>/usage.json` 按角色汇总当前轮次的增量。输入、输出、缓存读和缓存写相加为合计。多次发言会复用会话，不能把各步的累计会话值重复相加。Kun 的 `input_tokens` 已包含缓存命中，取 `total_tokens`。Claude Code 按设计、实施和每次补丁复核独立计量，每次只加普通输入、输出、缓存读写。历史 MiniMax Code 记录仍以 `totalTokens` 和 `usageIncomplete` 为准。发生中断时应保留已知用量，注明不完整。不同渠道的 Token 合计仅表示工具报告的用量，不等同于账单金额。
 
 ### 每轮软上限
 

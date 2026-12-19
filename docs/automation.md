@@ -5,7 +5,7 @@
 ## 运行前
 
 1. 使用本仓库的 Git 工作区，选好干净的目标分支并提交当前版本。确保可以离线执行 `mvn -o -B -ntp -DskipTests clean package`。首次下载依赖可先省略 `-o`。
-2. 按[交接指南](collaboration.md)准备 Pi、Kun、Claude Code 和 MiniMax Code。确认模型渠道可以接收本项目的源码、角色材料和需求，检查实际模型与额度。客户端在本机运行。独立文件副本不能限制进程的系统权限，请使用可信代码和权限受限的开发环境。
+2. 按[交接指南](collaboration.md)准备 Pi、Kun 和 Claude Code。确认模型渠道可以接收本项目的源码、角色材料和需求，检查实际模型与额度。客户端在本机运行。独立文件副本不能限制进程的系统权限，请使用可信代码和权限受限的开发环境。
 3. 在仓库根目录执行 `./start.command --self`。源代码有变更时先重启自评 Hub 以刷新快照。另开一个终端执行后续命令。若已运行同版本自评服务可直接使用。
 
 默认直连本机 Hub 的 8098 端口。可通过 `SAYHI_MODE`、`SAYHI_HUB_PORT`、`SAYHI_PLATFORM_PORT`、`SAYHI_PROJECT_ID`、`SAYHI_ENVIRONMENT` 和 `SAYHI_DATA_DIR` 与启动配置对齐。托管模式 `managed` 先从本机 Platform 取短期授权并核对项目、端口，再直连 Hub。独立模式和托管模式分别从进程环境取 `SAYHI_HUB_TOKEN` 和 `SAYHI_PLATFORM_TOKEN`。账户令牌不写入作业单或交接资料。
@@ -35,7 +35,7 @@ node scripts/develop.mjs "$JOB" status
 
 - `message` 用于发起一个新的 COLLAB 话题。已有相同作业时先核对内容，沿用原任务。提交超时先在工作页核对，再用原文件执行 `start`。已有作业不能改写成另一项需求。
 - `sources` 选自本轮快照。Kun 收到每份文件开头的片段，Claude Code 按完整文件复核设计。`files` 列出允许导入及批准的源码路径，可以包含新文件。两者均使用[源码白名单](../scripts/handoff-snapshot.mjs)。实施副本包含其余可读源码。文件清单约束候选导入，无法代替系统沙箱。
-- `runTokenLimit` 限制 Pi，`externalTokenLimit` 限制后续三个客户端以及补丁复核。都是可选的阶段间软上限，含客户端报告的缓存用量。已开始的步骤可能超出预算。设置 Pi 预算时角色按顺序运行。需要并行时省略该字段，并在 Hub 上配置 `SAYHI_COLLAB_PARALLELISM`，项目或平台已有预算仍生效。
+- `runTokenLimit` 限制 Pi，`externalTokenLimit` 限制后续三个阶段以及补丁复核。都是可选的阶段间软上限，含客户端报告的缓存用量。已开始的步骤可能超出预算。设置 Pi 预算时角色按顺序运行。需要并行时省略该字段，并在 Hub 上配置 `SAYHI_COLLAB_PARALLELISM`，项目或平台已有预算仍生效。
 - `requireCodeReview` 为 true 或实际差异涉及 `scripts/` 时，批准前必须取得与该版补丁对应的 Claude Code 回执和完整用量。复核人仍须阅读意见并决定是否批准。模型成功返回只说明复核已完成。
 
 ## 继续到候选
@@ -44,7 +44,7 @@ node scripts/develop.mjs "$JOB" status
 node scripts/develop.mjs "$JOB" resume --to-review
 ```
 
-命令等待 Hub 的产品、后端、QA 协作成功，逐阶段校验三方发言、Kun 设计、Claude Code 复核与 MiniMax Code 实施记录，然后把获准的差异导入单独的 Git 工作树，输出 `reviewId`、候选路径和补丁路径。到这里还没有批准提交或推送。遇到待审批或待答复，请在工作页处理，再用同一编号继续。若希望逐段查看结果，去掉 `--to-review`，每次最多发起一个新的客户端阶段。
+命令等待 Hub 的产品、后端、QA 协作成功，逐阶段校验三方发言、Kun 设计、Claude Code 设计复核和独立实施记录，然后把获准的差异导入单独的 Git 工作树，输出 `reviewId`、候选路径和补丁路径。到这里还没有批准提交或推送。遇到待审批或待答复，请在工作页处理，再用同一编号继续。若希望逐段查看结果，去掉 `--to-review`，每次最多发起一个新的客户端阶段。
 
 ```sh
 RUN_ID='替换为 start 返回的 runId'

@@ -5,7 +5,7 @@ import {cpSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, re
 import {homedir} from "node:os";
 import {basename, join, resolve, sep} from "node:path";
 import {setTimeout as pause} from "node:timers/promises";
-import {UUID, bodyOf, dataRoot, digest, sameAttempt, stages, succeeded, validText} from "./handoff-evidence.mjs";
+import {UUID, bodyOf, dataRoot, digest, sameAttempt, stageOrder, stages, succeeded, validText} from "./handoff-evidence.mjs";
 import {saveExclusive, unlockRun, withRunLock} from "./handoff-guard.mjs";
 import {allowedRun, discussionText, filesOf, folder, kunFiles, kunRefs, localText, read, requireHistory,
     stop, uncertain, verifiedBody} from "./handoff-chain.mjs";
@@ -14,7 +14,8 @@ process.umask(0o077);
 const [id, stage, ...args] = process.argv.slice(2);
 const note = process.env.SAYHI_HANDOFF_NOTE?.trim();
 delete process.env.SAYHI_HANDOFF_NOTE;
-const usage = "用法 node scripts/handoff.mjs <runId> kun|claude|minimax [源码路径或单个恢复选项]";
+const usage = "用法 node scripts/handoff.mjs <runId> kun|claude|implement [源码路径或单个恢复选项]";
+const implementation = stage === "implement" || stage === "minimax";
 
 function ensureFolder(path) {
     mkdirSync(path, {recursive:true});
@@ -51,7 +52,7 @@ function inputFor(stage, task, source, design, review) {
         "你负责架构设计。对照源码与三方讨论给出可开发的最小方案，明确分歧、接口、约束和验收边界。" + scope,
         note, task
     ].filter(Boolean).join("\n\n");
-    if (stage === "minimax") return [
+    if (implementation) return [
         "根据已复核的方案在当前副本实际编辑代码，保持既有 API，不写测试，最后说明变更与遗留项。" + scope,
         note, task, design, review
     ].filter(Boolean).join("\n\n");
@@ -62,7 +63,7 @@ function inputFor(stage, task, source, design, review) {
         const lines = readFileSync(path, "utf8").split("\n").map((line, i) => (i+1) + "  " + line);
         return "## " + name + "\n" + lines.join("\n");
     });
-    return ["对照附文源码复核 Kun 设计，给出可交给 MiniMax Code 的修订及实施单。" + scope,
+    return ["对照附文源码复核 Kun 设计，给出可交给独立 Claude Code 会话的修订及实施单。" + scope,
         note, task, design, ...excerpts].filter(Boolean).join("\n\n");
 }
 
@@ -173,7 +174,7 @@ function resolveUnsent(out, files, attemptId) {
         if (existsSync(refs.turn) || existsSync(refs.verified)) stop("已有 Kun 轮次，不允许重发");
         paths.push(refs.thread, refs.turnStart);
     }
-    if (stage === "minimax") paths.push(join(out, "implementation"));
+    if (implementation) paths.push(join(out, "implementation"));
     const target = join(ensureFolder(join(out, "held")), attemptId);
     mkdirSync(target);
     saveExclusive(join(target, "resolution.json"), {runId:id, stage, attemptId,
@@ -208,6 +209,7 @@ async function execute(data, run, out, records) {
     const first = join(history, "01-三方原始讨论.md");
     const task = discussionText(run);
     if (args[0] === "--resolve-unsent" && args.length === 2) return resolveUnsent(out, files, args[1]);
+    if (!stageOrder(out).includes(stage)) stop("实施客户端与已有交接记录不一致");
 
     const repair = args.length === 1 && args[0] === "--repair-history";
     const recheck = args.length === 1 && args[0] === "--recheck" && stage === "kun";
@@ -224,9 +226,9 @@ async function execute(data, run, out, records) {
     }
     if (recheck) return recheckKun(out, records);
     const design = stage === "kun" ? null : requireHistory(out, "kun");
-    let review = stage === "minimax" ? requireHistory(out, "claude") : null;
+    let review = implementation ? requireHistory(out, "claude") : null;
     if (repair) {
-        if (stage === "minimax") folder(work);
+        if (implementation) folder(work);
         return repairHistory(out, files);
     }
 
@@ -239,10 +241,11 @@ async function execute(data, run, out, records) {
     } else {
         if (existsSync(files.start) || existsSync(files.input)) stop(uncertain);
         if (stage === "kun" && Object.values(refs).some(path => existsSync(path))) stop(uncertain);
-        if (stage === "minimax" && existsSync(work)) stop(uncertain);
+        if (stage === "minimax") stop("旧实施记录仅供核对，不重复发起");
+        if (implementation && existsSync(work)) stop(uncertain);
         if (stage === "kun") prepareSnapshot(data, source, run, task, first);
         const extra = join(history, "03b-Claude-Code源码复核.md");
-        if (stage === "minimax" && existsSync(extra)) review += "\n\n" + localText(extra);
+        if (implementation && existsSync(extra)) review += "\n\n" + localText(extra);
         const input = inputFor(stage, task, source, design, review);
         const model = stage === "kun" ? (await kun("runtime/info")).model : null;
         ref = startAttempt(files, input);
@@ -250,8 +253,8 @@ async function execute(data, run, out, records) {
             await startKun(records, input, ref, source, model);
             result = await fetchKun(records);
         } else {
-            if (stage === "minimax") cpSync(source, work, {recursive:true});
-            result = invokeCli(stage, stage === "minimax" ? work : source, input);
+            if (implementation) cpSync(source, work, {recursive:true});
+            result = invokeCli(stage, implementation ? work : source, input);
         }
     }
     saveExclusive(files.result, {...result, handoff:ref, recordedAt:new Date().toISOString()});
@@ -259,5 +262,5 @@ async function execute(data, run, out, records) {
     const body = verifiedBody(out, stage);
     saveExclusive(files.history, body);
     console.log("已保存", files.result);
-    if (stage === "minimax") console.log("请审查 implementation 与 planning 的差异，主仓库未改动。");
+    if (implementation) console.log("请审查 implementation 与 planning 的差异，主仓库未改动。");
 }

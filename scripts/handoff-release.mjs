@@ -23,6 +23,7 @@ export function childEnvironment() {
     }
     delete env.GITHUB_TOKEN;
     delete env.GH_TOKEN;
+    delete env.GITHUB_MCP_PAT;
     return env;
 }
 

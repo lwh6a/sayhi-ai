@@ -1,7 +1,7 @@
 // 有副作用的操作须先用同一套规则核对三方讨论、调用凭据和公开正文。
 import {existsSync, lstatSync, readFileSync} from "node:fs";
 import {basename, join} from "node:path";
-import {bodyOf, digest, sameAttempt, stages, succeeded, validText} from "./handoff-evidence.mjs";
+import {bodyOf, digest, sameAttempt, stageOrder, stages, succeeded, validText} from "./handoff-evidence.mjs";
 
 export const uncertain = "结果不明，未发新请求。请用 handoff-report.mjs 和原客户端核对，不要直接重试。";
 
@@ -112,7 +112,7 @@ export function requireHistory(out, name) {
 }
 
 /** 比对真实调用和交接正文，防止不同轮次或人工改写的产物混入候选。 */
-export function verifyHandoff(data, id, through = "minimax") {
+export function verifyHandoff(data, id, through) {
     const run = allowedRun(data, id);
     const out = folder(join(folder(join(data, "handoff")), id));
     folder(join(out, "records"));
@@ -121,7 +121,7 @@ export function verifyHandoff(data, id, through = "minimax") {
     if (localText(join(out, "history", "01-三方原始讨论.md")) !== task) stop("三方讨论与原任务不符");
     const receipts = [];
     const expected = [task];
-    for (const name of Object.keys(stages)) {
+    for (const name of stageOrder(out)) {
         const files = filesOf(out, name);
         const body = requireHistory(out, name);
         const input = localText(files.input);

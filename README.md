@@ -31,13 +31,13 @@ SayHi AI 用 Spring Boot 和 Pi 组织有源码依据的群聊评审。产品经
 
 在本仓库根目录执行 `./start.command --self`，打开 [Hub 工作页](http://127.0.0.1:8098/)。选择「自主协作」提出一个需要拆解的问题，例如「从真实代码核对断点恢复和审批边界，给出改动清单与验收条件」。启动时会为当前工作区的源码和角色资料生成只读快照，包含符合清单的未提交文件。改完代码后重启以更新快照。自评数据默认单独保存在 `.local/self/`。
 
-需要从评审推进到开发时，可以再按 [本机交接指南](docs/collaboration.md) 依次使用 Kun、Claude Code 和 MiniMax Code。评审和实施分别授权，实施改动先落在独立副本。
+需要从评审推进到开发时，可以再按 [本机交接指南](docs/collaboration.md) 依次使用 Kun 和 Claude Code。评审和实施分别授权，实施改动先落在独立副本。
 
 在仓库根目录用 `node scripts/handoff-report.mjs "$RUN_ID"` [核对本机各阶段](docs/collaboration.md#只读交接报告)。命令只读已有文件，不会调用模型。需要查看公开发言时再加 `--dialogue`。
 
 同一轮交接有进程互斥和发起记录。超时后请先[核对回执并恢复](docs/collaboration.md#中断后恢复交接)，避免重复发送。收到有效成功回执但缺少交接正文时，可以离线补齐。
 
-自评开发时，可在 MiniMax Code 完成后执行 `node scripts/handoff-git.mjs "$RUN_ID" prepare`，将改动导入单独的 Git 工作树。核对补丁并编译后，按[候选分支与本地合并](docs/development.md)批准具体版本。默认不推送。
+自评开发时，可在 Claude Code 完成实施后执行 `node scripts/handoff-git.mjs "$RUN_ID" prepare`，将改动导入单独的 Git 工作树。核对补丁并编译后，按[候选分支与本地合并](docs/development.md)批准具体版本。默认不推送。
 
 也可以用一份本机作业单[从需求走到 GitHub PR](docs/automation.md)。`node scripts/develop.mjs start .local/brief.json` 发起三方协作，`node scripts/develop.mjs "$JOB" resume --to-review` 继续到候选补丁。实际补丁复核、批准编译、推分支和创建 PR 分别执行。未确认的模型请求不会自动重发。
 
@@ -112,7 +112,7 @@ SayHi AI 用 Spring Boot 和 Pi 组织有源码依据的群聊评审。产品经
 
 点击「Token 用量」，选择北京时间的起止时间和提交范围。默认查看今天，每次最多 31 天。按角色、供应商、实际模型与计量状态查看跨话题汇总。点击「下载本次 JSON」保存当前结果。下载不会重新查询，模型仍在运行时两处的数字也能对上。
 
-已确认 Token 只计最终回执。暂计、不完整和历史来源未知的记录另列，未发送的步骤只计次数。这里只统计 Hub 管理的 Pi 步骤，Kun、Claude Code 和 MiniMax Code 可在[本机交接报告](docs/collaboration.md#只读交接报告)核对。参阅[用量协议与 SDK](docs/modules.md#跨话题用量)。
+已确认 Token 只计最终回执。暂计、不完整和历史来源未知的记录另列，未发送的步骤只计次数。这里只统计 Hub 管理的 Pi 步骤，Kun 和 Claude Code 可在[本机交接报告](docs/collaboration.md#只读交接报告)核对。参阅[用量协议与 SDK](docs/modules.md#跨话题用量)。
 
 ## 使用 HTTP 提交
 

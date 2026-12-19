@@ -1,4 +1,4 @@
-// 使用同一套客户端参数，设计与差异审查均关闭工具。
+// 三个独立的 Claude Code 会话。只有实施会话获得副本内的文件工具。
 import {spawnSync} from "node:child_process";
 import {existsSync, readdirSync} from "node:fs";
 import {homedir} from "node:os";
@@ -9,15 +9,16 @@ import {saveExclusive} from "./handoff-guard.mjs";
 import {checkStopped, childEnvironment} from "./handoff-release.mjs";
 
 export function invokeCli(stage, source, input) {
-    const claude = stage === "claude";
-    const local = join(homedir(), claude ? ".local/bin/claude" : ".minimax-code/bin/mcode");
-    const cmd = existsSync(local) ? local : claude ? "claude" : "mcode";
-    const flags = claude
-        ? ["-p", "--tools", "", "--strict-mcp-config", "--no-session-persistence",
-            "--permission-mode", "dontAsk", "--output-format", "json"]
-        : ["exec", "--cwd", source, "--advisor", "off", "--permission", "smart",
-            "--prompt-mode", "coding", "--no-ptc", "--max-steps", "85", "--timeout", "40m",
-            "--output-format", "json", "--input", "-"];
+    if (stage !== "claude" && stage !== "implement") stop("不支持此客户端阶段");
+    const edit = stage === "implement";
+    const local = join(homedir(), ".local/bin/claude");
+    const cmd = existsSync(local) ? local : "claude";
+    const flags = ["-p", "--restricted", "--strict-mcp-config", "--no-session-persistence",
+        "--disable-slash-commands", "--permission-mode", edit ? "acceptEdits" : "dontAsk",
+        "--tools", edit ? "Read,Glob,Grep,Edit,Write" : "", "--max-turns", edit ? "50" : "3",
+        "--output-format", "json"];
+    const settings = join(homedir(), ".claude/settings.json");
+    if (existsSync(settings)) flags.push("--settings", settings);
     const result = spawnSync(cmd, flags, {cwd:source, env:childEnvironment(), input, encoding:"utf8",
         timeout:45 * 60 * 1000, maxBuffer:8 * 1024 * 1024});
     const execution = {
@@ -32,13 +33,8 @@ export function invokeCli(stage, source, input) {
         return {execution, status:"invalid_output"};
     }
     if (!j || typeof j !== "object" || Array.isArray(j)) return {execution, status:"invalid_output"};
-    if (claude) {
-        return {execution, sessionId:j.session_id, status:j.subtype, isError:j.is_error,
-            result:j.is_error === false ? j.result : undefined, usage:j.usage, modelUsage:j.modelUsage};
-    }
-    return {execution, sessionId:j.sessionId, runId:j.runId, status:j.status, output:j.output, model:j.model,
-        usage:j.usage, usageSource:j.usageSource, usageIncomplete:j.usageIncomplete,
-        usageTotalIncludesCacheRead:j.usageTotalIncludesCacheRead};
+    return {execution, sessionId:j.session_id, status:j.subtype, isError:j.is_error, turns:j.num_turns,
+        result:j.is_error === false ? j.result : undefined, usage:j.usage, modelUsage:j.modelUsage};
 }
 
 function reviewed(dir, reviewId) {

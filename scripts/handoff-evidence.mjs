@@ -8,8 +8,23 @@ export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 export const stages = {
     kun: {stem:"02-kun", history:"02-Kun设计.md"},
     claude: {stem:"03-claude", history:"03-Claude-Code复核.md"},
+    implement: {stem:"04-implement", history:"04-Claude-Code实施.md"},
     minimax: {stem:"04-minimax", history:"04-MiniMax-Code实施.md"}
 };
+
+// 旧交接按原客户端的凭据核对。只要已有实施尝试，就不自动换客户端重新收费。
+export function stageOrder(out) {
+    const presentFile = file => {
+        const stat = lstatSync(file, {throwIfNoEntry:false});
+        if (stat && (!stat.isFile() || realpathSync(file) !== file)) throw new Error("实施记录路径异常");
+        return !!stat;
+    };
+    const present = name => ["-input.md", "-start.json", ".json"].some(ext =>
+        presentFile(join(out, "records", stages[name].stem + ext))) || presentFile(join(out, "history", stages[name].history));
+    const legacy = out && present("minimax");
+    if (legacy && present("implement")) throw new Error("存在两套实施回执，请核对原始交接");
+    return ["kun", "claude", legacy ? "minimax" : "implement"];
+}
 
 export function dataRoot() {
     const project = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -21,13 +36,20 @@ export function dataRoot() {
 export const digest = text => createHash("sha256").update(text).digest("hex");
 export const validText = text => typeof text === "string" && text.trim().length > 0;
 
+export function matchesBinding(job, run) {
+    if (!job.binding) return true;
+    const keys = ["runId", "threadId", "submittedBy", "codeSha", "agentSha", "configHash"];
+    return validText(run?.message) && digest(run.message) === job.binding.messageSha
+        && keys.every(key => validText(job.binding[key]) && job.binding[key] === run[key]);
+}
+
 export function bodyOf(stage, result) {
     if (stage === "kun") {
         const replies = result?.replies;
         if (!Array.isArray(replies) || !replies.every(text => typeof text === "string")) return null;
         return replies.join("\n\n");
     }
-    return stage === "claude" ? result?.result : result?.output;
+    return stage === "minimax" ? result?.output : result?.result;
 }
 
 // 旧记录可以查看。执行和修复还需要新的调用凭据，不能根据已保存正文反推进程退出状态。
@@ -36,7 +58,7 @@ export function succeeded(stage, result) {
     if (stage === "kun") return result.status === "completed" && validText(result.id) && validText(result.turnId);
     const exit = result.execution;
     if (exit?.exitCode !== 0 || exit.signal !== null || exit.errorCode || !validText(result.sessionId)) return false;
-    if (stage === "claude") return result.status === "success" && result.isError === false;
+    if (stage === "claude" || stage === "implement") return result.status === "success" && result.isError === false;
     return result.status === "succeeded" && validText(result.runId);
 }
 
@@ -61,7 +83,7 @@ export function stageTokens(stage, result) {
     const usage = result?.usage;
     if (!usage || typeof usage !== "object") return null;
     if (stage === "kun") return tokenCount(usage.total_tokens);
-    if (stage === "claude") {
+    if (stage === "claude" || stage === "implement") {
         return tokenSum([usage.input_tokens, usage.output_tokens,
             usage.cache_read_input_tokens, usage.cache_creation_input_tokens]);
     }

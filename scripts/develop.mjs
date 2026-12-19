@@ -1,9 +1,9 @@
 // 由项目维护者从终端发起。作业单只声明需求与授权范围，模型输出不能变成命令或发布参数。
 import {spawnSync} from "node:child_process";
-import {existsSync, mkdirSync} from "node:fs";
+import {existsSync, mkdirSync, readFileSync} from "node:fs";
 import {join, relative, resolve, sep} from "node:path";
 import {setTimeout as pause} from "node:timers/promises";
-import {dataRoot, stages, stageTokens, UUID, validText} from "./handoff-evidence.mjs";
+import {dataRoot, digest, matchesBinding, stageOrder, stageTokens, UUID, validText} from "./handoff-evidence.mjs";
 import {allowedRun, filesOf, folder, read, stop, verifyHandoff} from "./handoff-chain.mjs";
 import {saveExclusive, unlockRun, withRunLock} from "./handoff-guard.mjs";
 import {editableSource, inspectSnapshots} from "./handoff-snapshot.mjs";
@@ -11,10 +11,11 @@ import {hubClient} from "./handoff-hub.mjs";
 import {critique, critiques, requireCritique} from "./handoff-client.mjs";
 import {approve, candidate, checkStopped, childEnvironment, git, hash, publish, pullRequest, repo} from "./handoff-release.mjs";
 import {renderDeliveryReport} from "./handoff-delivery.mjs";
+import {renderBoard} from "./handoff-board.mjs";
 import {syncPr} from "./handoff-pr.mjs";
 
 process.umask(0o077);
-const help = "用法 node scripts/develop.mjs start 作业单.json 或 <requestId> status|resume [--to-review]|stop|review|critique|approve|publish|pr|sync-pr|unlock|report";
+const help = "用法 node scripts/develop.mjs start 作业单.json 或 <requestId> status|resume [--to-review]|stop|review|critique|approve|publish|pr|sync-pr|unlock|report|board|scope|adopt|step";
 const fields = ["requestId", "message", "sources", "files", "implementation", "runTokenLimit", "externalTokenLimit", "requireCodeReview"];
 
 function validate(plan) {
@@ -64,6 +65,9 @@ async function submit(dir, job, hub) {
 }
 
 function validateRun(job, run) {
+    if (!matchesBinding(job, run)) {
+        stop("Hub 提交人、会话、需求或快照与受理记录不符");
+    }
     if (run.requestId !== job.plan.requestId || run.message !== job.plan.message || run.type !== "COLLAB"
             || (job.plan.runTokenLimit && !(run.runTokenLimit > 0 && run.runTokenLimit <= job.plan.runTokenLimit))
             || run.projectId + "~" + run.environment !== job.connection.projectKey
@@ -76,6 +80,35 @@ function validateRun(job, run) {
 function savedRun(data, id) {
     const file = join(data, "runs", id, "run.json");
     return existsSync(file) ? read(file) : null;
+}
+
+// Hub 已经受理，复用同一 run。在任何一步中断都只能重核原绑定，不能走 submit。
+function adopt(data, dir, key, input) {
+    const {base, target, profile} = input;
+    if (!validText(profile) || digest(profile) !== input.binding?.profileSha) stop("本机实施范围与摘要不符");
+    // 不依赖 Java Map 的迭代顺序，重启后同一份绑定仍生成同一个摘要。
+    const ordered = value => Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+    const binding = ordered(input.binding);
+    if (!UUID.test(binding.runId) || !UUID.test(binding.threadId)) stop("需要原始任务和会话编号");
+    const run = allowedRun(data, binding.runId);
+    const plan = {...ordered(JSON.parse(profile)), requestId:key, message:run.message, requireCodeReview:true};
+    if (run.runTokenLimit > 0) plan.runTokenLimit = run.runTokenLimit;
+    validate(plan);
+    const job = {plan, connection:connection(), base, target, binding};
+    checkExpected(job);
+    validateRun(job, run);
+    if (run.steps.some(s => s.usageState !== "FINAL" || s.status !== "SUCCEEDED")) stop("模型步骤未完整结算");
+    ensureBase(job);
+    const check = candidate(run.runId, "check");
+    if (check.base !== base || !plan.sources.every(name => check.paths.includes(name))) stop("受审文件与基线不符");
+    const file = join(dir, "job.json");
+    if (!existsSync(file)) saveExclusive(file, job);
+    if (hash(read(file)) !== hash(job)) stop("同一编号已经绑定其他作业");
+    const {runId, threadId} = run;
+    const saved = acceptedId(dir, job);
+    if (!saved) saveExclusive(join(dir, "accepted.json"), {runId, threadId, jobSha:hash(job), at:new Date().toISOString()});
+    if (saved && (saved !== runId || read(join(dir, "accepted.json")).threadId !== threadId)) stop("作业受理记录冲突");
+    return {requestId:key, runId, threadId, jobSha:hash(job)};
 }
 
 async function waitForReview(data, dir, job, id, hub) {
@@ -120,7 +153,7 @@ function report(data, dir, id) {
     const run = id && savedRun(data, id);
     const receipts = [];
     let total = 0;
-    for (const stage of Object.keys(stages)) {
+    for (const stage of stageOrder(id && join(data, "handoff", id))) {
         if (!id) break;
         const files = filesOf(join(data, "handoff", id), stage);
         const result = existsSync(files.result) ? read(files.result) : null;
@@ -173,7 +206,7 @@ function prepareReview(data, dir, job, id) {
     ensureBase(job);
     const {out, run} = verifyHandoff(data, id);
     validateRun(job, run);
-    for (const stage of Object.keys(stages)) {
+    for (const stage of stageOrder(out)) {
         if (stageTokens(stage, read(filesOf(out, stage).result)) === null) stop(stage + " 用量不完整，暂停审查");
     }
     const {changes} = inspectSnapshots(join(out, "planning"), join(out, "implementation"), run);
@@ -210,15 +243,19 @@ function requireReview(dir, job, id, reviewId) {
     if (needsCritique(job, review)) requireCritique(dir, record);
 }
 
-async function resume(data, dir, job, id, hub, automatic) {
-    await waitForReview(data, dir, job, id, hub);
+async function resume(data, dir, job, id, hub, automatic, through) {
+    if (job.binding) validateRun(job, allowedRun(data, id));
+    else await waitForReview(data, dir, job, id, hub);
     if (existsSync(join(dir, "build.json"))) return report(data, dir, id);
     let used = 0;
     const out = join(data, "handoff", id);
-    for (const stage of Object.keys(stages)) {
+    const sequence = stageOrder(out);
+    if (through && !sequence.includes(through)) stop("与已绑定的实施阶段不符");
+    for (const stage of sequence) {
         const files = filesOf(out, stage);
         const missing = !existsSync(files.result);
         if (missing) {
+            if (through && through !== stage) stop("前序阶段尚未完成");
             if (existsSync(files.start) || existsSync(files.input) || existsSync(files.history)) {
                 stop("阶段已有未核对的调用记录，请先按交接指南核对。本次没有重发");
             }
@@ -228,7 +265,7 @@ async function resume(data, dir, job, id, hub, automatic) {
         const tokens = stageTokens(stage, read(files.result));
         if (tokens === null) stop(stage + " 用量未知或不完整，暂停后续调用");
         used += tokens;
-        if (missing && !automatic) return {runId:id, stage, tokens, externalRecorded:used, history:files.history};
+        if (through === stage || (missing && !automatic)) return {runId:id, stage, tokens, externalRecorded:used, history:files.history};
     }
     return {externalRecorded:used, ...prepareReview(data, dir, job, id)};
 }
@@ -242,6 +279,9 @@ async function main() {
     const key = start ? plan.requestId : name;
     if (!validText(key) || key === "start" || !/^[a-z0-9][a-z0-9-]{0,79}$/.test(key)) stop("请使用小写字母、数字和短横线组成的 requestId");
     const data = dataRoot();
+    if (!start && action === "board" && args.length <= 1) {
+        return renderBoard({requestId:key, jobDir:join(data, "development", key), dataDir:data, reviewId:args[0]});
+    }
     const dir = join(data, "development", key);
     // report 只读本机记录：在 Git、Hub 和作业锁之前分流，不启动子进程，也不写回执。Markdown 由维护者自行保存。
     if (!start && action === "report") {
@@ -251,7 +291,17 @@ async function main() {
     }
     if (process.env.GIT_DIR || process.env.GIT_WORK_TREE || process.env.GIT_INDEX_FILE
             || git("rev-parse", "--show-toplevel") !== repo) stop("请从自评仓库的普通 Git 工作区启动");
-    if (start) {
+    if (!start && action === "scope" && !args.length) {
+        const profile = JSON.parse(readFileSync(0, "utf8"));
+        validate({...profile, message:"scope", requestId:key});
+        const target = git("symbolic-ref", "--short", "HEAD");
+        const base = git("rev-parse", "HEAD");
+        ensureBase({target, base});
+        for (const name of profile.sources) git("cat-file", "-e", base + ":" + name);
+        return {base, target};
+    }
+    const adopting = !start && action === "adopt";
+    if (start || adopting) {
         if (args.length) stop(help);
         if (!relative(repo, dir).startsWith(".." + sep)) git("check-ignore", "-q", "--", relative(repo, dir) + sep);
         if (!existsSync(join(data, "development"))) mkdirSync(join(data, "development"));
@@ -260,6 +310,12 @@ async function main() {
     }
     folder(join(data, "development"));
     folder(dir);
+    if (adopting) {
+        return withRunLock(dir, key, () => {
+            checkStopped(dir);
+            return adopt(data, dir, key, JSON.parse(readFileSync(0, "utf8")));
+        });
+    }
     const file = join(dir, "job.json");
     if (start && !existsSync(file)) {
         const job = {plan, connection:connection(), base:git("rev-parse", "HEAD"), target:git("symbolic-ref", "--short", "HEAD")};
@@ -268,6 +324,8 @@ async function main() {
         saveExclusive(file, job);
     }
     const job = read(file);
+    checkExpected(job);
+    if (start && job.binding) stop("Hub 作业只能通过 adopt 绑定，不能重新提交");
     if (job.plan.requestId !== key || start && hash(job.plan) !== hash(plan)) stop("已有同编号的其他作业");
     const hub = hubClient(job.connection);
     if (!start && action === "unlock" && args.length === 1) {
@@ -290,12 +348,18 @@ async function main() {
         const existing = acceptedId(dir, job);
         if (!start && !existing) stop("提交尚未确认。核对原 Hub 后使用同一作业单 start");
         const id = existing || await submit(dir, job, hub);
+        if (job.binding && (job.binding.runId !== id || job.binding.threadId !== read(join(dir, "accepted.json")).threadId)) {
+            stop("原任务绑定不一致");
+        }
         if (start) {
             if (existsSync(join(dir, "stop.json"))) return stopJob(data, dir, job, hub);
             return {requestId:key, runId:id, status:validateRun(job, await hub.get(id)).status};
         }
         if (action === "resume" && (!args.length || args.length === 1 && args[0] === "--to-review")) {
             return resume(data, dir, job, id, hub, args.length === 1);
+        }
+        if (action === "step" && args.length === 1 && job.binding && ["kun", "claude", "implement"].includes(args[0])) {
+            return resume(data, dir, job, id, hub, false, args[0]);
         }
         if (action === "review" && !args.length) return prepareReview(data, dir, job, id);
         if (action === "critique" && args.length === 1) {
@@ -306,6 +370,7 @@ async function main() {
             return critique(dir, review, unknown ? null : state.externalRecorded, job.plan.externalTokenLimit);
         }
         if (action === "approve" && args.length === 2) {
+            ensureBase(job);
             requireReview(dir, job, id, args[0]);
             return approve(dir, id, ...args);
         }
@@ -317,6 +382,12 @@ async function main() {
         if (action === "sync-pr" && !args.length) return syncPr(dir, id);
         stop(help);
     });
+}
+
+function checkExpected(job) {
+    if (process.env.SAYHI_DEV_EXPECT_JOB && process.env.SAYHI_DEV_EXPECT_JOB !== hash(job)) {
+        stop("开发作业与 Hub 保存的绑定不符");
+    }
 }
 
 try {
