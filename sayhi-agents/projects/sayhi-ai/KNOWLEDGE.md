@@ -9,3 +9,4 @@
 - scripts/handoff.mjs 在开发者本机发起各阶段。scripts/handoff-report.mjs 只读核对已有记录。评审快照只含脚本源码，无法从文件缺失推定客户端没有执行。
 - RunPage 按提交序号分页列出当前项目环境的六类任务。mine 只筛选提交来源，独立模式共用 local 身份。任务详情按 threadId 和 runId 定位。
 - UsageReport 按步骤开始时间汇总本项目 Pi 用量。仅 FINAL 计入最终确认，未发送只计步数，历史来源未知与暂计值单列。管理平台估价和外部交接用量不进入这份报告。
+- executionId 标识运行中的一次领取。stopAt 有值时后续步骤不能再开始，已放行的步骤可收尾。停止、排队撤回和等待补答时终止共用 CANCELLED 终态，操作条件各不相同。

@@ -189,3 +189,11 @@ CREATE TABLE IF NOT EXISTS agent_collab (
     state_json MEDIUMTEXT NOT NULL,
     FOREIGN KEY (run_id) REFERENCES agent_run(run_id)
 );
+
+CREATE TABLE IF NOT EXISTS agent_run_execution (
+    run_id VARCHAR(36) PRIMARY KEY,
+    execution_id VARCHAR(36) NOT NULL,
+    stop_by VARCHAR(100),
+    stop_at BIGINT,
+    FOREIGN KEY (run_id) REFERENCES agent_run(run_id)
+);

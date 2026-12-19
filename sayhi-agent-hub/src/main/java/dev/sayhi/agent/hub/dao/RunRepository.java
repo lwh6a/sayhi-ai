@@ -63,8 +63,9 @@ public class RunRepository {
     @Transactional(readOnly = true)
     public RunDetail getRun(String id) {
         var runs = db.query("""
-                SELECT r.*,p.submitted_by,p.run_token_limit FROM agent_run r
+                SELECT r.*,p.submitted_by,p.run_token_limit,e.execution_id,e.stop_by,e.stop_at FROM agent_run r
                 LEFT JOIN agent_run_policy p ON p.run_id=r.run_id
+                LEFT JOIN agent_run_execution e ON e.run_id=r.run_id
                 WHERE r.run_id=? AND r.project_id=? AND r.environment=?
                 """, (rs, n) -> detail(rs), id, settings.projectId(), settings.environment());
         if (runs.isEmpty()) {
@@ -91,7 +92,8 @@ public class RunRepository {
                 db.query("SELECT * FROM agent_attachment WHERE run_id=? ORDER BY file_no", this::attachment, id),
                 type == RunType.DISCUSS ? discussion(id, steps) : null,
                 type == RunType.COLLAB ? collab(id) : null,
-                rs.getString("submitted_by"), rs.getLong("run_token_limit"));
+                rs.getString("submitted_by"), rs.getLong("run_token_limit"),
+                rs.getString("execution_id"), rs.getString("stop_by"), time(rs, "stop_at"));
     }
 
     /** 协作状态按 run 一行保存，读取时直接反序列化；非协作轮没有这一行。 */

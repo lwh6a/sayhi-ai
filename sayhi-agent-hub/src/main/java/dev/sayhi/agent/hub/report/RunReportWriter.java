@@ -87,7 +87,7 @@ public class RunReportWriter {
             }
             appendPending(text, run);
             appendTasks(text, run);
-            if (run.error() != null) text.append(block(run.error()));
+            appendOutcome(text, run);
             text.append(run.status()).append(" · ").append(usageLine(run)).append("\n\n");
         }
         return text.append("共 ").append(turn).append(" 轮，已记录 ").append(tokens).append(" token，")
@@ -119,7 +119,7 @@ public class RunReportWriter {
                 text.append(block(file.name() + " · " + file.characters() + " 字符"));
             }
         }
-        if (run.error() != null) text.append(block(run.error()));
+        appendOutcome(text, run);
         text.append("## 本次用量\n\n")
                 .append("| 角色 | 模型轮次 | 工具次数 | 输入 | 输出 | 缓存读 | 缓存写 | 已记录 | 未确认步数 |\n")
                 .append("|---|---:|---:|---:|---:|---:|---:|---:|---:|\n");
@@ -182,6 +182,14 @@ public class RunReportWriter {
         if (step.turn() == null || step.turn().question() == null) return;
         var question = step.turn().question();
         text.append(block("提问 @" + question.to() + "　" + question.text()));
+    }
+
+    private void appendOutcome(StringBuilder text, RunDetail run) {
+        if (run.stopAt() != null) {
+            text.append(block(run.stopBy() + " 于 " + run.stopAt() + " 请求停止，已开始的步骤按实际用量记录。"));
+        } else if (run.error() != null) {
+            text.append(block(run.error()));
+        }
     }
 
     private void appendPending(StringBuilder text, RunDetail run) {

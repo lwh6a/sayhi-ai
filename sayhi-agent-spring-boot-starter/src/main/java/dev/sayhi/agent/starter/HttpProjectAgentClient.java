@@ -6,6 +6,7 @@ import dev.sayhi.agent.api.RunAccepted;
 import dev.sayhi.agent.api.RunDetail;
 import dev.sayhi.agent.api.RunPage;
 import dev.sayhi.agent.api.RunStatus;
+import dev.sayhi.agent.api.StopRunRequest;
 import dev.sayhi.agent.api.SubmitRunRequest;
 import dev.sayhi.agent.api.ThreadDetail;
 import dev.sayhi.agent.api.ThreadSummary;
@@ -139,5 +140,11 @@ final class HttpProjectAgentClient implements ProjectAgentClient {
                 .queryParam("view", mine ? "mine" : "activity")
                 .queryParam("from", from.toEpochMilli()).queryParam("to", to.toEpochMilli())
                 .build()).retrieve().body(UsageReport.class);
+    }
+
+    @Override
+    public RunAccepted stop(RunDetail run) {
+        return http().post().uri("/api/v1/runs/{id}/stop", run.runId())
+                .body(new StopRunRequest(run.executionId())).retrieve().body(RunAccepted.class);
     }
 }

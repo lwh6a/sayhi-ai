@@ -75,6 +75,8 @@ public class RunScheduler {
             Thread.currentThread().interrupt();
         } catch (RunTokenLimitReached e) {
             manager.finish(id, RunStatus.INTERRUPTED, RunTokenLimitReached.CODE);
+        } catch (RunManager.StopRequested e) {
+            manager.finish(id, RunStatus.CANCELLED, "USER_STOPPED");
         } catch (WorkerException e) {
             manager.finish(id, RunStatus.FAILED, e.getMessage());
         } catch (Exception e) {

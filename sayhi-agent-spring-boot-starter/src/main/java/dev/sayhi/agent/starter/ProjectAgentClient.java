@@ -44,4 +44,7 @@ public interface ProjectAgentClient {
 
     /** 按 Pi 步骤开始时间汇总用量。包含起点，不含终点，最多 31 天。 */
     UsageReport usage(boolean mine, Instant from, Instant to);
+
+    /** 允许已开始的步骤收尾。回执为 RUNNING 时仍需查询详情，直到状态变为 CANCELLED。 */
+    RunAccepted stop(RunDetail run);
 }

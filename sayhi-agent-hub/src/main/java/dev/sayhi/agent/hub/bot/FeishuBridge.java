@@ -238,7 +238,7 @@ public class FeishuBridge {
             return;
         }
         var run = runs.getRun(item.run());
-        if (run.steps().size() > item.sent()) {
+        if (run.stopAt() == null && run.steps().size() > item.sent()) {
             var step = run.steps().get(item.sent());
             if (step.status() == RunStatus.SUCCEEDED) {
                 String text = BotCommand.speech(step);
@@ -259,7 +259,7 @@ public class FeishuBridge {
                 String status = switch (run.status()) {
                     case SUCCEEDED -> "已完成";
                     case REJECTED -> "审批未通过";
-                    case CANCELLED -> "任务已撤回";
+                    case CANCELLED -> run.stopAt() == null ? "任务已撤回" : "任务已停止";
                     default -> "未完成，请在 Hub 查看具体原因";
                 };
                 channel.reply(item.message().id(), "done", status + " · " + usageText(run));

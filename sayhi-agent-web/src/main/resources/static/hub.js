@@ -209,13 +209,18 @@ function renderRun(run, open) {
     if (run.collaboration) renderCollaboration(turn, run, open);
     for (const step of run.steps) renderStep(turn, step, run, open);
     const cancelled = run.status === "CANCELLED";
-    if (run.error) append(turn, "p", run.error === "RUN_TOKEN_LIMIT_REACHED"
+    if (run.stopAt) {
+        const action = cancelled ? "已停止，保留本轮发言和用量。" : "正在等待已开始的步骤收尾，期间仍可能消耗 Token。";
+        append(turn, "p", run.stopBy + " 于 " + time(run.stopAt) + " 请求停止。" + action, "cancelled");
+    } else if (run.error) append(turn, "p", run.error === "RUN_TOKEN_LIMIT_REACHED"
         ? "已达到本轮 Token 软上限，未启动后续步骤。可缩小需求范围后在新话题续办。"
         : run.error, cancelled ? "cancelled" : "bad");
     const footer = append(turn, "div", undefined, "line actions");
     if (run.status !== "SUCCEEDED") {
-        const withdrawn = cancelled && run.collaboration?.exitReason !== "USER_TERMINATED";
-        const status = append(footer, "span", withdrawn ? "已撤回" : states[run.status],
+        let label = states[run.status];
+        if (run.stopAt) label = cancelled ? "已停止" : "停止中";
+        else if (cancelled && run.collaboration?.exitReason !== "USER_TERMINATED") label = "已撤回";
+        const status = append(footer, "span", label,
             cancelled ? "cancelled" : active(run.status) ? "active" : "bad");
         status.setAttribute("role", "status");
     }
@@ -223,10 +228,11 @@ function renderRun(run, open) {
         append(footer, "small", "通过后才会调用模型，审批前暂停追问");
         if (projectPath) append(footer, "a", "查看审批").href = "/#approvals";
     }
-    if (["PENDING_APPROVAL", "QUEUED"].includes(run.status)
+    const canStop = run.status === "RUNNING" && run.executionId && !run.stopAt;
+    if ((canStop || ["PENDING_APPROVAL", "QUEUED"].includes(run.status))
             && (config.admin || (config.canSubmit && config.account === run.submittedBy))) {
-        const button = append(footer, "button", "撤回待执行任务", "withdraw");
-        button.onclick = () => withdrawRun(run, button);
+        const button = append(footer, "button", canStop ? "停止本轮" : "撤回待执行任务", "withdraw");
+        button.onclick = () => endRun(run, button);
     }
     if (run.status === "INTERRUPTED" && canSend) {
         const mode = run.type === "ASK" ? run.role : run.type;
@@ -245,7 +251,7 @@ function renderRun(run, open) {
     }
     if (run.finishedAt) stats += " · " + ((Date.parse(run.finishedAt) - Date.parse(run.createdAt))/1000).toFixed(1) + " 秒";
     append(footer, "small", stats);
-    if (run.discussion && run.status === "RUNNING" && !run.steps.some(s => s.turn.phase === "SUMMARY")) {
+    if (run.discussion && run.status === "RUNNING" && !run.stopAt && !run.steps.some(s => s.turn.phase === "SUMMARY")) {
         if (run.discussion.summaryRequested) {
             append(footer, "small", "将在三人首轮和当前发言结束后汇总");
         } else if (canSend && config.allowReview !== false) {
@@ -744,24 +750,28 @@ function renderDecision(run) {
     $("stopCollab").onclick = () => submit(true);
 }
 
-async function withdrawRun(run, button) {
-    const notice = run.steps.length
-        ? "已完成的步骤、补答和用量仍可查阅。本轮不会继续执行，用过的角色会话将停用，后续发言会创建新会话。"
-        : "本轮不会启动模型，已提交的内容和附件仍可查阅。";
-    if (!confirm("撤回当前任务？\n" + notice)) return;
+async function endRun(run, button) {
+    const running = run.status === "RUNNING";
+    let notice = "撤回当前任务？本轮不会启动模型，已提交的内容和附件仍可查阅。";
+    if (running) {
+        notice = "停止本轮？已开始的步骤仍会消耗 Token 直到收尾，之后不会启动新步骤。发言和用量会保留，本轮无法恢复。";
+    } else if (run.steps.length) {
+        notice = "撤回当前任务？已完成的步骤、补答和用量仍可查阅。本轮不会继续执行，用过的角色会话将停用。";
+    }
+    if (!confirm(notice)) return;
     button.disabled = true;
     error();
     try {
-        await api("/runs/" + run.runId + "/cancel", {
-            expectedStatus:run.status, expectedVersion:run.collaboration?.stateVersion
-        });
+        const url = "/runs/" + run.runId;
+        if (running) await api(url + "/stop", {executionId:run.executionId});
+        else await api(url + "/cancel", {expectedStatus:run.status, expectedVersion:run.collaboration?.stateVersion});
     } catch (e) {
         if (threadId !== run.threadId) return;
         if (e.status !== 409) {
             button.disabled = false;
             return error(e.message);
         }
-        error("任务状态已变化，撤回未生效。请核对最新状态。");
+        error("任务状态已变化，操作未生效。请核对最新状态。");
     }
     if (threadId === run.threadId) await refresh(++page).catch(e => error(e.message));
 }

@@ -164,7 +164,8 @@ public final class CollabEngine {
     private static CollabState closed(CollabState state, List<Event> events, String reason, String summary) {
         var tasks = state.tasks().stream().map(task -> {
             if (terminal(task.status())) return task;
-            return task.withStatus(task.status() == TaskStatus.RUNNING ? TaskStatus.FAILED : TaskStatus.CANCELLED);
+            boolean failed = task.status() == TaskStatus.RUNNING && !"USER_STOPPED".equals(reason);
+            return task.withStatus(failed ? TaskStatus.FAILED : TaskStatus.CANCELLED);
         }).toList();
         var questions = state.questions().stream().map(q -> q.status() != QuestionStatus.OPEN ? q :
                 new Question(q.questionId(), q.taskId(), q.stepNo(), q.question(), null, null, null,

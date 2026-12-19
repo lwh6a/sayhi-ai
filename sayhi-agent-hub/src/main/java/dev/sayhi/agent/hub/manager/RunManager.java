@@ -213,14 +213,69 @@ public class RunManager implements StepRecorder {
         }
         db.update("UPDATE agent_collab SET frozen_at=? WHERE run_id=? AND frozen_at IS NULL",
                 System.currentTimeMillis(), id);
+        // 每次领取生成新的执行代号，补答后重新领取会让旧页面手里的代号自动失效。
+        String executionId = UUID.randomUUID().toString();
+        if (db.update("UPDATE agent_run_execution SET execution_id=? WHERE run_id=?", executionId, id) == 0) {
+            db.update("INSERT INTO agent_run_execution(run_id,execution_id) VALUES (?,?)", id, executionId);
+        }
         return id;
+    }
+
+    /** 运行中停止。只有已开始的步骤可以收尾，执行编号防止误停补答后的新一轮执行。 */
+    public RunAccepted stop(String id, String executionId, Identity user) {
+        RunStatus status = lockRun(id);
+        RunDetail run = repository.getRun(id);
+        if (!user.admin() && !(user.canSubmit() && user.account().equals(run.submittedBy()))) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "只有原提交人和管理员可以停止");
+        }
+        if (executionId == null || executionId.isBlank()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "缺少本次领取的代号");
+        }
+        if (!executionId.equals(run.executionId())) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "领取代号已过期，请刷新后重试");
+        }
+        // 同一次领取的重复请求返回当前回执，不重复写入。
+        if (run.stopAt() != null) {
+            return accepted(id, run.threadId(), status);
+        }
+        if (status != RunStatus.RUNNING) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "任务不在运行中，无法停止");
+        }
+        long now = System.currentTimeMillis();
+        db.update("UPDATE agent_run_execution SET stop_by=?,stop_at=? WHERE run_id=? AND execution_id=?",
+                user.account(), now, id, executionId);
+        if (!hasRunningSteps(id)) {
+            finish(id, RunStatus.CANCELLED, "USER_STOPPED");
+            return accepted(id, run.threadId(), RunStatus.CANCELLED);
+        }
+        return accepted(id, run.threadId(), RunStatus.RUNNING);
+    }
+
+    /** 先锁任务，再锁协作状态。 */
+    private RunStatus lockRun(String id) {
+        var rows = db.query("""
+                SELECT status FROM agent_run WHERE run_id=? AND project_id=? AND environment=? FOR UPDATE
+                """, (rs, n) -> RunStatus.valueOf(rs.getString(1)), id, settings.projectId(), settings.environment());
+        if (rows.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "任务不存在");
+        }
+        return rows.getFirst();
+    }
+
+    private boolean stopRequested(String id) {
+        return db.queryForObject("SELECT COUNT(stop_at) FROM agent_run_execution WHERE run_id=?", Integer.class, id) > 0;
+    }
+
+    private boolean hasRunningSteps(String id) {
+        return db.queryForObject("SELECT COUNT(*) FROM agent_step WHERE run_id=? AND status='RUNNING'",
+                Integer.class, id) > 0;
     }
 
     @Override
     public Optional<Session> startStep(RunDetail run, int step, String role, String prompt, DiscussionTurn turn) {
-        var status = db.queryForObject("SELECT status FROM agent_run WHERE run_id=? FOR UPDATE",
-                String.class, run.runId());
-        if (!"RUNNING".equals(status)) throw new IllegalStateException("任务已停止，不能开始新步骤");
+        RunStatus status = lockRun(run.runId());
+        if (stopRequested(run.runId())) throw new StopRequested();
+        if (status != RunStatus.RUNNING) throw new IllegalStateException("任务已停止，不能开始新步骤");
         if (limitReached(run)) throw new RunTokenLimitReached();
         // 与提前汇总共用同一行锁。仅在写入步骤的短事务中持锁，不跨越 Pi 调用。
         if (turn != null && turn.phase() == DiscussionTurn.Phase.REPLY) {
@@ -298,8 +353,14 @@ public class RunManager implements StepRecorder {
                                  String taskId, CollabDecision decision) {
         long now = System.currentTimeMillis();
         String id = run.runId();
-        var locked = lockCollab(id);
+        lockRun(id);
         finishStep(run, step, sessionId, answer, sessionTokens, null);
+        if (stopRequested(id)) {
+            // 保存答复和用量，不采纳新指令。最后一个步骤负责结轮。
+            if (!hasRunningSteps(id)) finish(id, RunStatus.CANCELLED, "USER_STOPPED");
+            return;
+        }
+        var locked = lockCollab(id);
         String role = db.queryForObject("SELECT role_name FROM agent_step WHERE run_id=? AND step_no=?",
                 String.class, id, step);
         var applied = CollabEngine.apply(locked.state(), role, step, taskId, decision, answer,
@@ -364,6 +425,7 @@ public class RunManager implements StepRecorder {
 
     /** 同一问题只补答一次。先核对提交人，再判定幂等，重复请求不会再次消耗预算。 */
     public CollabReceipt answerQuestion(String id, String questionId, String answer, ExecutionPolicy policy) {
+        lockRun(id);
         var locked = lockCollab(id);
         var run = repository.getRun(id);
         if (!policy.actor().equals(run.collaboration().submittedBy())) {
@@ -401,6 +463,7 @@ public class RunManager implements StepRecorder {
 
     /** 终止不调用模型。检查原问题，避免过期页面终止下一次等待。 */
     public void terminate(String id, String questionId, Identity user) {
+        lockRun(id);
         var locked = lockCollab(id);
         var run = repository.getRun(id);
         if (!user.admin() && !(user.canSubmit() && user.account().equals(run.collaboration().submittedBy()))) {
@@ -473,12 +536,15 @@ public class RunManager implements StepRecorder {
     }
 
     public void finish(String id, RunStatus status, String reason) {
-        long now = System.currentTimeMillis();
         // 等待或重新排队的轮次绝不能被上一次 poll 覆盖为终态。
-        int changed = db.update("""
-                UPDATE agent_run SET status=?,failure=?,finished_at=? WHERE run_id=? AND status='RUNNING'
-                """, status.name(), reason, now, id);
-        if (changed == 0 || status == RunStatus.SUCCEEDED) return;
+        if (lockRun(id) != RunStatus.RUNNING) return;
+        long now = System.currentTimeMillis();
+        boolean stopped = stopRequested(id);
+        // 任务按用户请求停止，未完成的步骤仍记录各自的故障或中断原因。
+        db.update("UPDATE agent_run SET status=?,failure=?,finished_at=? WHERE run_id=?",
+                stopped ? "CANCELLED" : status.name(), stopped ? "USER_STOPPED" : reason, now, id);
+        if (stopped) stopFollowUp(id, now);
+        if (status == RunStatus.SUCCEEDED) return;
         db.update("""
                 UPDATE agent_session SET active=FALSE,updated_at=? WHERE session_id IN
                 (SELECT session_id FROM agent_step WHERE run_id=? AND status='RUNNING')
@@ -490,7 +556,7 @@ public class RunManager implements StepRecorder {
                 """, status.name(), reason, now, id);
         if (db.queryForObject("SELECT COUNT(*) FROM agent_collab WHERE run_id=?", Integer.class, id) == 0) return;
         var locked = lockCollab(id);
-        String code = switch (reason == null ? "" : reason) {
+        String code = stopped ? "USER_STOPPED" : switch (reason == null ? "" : reason) {
             case "BUDGET_EXHAUSTED", "NO_PROGRESS", "PARTIAL_FAILURE", "POLICY_CHANGED", RunTokenLimitReached.CODE -> reason;
             default -> status == RunStatus.INTERRUPTED ? "CRASH_INTERRUPTED"
                     : reason != null && reason.contains("超时") ? "STEP_TIMEOUT" : "PARTIAL_FAILURE";
@@ -562,12 +628,19 @@ public class RunManager implements StepRecorder {
     }
 
     public void requestSummary(String runId) {
+        lockRun(runId);
         var run = repository.getRun(runId);
         if (run.type() != RunType.DISCUSS || run.status() != RunStatus.RUNNING) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "只能对正在进行的群聊请求提前汇总");
+        }
+        if (run.stopAt() != null) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "任务已请求停止，不能再请求提前汇总");
         }
         if (run.discussion().summaryRequested() || run.steps().stream()
                 .anyMatch(step -> step.turn().phase() == DiscussionTurn.Phase.SUMMARY)) return;
         db.update("UPDATE agent_discussion SET summary_requested=TRUE WHERE run_id=?", runId);
     }
+
+    /** 停止后不再分配步骤，由调度器结束当前工作流。 */
+    public static final class StopRequested extends RuntimeException {}
 }

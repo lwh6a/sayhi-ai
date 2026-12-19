@@ -99,6 +99,8 @@ ALTER TABLE agent_run_policy ADD COLUMN run_token_limit BIGINT;
 
 每个项目和环境只启动一个 Hub。数据库切换时，使用新的数据目录。会话和报告仍存储在文件系统中，已有历史不会自动迁移。
 
+运行中停止使用 Hub 的 `agent_run_execution` 表。默认由 [schema.sql](../sayhi-agent-hub/src/main/resources/schema.sql) 创建。自行维护表结构时，升级前创建新表即可，旧任务无需补执行编号。
+
 ## 从旧版升级到 Hub
 
 首次安装可跳过本节。已有部署请等待任务完成，停止平台和项目服务，备份数据库与数据目录，再按实际情况更新。

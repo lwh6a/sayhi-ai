@@ -100,7 +100,9 @@ if(run.runTokenLimit){
   byId("scope").textContent+="　·　软上限 "+num(run.runTokenLimit);
   if(run.usage.total>run.runTokenLimit)byId("scope").textContent+="（已超出 "+num(run.usage.total-run.runTokenLimit)+"）";
 }
-const error=run.error==="RUN_TOKEN_LIMIT_REACHED"?"已达到本轮 Token 软上限，未启动后续步骤。":run.error;
+let error=run.error;
+if(run.stopAt)error=run.stopBy+" 于 "+time(run.stopAt)+" 请求停止，已开始的步骤按实际用量记录。";
+else if(error==="RUN_TOKEN_LIMIT_REACHED")error="已达到本轮 Token 软上限，未启动后续步骤。";
 byId("question").textContent=run.message+(error?"\n\n"+error:"");
 if(run.attachments.length){
   byId("question").textContent+="\n\n本轮附件\n"+run.attachments.map(f=>f.name+" · "+num(f.characters)+" 字符").join("\n");

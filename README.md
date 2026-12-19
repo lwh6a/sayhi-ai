@@ -50,7 +50,7 @@ SayHi AI 用 Spring Boot 和 Pi 组织有源码依据的群聊评审。产品经
 
 讨论过程中可点 **提前汇总**。三人首轮和已开始的发言会完成，剩余问题列为待确认。最终结论包括推进建议、共识与分歧、实施建议、验收条件和待确认事项。任务失败或中断时保留已完成的发言，页面会标明状态。
 
-提交有误时，原提交人或管理员可在审批或排队阶段点击 **撤回待执行任务**。已中断的任务可以在新话题中打开可编辑草稿，重新选择附件并确认发送。详见[撤回与续办](docs/collaboration.md#撤回与续办)。
+提交有误时，原提交人或管理员可在审批或排队阶段点击 **撤回待执行任务**。运行中点击 **停止本轮**，已开始的步骤会继续到收尾，期间可能继续消耗 Token。Hub 不会再启动后续步骤。已中断的任务可在新话题中打开可编辑草稿，重新选择附件并确认发送。详见[撤回与续办](docs/collaboration.md#撤回与续办)。
 
 想控制一次评审的开销，可以填写 **本轮 Token 软上限**。每步开始前检查，当前发言可能超出上限，已完成内容仍可下载。留空沿用 Hub 设置，默认不限。工作页与报告会区分暂计、已确认和未完整记录的用量。[查看计量口径与设置](docs/collaboration.md#每轮软上限)。
 
@@ -161,7 +161,7 @@ RunDetail current = client.getRun(accepted.runId());
 
 提交后异步执行。运行中可以调用 `client.requestSummary(accepted.runId())` 提前汇总。任务成功后重新读取详情，通过 `current.discussion().conclusion()` 获取结论。
 
-撤回排队或待审批任务时使用 `client.cancel(current)`，传入用户确认时看到的详情。自主协作在等待确认时，可调用 `client.answerQuestion(runId, questionId, answer)` 补答或 `client.terminate(runId, questionId)` 终止。
+撤回排队或待审批任务时使用 `client.cancel(current)`，停止运行中任务时使用 `client.stop(current)`，都传入用户确认时看到的详情。停止回执为 `RUNNING` 表示正在收尾。自主协作在等待确认时，可调用 `client.answerQuestion(runId, questionId, answer)` 补答或 `client.terminate(runId, questionId)` 终止。
 
 使用 `client.runs(true, RunStatus.WAITING_USER, null, 20)` 查看当前提交人待补答的任务。把第一个参数改为 `false` 可查看项目的所有来源。
 

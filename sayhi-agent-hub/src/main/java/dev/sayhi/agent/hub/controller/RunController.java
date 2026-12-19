@@ -7,6 +7,7 @@ import dev.sayhi.agent.api.RunDetail;
 import dev.sayhi.agent.api.RunPage;
 import dev.sayhi.agent.api.RunStatus;
 import dev.sayhi.agent.api.RunType;
+import dev.sayhi.agent.api.StopRunRequest;
 import dev.sayhi.agent.api.SubmitRunRequest;
 import dev.sayhi.agent.api.ThreadDetail;
 import dev.sayhi.agent.api.ThreadSummary;
@@ -270,5 +271,11 @@ public class RunController {
             case "mine" -> true;
             default -> throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "view 只支持 activity 或 mine");
         };
+    }
+
+    @PostMapping("/runs/{id}/stop")
+    public ResponseEntity<RunAccepted> stop(@PathVariable String id, @RequestBody StopRunRequest request) {
+        var receipt = manager.stop(id, request.executionId(), authority.current());
+        return receipt.status() == RunStatus.RUNNING ? accepted(receipt) : ResponseEntity.ok(receipt);
     }
 }
