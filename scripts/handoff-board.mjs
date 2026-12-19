@@ -2,6 +2,9 @@
 // 鉴权与 Web/飞书权限控制由调用方负责。本模块不读凭据、不联网、不写文件、不执行聊天内容。
 // 只取成功且与交接历史一致的最终公开回复。仍按项目资料保护，不直接转发到任意外部会话。
 import {collectEvidence} from "./handoff-delivery.mjs";
+import {join} from "node:path";
+import {read} from "./handoff-chain.mjs";
+import {hash} from "./handoff-release.mjs";
 
 const REVIEW_ID = /^[a-f0-9]{64}$/;
 // 报告里的占位文案在工作台统一归一为 null，未知不补零、不假装成功。
@@ -42,6 +45,10 @@ export function renderBoard({requestId, jobDir, dataDir, reviewId}) {
     const review = wanted
         ? reviewView(entry ?? {key:wanted, review:null, state:"missing", tokens:null, model:"—", body:null})
         : null;
+    if (review?.confirmed) {
+        const receipt = read(join(jobDir, "critique-" + wanted + ".json"));
+        review.critiqueSha = hash(receipt);
+    }
     return {
         requestId:ev.requestId, runId:ev.id ?? null, jobSha:ev.jobSha, base:ev.base, stopped:ev.stopped,
         stages:ev.stages.map(stageView),

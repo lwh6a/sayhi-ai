@@ -227,7 +227,8 @@ function prepareReview(data, dir, job, id) {
 }
 
 function needsCritique(job, review) {
-    return Boolean(job.plan.requireCodeReview || review.paths.some(path => path.startsWith("scripts/")));
+    // Hub 的每次交付必须复核，包含已有复核回执的候选。
+    return Boolean(job.binding || job.plan.requireCodeReview || review.paths.some(path => path.startsWith("scripts/")));
 }
 
 function requireReview(dir, job, id, reviewId) {
@@ -240,7 +241,24 @@ function requireReview(dir, job, id, reviewId) {
             || hash(review) !== reviewId || review.runId !== id || record.patchSha !== review.patchSha) {
         stop("作业与审查记录不符");
     }
-    if (needsCritique(job, review)) requireCritique(dir, record);
+    if (needsCritique(job, review)) {
+        requireCritique(dir, record);
+        if (job.binding) {
+            const sha = checkReviewSession(dir, id, reviewId);
+            if (process.env.SAYHI_DEV_EXPECT_CRITIQUE && process.env.SAYHI_DEV_EXPECT_CRITIQUE !== sha) {
+                stop("补丁复核回执与工作台确认的版本不一致");
+            }
+        }
+    }
+}
+
+function checkReviewSession(dir, id, reviewId) {
+    const out = join(dataRoot(), "handoff", id);
+    const receipt = read(join(dir, "critique-" + reviewId + ".json"));
+    const sessions = ["claude", "implement"].map(stage => read(filesOf(out, stage).result).sessionId);
+    sessions.push(receipt.sessionId);
+    if (!sessions.every(validText) || new Set(sessions).size !== 3) stop("设计复核、实施、补丁复核需要独立会话");
+    return hash(receipt);
 }
 
 async function resume(data, dir, job, id, hub, automatic, through) {
@@ -367,7 +385,9 @@ async function main() {
             if (review.reviewId !== args[0]) stop("请核对要送审的完整 reviewId");
             const state = report(data, dir, id);
             const unknown = [...state.receipts, ...state.reviews].some(row => row.tokens === null);
-            return critique(dir, review, unknown ? null : state.externalRecorded, job.plan.externalTokenLimit);
+            const result = critique(dir, review, unknown ? null : state.externalRecorded, job.plan.externalTokenLimit);
+            if (job.binding) checkReviewSession(dir, id, args[0]);
+            return result;
         }
         if (action === "approve" && args.length === 2) {
             ensureBase(job);

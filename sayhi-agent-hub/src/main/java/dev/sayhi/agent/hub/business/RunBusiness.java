@@ -65,9 +65,7 @@ public class RunBusiness {
         if (request.type() == null || request.message() == null || request.message().isBlank()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "任务类型和消息不能为空");
         }
-        if (request.message().length() > 12000 || !SecretRedactor.redact(request.message()).equals(request.message())) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "消息过长或含疑似凭据，请先精简和脱敏");
-        }
+        validateMessage(request.message());
         if (request.type() == RunType.ASK && (request.role() == null || !settings.roles().containsKey(request.role()))) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择可用的提问角色");
         }
@@ -94,5 +92,15 @@ public class RunBusiness {
 
     public synchronized void closeThread(String id) {
         manager.closeThread(id);
+    }
+
+    public RunAccepted submitDevelopment(SubmitRunRequest request, Subject subject, ExecutionPolicy policy) {
+        return save(request, List.of(), subject, policy, null);
+    }
+
+    public static void validateMessage(String message) {
+        if (message.length() > 12000 || !SecretRedactor.redact(message).equals(message)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "消息过长或含疑似凭据，请先精简和脱敏");
+        }
     }
 }

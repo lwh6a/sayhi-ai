@@ -42,6 +42,8 @@ flowchart LR
 
 ## 审批与协作
 
+已启用[自动开发工作台](workbench.md)时，项目的讨论审批与代码审批分开。工作台直接向 Hub 发送需求、获取差异和提交决策，Hub 在执行前向平台复核账户、项目权限和审批条件。跨项目发现得到的凭据不含代码审批和发布权限。
+
 ```mermaid
 stateDiagram-v2
     [*] --> PENDING_APPROVAL : 需要审批

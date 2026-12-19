@@ -218,3 +218,36 @@ CREATE TABLE IF NOT EXISTS agent_run_subject (
     account VARCHAR(100) NOT NULL,
     FOREIGN KEY (run_id) REFERENCES agent_run(run_id)
 );
+
+-- 讨论仍由 agent_run 管理。这里只存开发阶段、受理范围和已核对的交付快照。
+CREATE TABLE IF NOT EXISTS hub_development (
+    run_id VARCHAR(36) PRIMARY KEY,
+    chat_scope VARCHAR(64),
+    profile_sha VARCHAR(64) NOT NULL,
+    base_sha VARCHAR(64) NOT NULL,
+    target_branch VARCHAR(255) NOT NULL,
+    phase VARCHAR(24) NOT NULL,
+    revision BIGINT NOT NULL DEFAULT 0,
+    processing BOOLEAN NOT NULL DEFAULT FALSE,
+    problem VARCHAR(300),
+    due_at BIGINT,
+    approval TEXT,
+    review_id VARCHAR(64),
+    board MEDIUMTEXT,
+    updated_at BIGINT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES agent_run(run_id),
+    INDEX idx_development_queue (processing, due_at)
+);
+
+CREATE TABLE IF NOT EXISTS hub_development_event (
+    event_id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    run_id VARCHAR(36) NOT NULL,
+    occurred_at BIGINT NOT NULL,
+    actor VARCHAR(120) NOT NULL,
+    phase VARCHAR(24) NOT NULL,
+    action_name VARCHAR(24) NOT NULL,
+    review_id VARCHAR(64),
+    note VARCHAR(500),
+    FOREIGN KEY (run_id) REFERENCES hub_development(run_id),
+    INDEX idx_development_history (run_id, event_id)
+);

@@ -1,0 +1,111 @@
+#openDevelopment{grid-column:1/-1}
+#developmentDesk,#devConfirmation{
+    color:var(--ink);padding:0;border:1px solid var(--line);border-radius:18px;
+    box-shadow:0 25px 95px #0b28262e;font-size:14px;
+}
+#developmentDesk{width:min(1150px,96vw);height:min(880px,93dvh);max-width:100%;max-height:100%;overflow:hidden}
+#developmentDesk[open]{display:flex;flex-direction:column}
+#developmentDesk::backdrop,#devConfirmation::backdrop{background:#102a2a75}
+#developmentDesk button,#devConfirmation button{font-size:13px}
+.devBar,.devLead,.devHeading,#devPaging,.devStats,.devButtons{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.devBar{padding:14px 21px;border-bottom:1px solid var(--line)}
+.devBar h2{font-size:18px;letter-spacing:.03em}
+#devRefresh{margin-left:auto}
+#devNotice{margin:8px 16px;overflow-wrap:anywhere}
+.devLayout{display:grid;grid-template-columns:minmax(220px,25%) minmax(0,1fr);flex:1;min-height:0}
+.devRail{background:var(--wash);border-right:1px solid var(--line);padding:18px 12px;display:flex;flex-direction:column;min-height:0}
+#devNew{margin:0 6px 14px}
+#devList{flex:1;min-height:0;overflow:auto;scrollbar-width:thin}
+#devList button{display:block;width:100%;text-align:left;background:transparent;border:1px solid transparent;padding:11px 12px;margin-bottom:5px}
+#devList button:hover{background:#eaf2f0}
+#devList button[aria-current=true]{border-color:#c0dfd5;background:#e0f2ec;color:#064c43}
+#devList button span{font-weight:600;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+#devList small{font-size:12px;display:block;margin-top:5px}
+#devList p{margin:10px;color:var(--muted);font-size:13px}
+#devPaging{margin-top:12px;justify-content:space-between}
+.devMain{min-height:0;min-width:0;overflow:auto;scrollbar-width:thin;overscroll-behavior:contain}
+#devForm,#devWelcome{border:0;box-shadow:none;padding:24px 28px;width:min(665px,100%);margin:clamp(10px,6vh,70px) auto;background:none}
+#devForm h2,#devWelcome h2{font-size:24px;letter-spacing:.02em;margin:6px 0 15px}
+#devForm p,#devWelcome p,#devConsequence{color:var(--muted);margin:12px 0;overflow-wrap:anywhere}
+#devForm .line,#devConfirmation .line{margin-top:22px}
+#devForm textarea,#devConfirmation textarea{
+    font:inherit;color:inherit;box-shadow:none;border:1px solid #baceca;background:white;
+    border-radius:12px;width:100%;line-height:1.7;min-height:145px;padding:14px 16px;resize:vertical;
+}
+#devForm textarea:focus,#devConfirmation textarea:focus{border-color:var(--teal);outline:3px solid #d8f0ea}
+#devScope{padding:10px 14px;border:1px solid var(--line);background:var(--wash);border-radius:10px;margin:10px 0}
+#devFiles,.devPaths{padding-left:20px;margin:8px 0;overflow-wrap:anywhere;font:12px/1.8 ui-monospace,monospace}
+.devKicker{letter-spacing:.05em;color:var(--teal);font-weight:600}
+#devTask{display:flex;flex-direction:column;min-height:100%;height:100%}
+#devOverview{padding:21px 26px 0}
+.devLead{justify-content:space-between}
+.devLead a{margin-left:auto}
+.devHeading{margin:9px 0}
+.devHeading h2{font-size:19px;line-height:1.55;overflow-wrap:anywhere;flex:1;min-width:0}
+.devStatus{font-size:12px;background:#e0f4ec;color:#02584d;border-radius:7px;font-weight:600;padding:4px 9px}
+.devStatus.wait{background:#fff3d7;color:#81520b}
+.devStatus.halt{background:#fff0ed;color:#973724}
+.devTrack{display:flex;list-style:none;gap:5px;padding:0;margin:17px 0 12px;font-size:12px}
+.devTrack li{flex:1;color:#647573;padding-top:7px;border-top:4px solid #e1eae8}
+.devTrack .done{border-color:#91cabb;color:var(--teal)}
+.devTrack .now{border-color:var(--teal);color:var(--teal);font-weight:700}
+.devTrack .blocked{border-color:#c16e49;color:#884222}
+.devButtons{margin-top:11px}
+.devTabs{display:flex;margin:0 26px;gap:22px;border-bottom:1px solid var(--line);overflow-x:auto;flex-shrink:0}
+#developmentDesk .devTabs button{white-space:nowrap;padding:12px 2px;border:0;background:none;border-radius:0;color:var(--muted);border-bottom:3px solid transparent}
+#developmentDesk .devTabs [aria-pressed=true]{color:var(--teal);border-bottom-color:var(--teal);font-weight:700}
+#devContent{flex:1;min-height:0;overflow:auto;padding:18px 26px 30px;scrollbar-width:thin;overscroll-behavior:contain;overflow-wrap:anywhere}
+#devContent h3{font-size:15px;margin:10px 0}
+#devContent p,#devContent pre{margin:7px 0;white-space:pre-wrap;overflow-wrap:anywhere}
+#devContent pre{font:13px/1.7 ui-monospace,monospace}
+#devContent details{border-bottom:1px solid var(--line);padding:8px 0 12px;margin-bottom:10px}
+#devContent summary{font-weight:600}
+#devContent article{font-size:14px;margin-bottom:20px}
+#devContent .answer{font:inherit;max-height:none;white-space:pre-wrap}
+.devStats{color:var(--muted);font-size:13px;margin-bottom:12px}
+.devStats b{font-variant-numeric:tabular-nums;color:var(--teal);font-size:16px}
+.devStats button{margin-left:auto}
+#devContent .line{flex-wrap:wrap}
+#devContent details .line{margin-top:12px}
+#devContent details .answer{padding:10px 13px;border-left:3px solid #c6ded8;background:var(--wash)}
+.devStrip{border:1px solid var(--line);background:var(--wash);border-radius:10px;padding:12px 15px;margin-bottom:14px}
+.devStrip code,#devDigest{display:block;overflow-wrap:anywhere;font:12px/1.7 ui-monospace,monospace}
+#devContent .devDiff{border:1px solid var(--line);background:#fbfcfc;border-radius:9px;overflow:auto;white-space:pre;font-size:12px;padding:6px 0}
+.devDiff span{display:block;padding:0 12px;min-width:max-content;min-height:1.7em}
+.devDiff .add{color:#17543e;background:#e4f9ee}
+.devDiff .del{color:#982f2f;background:#ffebed}
+.devDiff .fileHead{background:#e7eff7;color:#274a66;font-weight:600}
+.devEvents{padding:0;list-style:none;margin:0}
+.devEvents li{padding:10px 0;border-bottom:1px solid var(--line)}
+.devEvents small{display:block}
+#devConfirmation{width:min(470px,94vw);padding:22px}
+#devConfirmation .line{justify-content:flex-end}
+#devConfirmation textarea{min-height:78px;margin-top:4px}
+#devReason{display:block;margin-top:13px}
+#devDigest{padding:10px;background:var(--wash);border-radius:8px}
+@media(max-width:760px){
+    .projectViews{display:flex;flex-wrap:wrap;gap:4px}
+    .projectViews button{flex:auto;white-space:nowrap;padding-inline:4px}
+    #openDevelopment{grid-column:auto}
+    #developmentDesk{width:100vw;height:100dvh;border:0;border-radius:0}
+    .devBar{padding:9px 12px;gap:5px}
+    .devBar h2{font-size:16px}
+    #devProject{display:none}
+    .devLayout{display:flex;flex-direction:column}
+    .devRail{flex-direction:row;align-items:center;gap:7px;padding:8px 10px;border-bottom:1px solid var(--line);border-right:none;flex-shrink:0}
+    #devNew{margin:0;padding:7px 9px}
+    #devList{display:flex;gap:4px;overflow-x:auto}
+    #devList button{min-width:154px;max-width:188px;margin:0;padding:5px 8px}
+    #devList button span{-webkit-line-clamp:1}
+    #devList small{margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    #devPaging{display:grid;gap:2px;margin:0}
+    #devPaging button{padding:1px 4px}
+    .devMain{flex:1}
+    #devForm,#devWelcome,#devOverview,#devContent{padding:14px}
+    #devForm textarea{font-size:16px}
+    #devOverview{padding-bottom:0}
+    .devTabs{margin:0 14px;gap:15px}
+    .devHeading h2{font-size:16px}
+    .devTrack{margin:10px 0 4px}
+}
+@media(max-height:640px){#devTask{height:auto}#devContent{overflow:visible}.devTrack{display:none}}

@@ -150,9 +150,13 @@ public class RunPolicies {
     }
 
     public void checkApprover(String id, String approver) {
-        if (separateApprover && submission(id).account().equals(approver)) {
+        if (!mayApprove(id, approver)) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "需要另一位有审批权限的账户批准");
         }
+    }
+
+    public boolean mayApprove(String id, String approver) {
+        return !separateApprover || !submission(id).account().equals(approver);
     }
 
     public boolean canManage(String id, Identity user) {

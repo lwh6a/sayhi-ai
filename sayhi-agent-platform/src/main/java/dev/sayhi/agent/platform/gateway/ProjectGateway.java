@@ -45,7 +45,7 @@ public class ProjectGateway {
         var user = access.project(key);
         var project = registry.get(key);
         var identity = project.identity(user.name(), user.canSubmit(),
-                user.role() == PlatformSettings.Role.ADMIN);
+                user.role() == PlatformSettings.Role.ADMIN, user.canApprove());
         return hubs.grant(project, identity);
     }
 

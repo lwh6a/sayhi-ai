@@ -25,13 +25,13 @@ public record Project(String key, String name, int port, boolean enabled, Mode a
         return enabled && reviewMode != Mode.DISABLED && List.of("pm", "backend", "qa").stream().allMatch(this::roleEnabled);
     }
 
-    public HubAccess.Identity identity(String name, boolean canSubmit, boolean admin) {
+    public HubAccess.Identity identity(String name, boolean canSubmit, boolean admin, boolean codeReview) {
         var allowed = new java.util.LinkedHashSet<String>();
         roles.forEach((role, rule) -> {
             if (rule.enabled()) allowed.add(role);
         });
         return new HubAccess.Identity(name, canSubmit && enabled, admin, allowed, askMode.name(),
-                reviewEnabled() ? reviewMode.name() : Mode.DISABLED.name());
+                reviewEnabled() ? reviewMode.name() : Mode.DISABLED.name(), codeReview);
     }
 
     public ExecutionPolicy policy(String actor, RunType type, String role) {

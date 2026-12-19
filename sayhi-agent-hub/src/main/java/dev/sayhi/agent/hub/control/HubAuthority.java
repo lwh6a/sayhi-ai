@@ -127,7 +127,7 @@ public class HubAuthority {
     }
 
     public Identity current() {
-        if (!managed()) return new Identity("local", true, true, Set.of(), "OPEN", "OPEN");
+        if (!managed()) return new Identity("local", true, true, Set.of(), "OPEN", "OPEN", true);
         var identity = (Identity) request.getAttribute(IDENTITY);
         if (identity == null) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "项目授权已失效");
         return identity;
@@ -171,5 +171,16 @@ public class HubAuthority {
             // 不泄露连接信息，不降级成本地策略。
         }
         throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "暂时无法取得平台授权，请稍后再试");
+    }
+
+    public HubAccess.DevelopmentAccess developmentAccess(Subject subject) {
+        if (managed()) return authorize("/development-access", subject, HubAccess.DevelopmentAccess.class);
+        return new HubAccess.DevelopmentAccess(subject.actor(), true, true, subject.source() == Source.USER);
+    }
+
+    public ExecutionPolicy developmentPolicy(Subject subject) {
+        if (managed()) return policy(subject, RunType.COLLAB, null);
+        // 只有开发任务需要在独立模式下区分提交与代码审批身份。
+        return new ExecutionPolicy(subject.actor(), false, 0, "", Map.of());
     }
 }

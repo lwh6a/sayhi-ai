@@ -71,7 +71,7 @@ public class HubDirectory {
         if (!source.enabled()) throw new ResponseStatusException(HttpStatus.FORBIDDEN, "来源项目已停用");
         var user = access.resolve(target, "hub:" + source.key(), true);
         var project = registry.get(target);
-        return hubs.grant(project, project.identity(user.name(), user.canSubmit(), false));
+        return hubs.grant(project, project.identity(user.name(), user.canSubmit(), false, false));
     }
 
     private Project source(int port, HttpServletRequest request) {
@@ -89,5 +89,19 @@ public class HubDirectory {
             throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Hub 身份校验失败");
         }
         return key;
+    }
+
+    @PostMapping("/development-access")
+    public HubAccess.DevelopmentAccess developmentAccess(@PathVariable int port, HttpServletRequest request,
+                                                        @RequestBody HubAccess.Subject subject) {
+        var project = source(port, request);
+        boolean feishu = subject.source() == HubAccess.Source.FEISHU;
+        if ((!feishu && subject.source() != HubAccess.Source.USER) || subject.id() == null || subject.id().isBlank()) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "需要用户身份");
+        }
+        var user = access.resolve(project.key(), subject.actor(), feishu);
+        boolean enabled = project.reviewEnabled();
+        return new HubAccess.DevelopmentAccess(user.name(), enabled && user.canSubmit(), enabled && user.canApprove(),
+                enabled && !feishu && user.role() == PlatformSettings.Role.ADMIN);
     }
 }

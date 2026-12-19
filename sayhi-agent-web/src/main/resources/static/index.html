@@ -6,6 +6,7 @@
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' http://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'">
     <title>SayHi AI · 项目会话</title>
     <link rel="stylesheet" href="/hub.css">
+    <link rel="stylesheet" href="/development.css">
     <script src="/direct.js" defer></script>
     <script src="/hub.js" defer></script>
 </head>
@@ -25,11 +26,12 @@
         <button id="projectTasks" type="button" aria-haspopup="dialog" disabled>项目任务</button>
         <button id="projectUsage" type="button" aria-haspopup="dialog" disabled>Token 用量</button>
         <button id="projectAudit" type="button" aria-haspopup="dialog" hidden>审计</button>
+        <button id="openDevelopment" type="button" aria-haspopup="dialog">开发工作台</button>
     </div>
     <button id="new" class="primary">＋ 新建话题</button>
     <h2>历史话题</h2>
     <nav id="threads" aria-label="历史话题"></nav>
-    <p class="local">本机运行 · 只读评审</p>
+    <p class="local">本机运行 · 普通会话只读</p>
 </aside>
 <main>
     <header>
@@ -259,5 +261,62 @@
 <script src="/tasks.js" defer></script>
 <script src="/usage.js" defer></script>
 <script src="/audit.js" defer></script>
+<dialog id="developmentDesk" aria-labelledby="devTitle">
+    <div class="devBar">
+        <h2 id="devTitle">开发工作台</h2>
+        <small id="devProject"></small>
+        <button id="devRefresh" type="button">刷新</button>
+        <button id="devClose" type="button" autofocus>关闭</button>
+    </div>
+    <div id="devNotice" class="bad" role="alert" hidden></div>
+    <div class="devLayout">
+        <div class="devRail">
+            <button id="devNew" class="primary" type="button" disabled>＋ 提开发需求</button>
+            <div id="devList" aria-label="开发任务"></div>
+            <div id="devPaging" hidden>
+                <button id="devPrev" type="button">上一页</button>
+                <button id="devNext" type="button">下一页</button>
+            </div>
+        </div>
+        <div class="devMain">
+            <div id="devWelcome" hidden></div>
+            <form id="devForm" hidden>
+                <small class="devKicker">新建开发任务</small>
+                <h2><label for="devMessage">这次要改什么？</label></h2>
+                <textarea id="devMessage" required maxlength="12000" placeholder="描述当前问题、期望行为和验收标准。请勿粘贴凭据。"></textarea>
+                <details id="devScope">
+                    <summary id="devScopeHeading"></summary>
+                    <ul id="devFiles"></ul>
+                </details>
+                <p id="devCost"></p>
+                <p>产品、后端和 QA 先讨论，Kun 设计，Claude Code 复核并在副本实施。生成补丁后等待人工审批。</p>
+                <div class="line"><button type="submit" id="devSubmit" class="primary">提交需求</button>
+                    <small>不会自动推送、合并或部署</small></div>
+            </form>
+            <div id="devTask" hidden>
+                <div id="devOverview"></div>
+                <div class="devTabs" role="group" aria-label="任务视图">
+                    <button type="button" data-view="discussion">讨论与用量</button>
+                    <button type="button" data-view="changes">代码变更</button>
+                    <button type="button" data-view="delivery">交付与 PR</button>
+                    <button type="button" data-view="events">操作记录</button>
+                </div>
+                <div id="devContent" tabindex="0"></div>
+            </div>
+        </div>
+    </div>
+</dialog>
+<dialog id="devConfirmation" aria-labelledby="devConfirmationTitle">
+    <h2 id="devConfirmationTitle"></h2>
+    <p id="devConsequence"></p>
+    <code id="devDigest"></code>
+    <label id="devReason">审批意见<textarea id="devNote" maxlength="400"></textarea></label>
+    <div class="line">
+        <button id="devCancel" type="button" autofocus>取消</button>
+        <button id="devConfirm" type="button" class="primary">确认</button>
+    </div>
+</dialog>
+<script src="/development-history.js" defer></script>
+<script src="/development.js" defer></script>
 </body>
 </html>

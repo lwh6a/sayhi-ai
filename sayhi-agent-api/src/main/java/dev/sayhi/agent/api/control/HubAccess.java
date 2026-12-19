@@ -18,7 +18,8 @@ public final class HubAccess {
     public record Operation(Subject subject, RunType type, String role) {}
     public record Scope(RunType type, String role) {}
     public record Identity(String account, boolean canSubmit, boolean admin,
-                           Set<String> roles, String askMode, String reviewMode) {}
+                           Set<String> roles, String askMode, String reviewMode, boolean codeReview) {}
     public record Grant(String token, long expiresAt) {}
     public record Route(String projectKey, int port, Grant grant) {}
+    public record DevelopmentAccess(String account, boolean submit, boolean approve, boolean publish) {}
 }
