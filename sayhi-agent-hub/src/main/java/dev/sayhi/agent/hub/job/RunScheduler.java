@@ -6,6 +6,7 @@ import dev.sayhi.agent.hub.business.workflow.AgentWorkflow;
 import dev.sayhi.agent.hub.control.RunPolicies;
 import dev.sayhi.agent.hub.dao.RunRepository;
 import dev.sayhi.agent.hub.manager.RunManager;
+import dev.sayhi.agent.hub.manager.RunTokenLimitReached;
 import dev.sayhi.agent.hub.report.RunReportWriter;
 import dev.sayhi.agent.worker.WorkerException;
 import dev.sayhi.agent.worker.workspace.WorkspaceProvider;
@@ -72,6 +73,8 @@ public class RunScheduler {
         } catch (InterruptedException e) {
             manager.finish(id, RunStatus.INTERRUPTED, "执行被中断");
             Thread.currentThread().interrupt();
+        } catch (RunTokenLimitReached e) {
+            manager.finish(id, RunStatus.INTERRUPTED, RunTokenLimitReached.CODE);
         } catch (WorkerException e) {
             manager.finish(id, RunStatus.FAILED, e.getMessage());
         } catch (Exception e) {

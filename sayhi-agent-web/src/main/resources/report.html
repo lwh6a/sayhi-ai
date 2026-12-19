@@ -94,16 +94,24 @@ let selected="all",query="";
 const types={DISCUSS:"群聊评审",REVIEW:"顺序评审",ASK:"单角色问答",COLLAB:"自主协作"};
 byId("title").textContent=types[run.type]+"  ·  "+run.projectId;
 byId("headline").textContent=time(run.createdAt)+"　/　"+run.status+"　/　"+sum("modelCalls")+" 次模型响应　/　"+sum("toolCalls")+" 次工具调用";
-byId("scope").textContent=num(run.usage.total)+" token　·　"+usage(run.usage);
-if(run.steps.some(s=>s.status!=="SUCCEEDED"))byId("scope").textContent+="　·　未完成步骤仅含已记录用量";
-byId("question").textContent=run.message+(run.error?"\n\n"+run.error:"");
+byId("scope").textContent="已记录 "+num(run.usage.total)+" token　·　"+usage(run.usage);
+if(run.unconfirmedSteps)byId("scope").textContent+="　·　"+run.unconfirmedSteps+" 步用量未确认";
+if(run.runTokenLimit){
+  byId("scope").textContent+="　·　软上限 "+num(run.runTokenLimit);
+  if(run.usage.total>run.runTokenLimit)byId("scope").textContent+="（已超出 "+num(run.usage.total-run.runTokenLimit)+"）";
+}
+const error=run.error==="RUN_TOKEN_LIMIT_REACHED"?"已达到本轮 Token 软上限，未启动后续步骤。":run.error;
+byId("question").textContent=run.message+(error?"\n\n"+error:"");
 if(run.attachments.length){
   byId("question").textContent+="\n\n本轮附件\n"+run.attachments.map(f=>f.name+" · "+num(f.characters)+" 字符").join("\n");
 }
-if(run.discussion||run.collaboration){
+if(run.type!=="ASK"){
   const members=Object.keys(names).map(role=>{
     const steps=run.steps.filter(s=>s.role===role);
-    return names[role]+" "+steps.length+" 步 · "+num(steps.reduce((sum,s)=>sum+s.usage.total,0))+" token";
+    if(!steps.length)return names[role]+" 未执行";
+    const missing=steps.filter(s=>!["NOT_SENT","FINAL"].includes(s.usageState)).length;
+    return names[role]+" "+steps.length+" 步 · "+num(steps.reduce((sum,s)=>sum+s.usage.total,0))+" token"
+      +(missing?" · "+missing+" 步用量未确认":"");
   });
   byId("question").textContent+="\n\n"+members.join("　/　");
 }
@@ -226,7 +234,7 @@ function draw(){
     const row=add(heading,"div","row");
     add(row,"span","number",String(s.stepNo).padStart(2,"0"));
     add(row,"h2","",name+(label?" · "+label:""));
-    add(row,"span","meta",s.modelCalls+" 轮　·　"+s.toolCalls+" 次工具　·　"+num(s.usage.total)+" token");
+    add(row,"span","meta",s.modelCalls+" 轮　·　"+s.toolCalls+" 次工具　·　"+num(s.usage.total)+" token · "+s.usageLabel);
     add(heading,"div","info",s.sessionId+"　/　"+(s.model||s.status)+"　/　"+time(s.startedAt).slice(11)+" – "+(s.finishedAt?time(s.finishedAt).slice(11):"执行中"));
     add(heading,"div","info",usage(s.usage)+"　·　会话累计 "+num(s.previousTokens)+" → "+num(s.sessionTokens));
     if(s.turn?.replyTo) {
@@ -243,13 +251,15 @@ function draw(){
       show(add(article,"div","peer"),"提问 @"+names[question.to]+(reply?" · 见答复 #"+reply.stepNo:" · 待确认")+"　"+question.text);
     }
     if(s.error) add(article,"div","area",s.error);
-    const prompt=details(article,"notes","Java → "+name+"　·　实际发送的消息",matches(s.prompt));
+    const prompt=details(article,"notes","Java → "+name+"　·　本步请求内容",matches(s.prompt));
     show(add(prompt,"pre"),s.prompt);
     const trace=details(article,"trace","逐轮查看模型响应与工具调用",visible.some(Boolean));
     turns.forEach((t,i)=>{
-      const label="第 "+(i+1)+" 轮　"+t.time.slice(11)+"　·　"+num(t.usage.total)+" token　·　"+(t.tools.length?t.tools.length+" 个工具":t.stopReason);
+      const available=Number.isFinite(t.usage?.total);
+      const count=available?num(t.usage.total)+" token":"本次响应未提供完整用量";
+      const label="第 "+(i+1)+" 轮　"+t.time.slice(11)+"　·　"+count+"　·　"+(t.tools.length?t.tools.length+" 个工具":t.stopReason);
       const d=details(trace,"step",label,visible[i]);
-      add(d,"div","info stat",usage(t.usage)+"　模型耗时 "+t.durationMs+" ms");
+      add(d,"div","info stat",(available?usage(t.usage)+"　":"")+"模型耗时 "+t.durationMs+" ms");
       if(t.text) show(add(d,"p","message"),t.text,true);
       for(const tool of t.tools) displayTool(d,tool);
     });

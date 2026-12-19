@@ -16,6 +16,7 @@ import dev.sayhi.agent.api.StepResult;
 import dev.sayhi.agent.api.ThreadDetail;
 import dev.sayhi.agent.api.ThreadSummary;
 import dev.sayhi.agent.api.TokenUsage;
+import dev.sayhi.agent.api.UsageState;
 import dev.sayhi.agent.worker.ProjectProperties;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -60,7 +61,7 @@ public class RunRepository {
     @Transactional(readOnly = true)
     public RunDetail getRun(String id) {
         var runs = db.query("""
-                SELECT r.*,p.submitted_by FROM agent_run r
+                SELECT r.*,p.submitted_by,p.run_token_limit FROM agent_run r
                 LEFT JOIN agent_run_policy p ON p.run_id=r.run_id
                 WHERE r.run_id=? AND r.project_id=? AND r.environment=?
                 """, (rs, n) -> detail(rs), id, settings.projectId(), settings.environment());
@@ -88,7 +89,7 @@ public class RunRepository {
                 db.query("SELECT * FROM agent_attachment WHERE run_id=? ORDER BY file_no", this::attachment, id),
                 type == RunType.DISCUSS ? discussion(id, steps) : null,
                 type == RunType.COLLAB ? collab(id) : null,
-                rs.getString("submitted_by"));
+                rs.getString("submitted_by"), rs.getLong("run_token_limit"));
     }
 
     /** 协作状态按 run 一行保存，读取时直接反序列化；非协作轮没有这一行。 */
@@ -136,11 +137,13 @@ public class RunRepository {
                 : new DiscussionTurn.Question(rs.getString("ask_role"), rs.getString("question"));
         var turn = phase == null ? null : new DiscussionTurn(DiscussionTurn.Phase.valueOf(phase),
                 rs.getObject("reply_to", Integer.class), question);
+        String state = rs.getString("usage_state");
         return new StepResult(rs.getInt("step_no"), rs.getString("role_name"), rs.getString("session_id"),
                 RunStatus.valueOf(rs.getString("status")), rs.getString("provider"), rs.getString("model_name"),
                 rs.getString("prompt"), rs.getString("answer"), rs.getInt("model_calls"), rs.getInt("tool_calls"),
                 rs.getInt("failed_tools"), rs.getInt("compactions"), usage, rs.getLong("previous_tokens"),
-                rs.getLong("session_tokens"), time(rs, "started_at"), time(rs, "finished_at"), rs.getString("failure"), turn);
+                rs.getLong("session_tokens"), time(rs, "started_at"), time(rs, "finished_at"), rs.getString("failure"),
+                turn, state == null ? UsageState.UNKNOWN : UsageState.valueOf(state));
     }
 
     public List<ThreadSummary> threads() {

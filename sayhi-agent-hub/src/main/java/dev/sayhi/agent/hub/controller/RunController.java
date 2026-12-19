@@ -152,16 +152,23 @@ public class RunController {
         return reports.html(repository.getRun(id));
     }
 
+    @GetMapping("/runs/{id}/usage")
+    public ResponseEntity<Map<String, Object>> usage(@PathVariable String id) {
+        var run = repository.getRun(id);
+        return ResponseEntity.ok().header("Content-Disposition", "attachment; filename=usage-" + run.runId() + ".json")
+                .body(reports.usage(run));
+    }
+
     public record Project(String projectId, String environment, Set<String> roles, int discussionReplyLimit,
                           boolean canSubmit, boolean allowReview, String askMode, String reviewMode,
-                          String mode, boolean admin, String account) {}
+                          String mode, boolean admin, String account, long runTokenLimit) {}
 
     @GetMapping("/project")
     public Project project() {
         var identity = authority.current();
         return new Project(settings.projectId(), settings.environment(), roles(), settings.discussionReplyLimit(),
                 identity.canSubmit(), !"DISABLED".equals(identity.reviewMode()), identity.askMode(), identity.reviewMode(),
-                settings.mode().name(), identity.admin(), identity.account());
+                settings.mode().name(), identity.admin(), identity.account(), settings.runTokenLimit());
     }
 
     @PostMapping("/runs/{id}/summarize")

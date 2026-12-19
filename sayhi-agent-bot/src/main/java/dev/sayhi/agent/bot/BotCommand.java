@@ -51,6 +51,6 @@ public record BotCommand(Action action, RunType type, String role, String prompt
         if (turn != null && turn.question() != null) {
             text += "\n\n提问 @" + NAMES.get(turn.question().to()) + "　" + turn.question().text();
         }
-        return text + "\n\n本次发言 " + step.usage().getTotal() + " Token";
+        return text + "\n\n本次发言 " + step.usage().getTotal() + " Token · " + step.getUsageLabel();
     }
 }

@@ -23,6 +23,9 @@ spring:
   mvc:
     problemdetails:
       enabled: true
+  jackson:
+    deserialization:
+      accept-float-as-int: false
 
 sayhi:
   hub:
@@ -51,6 +54,8 @@ sayhi:
     definitions-dir: "${SAYHI_DEFINITIONS_DIR:}"
     pi-executable: ${SAYHI_PI_EXECUTABLE:${user.dir}/node_modules/.bin/pi}
     step-timeout: 12m
+    # 每步开始前检查，0 表示 Hub 不设每轮软上限。
+    run-token-limit: ${SAYHI_RUN_TOKEN_LIMIT:0}
     # 仅计入三人首轮发言之后的定向答疑，最后另留一次产品汇总。
     discussion-reply-limit: ${SAYHI_DISCUSSION_REPLY_LIMIT:6}
     required-docs: [PROJECT.md, KNOWLEDGE.md, CONVENTIONS.md]

@@ -1,6 +1,7 @@
 package dev.sayhi.agent.hub.bot;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.sayhi.agent.api.RunDetail;
 import dev.sayhi.agent.api.RunStatus;
 import dev.sayhi.agent.api.control.HubAccess.Source;
 import dev.sayhi.agent.api.control.HubAccess.Subject;
@@ -191,7 +192,7 @@ public class FeishuBridge {
                     notice(item, "已请求提前汇总，将保留还未答复的问题。");
                 } else {
                     notice(item, "任务 " + previous.substring(0, 8) + " · " + run.status() + " · 已记录 "
-                            + run.steps().size() + " 步 · " + run.usage().getTotal() + " Token");
+                            + run.steps().size() + " 步 · " + usageText(run));
                 }
                 return;
             }
@@ -261,7 +262,7 @@ public class FeishuBridge {
                     case CANCELLED -> "任务已撤回";
                     default -> "未完成，请在 Hub 查看具体原因";
                 };
-                channel.reply(item.message().id(), "done", status + " · 本轮 " + run.usage().getTotal() + " Token");
+                channel.reply(item.message().id(), "done", status + " · " + usageText(run));
                 finish(item, "SENT");
             }
         }
@@ -345,5 +346,12 @@ public class FeishuBridge {
                 log.warn("协作任务 {} 通知未送达，记录已保留", report.runId());
             }
         });
+    }
+
+    private String usageText(RunDetail run) {
+        String text = "本轮已记录 " + run.usage().getTotal() + " Token";
+        if (run.getUnconfirmedSteps() > 0) text += " · " + run.getUnconfirmedSteps() + " 步用量未确认";
+        if (run.runTokenLimit() > 0) text += " · 软上限 " + run.runTokenLimit();
+        return text;
     }
 }

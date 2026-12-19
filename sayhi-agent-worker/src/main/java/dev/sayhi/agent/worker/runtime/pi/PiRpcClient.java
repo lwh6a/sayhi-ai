@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.sayhi.agent.api.CollabDecision;
 import dev.sayhi.agent.api.DiscussionTurn.Question;
 import dev.sayhi.agent.api.TokenUsage;
+import dev.sayhi.agent.api.UsageState;
 import dev.sayhi.agent.tools.SecretRedactor;
 import dev.sayhi.agent.tools.pi.ReadOnlyTools;
 import dev.sayhi.agent.worker.ProjectProperties;
@@ -88,6 +89,7 @@ public class PiRpcClient {
             Question question = null;
             CollabDecision decision = null;
             TokenUsage current = TokenUsage.ZERO;
+            UsageState state = UsageState.NOT_SENT;
             String provider = "", model = "", answer = "", reason = "";
             int calls = 0, tools = 0, failed = 0, compactions = 0;
             String line;
@@ -107,7 +109,11 @@ public class PiRpcClient {
                                 send(writer, Map.of("id", "before", "type", "get_session_stats"));
                             }
                             case "before" -> {
-                                before = tokens(data.required("tokens"));
+                                TokenUsage baseline = usageOf(data.get("tokens"));
+                                if (baseline == null) {
+                                    throw new WorkerException("Pi 会话基线用量无效，无法核对本轮增量");
+                                }
+                                before = baseline;
                                 if (!session.id().equals(data.path("sessionId").asText())
                                         || session.exchanges() != data.path("userMessages").asInt()
                                         || session.previousTokens() != before.getTotal()) {
@@ -115,6 +121,9 @@ public class PiRpcClient {
                                 }
                                 trace.write("prompt", 0, Map.of("sessionId", session.id(),
                                         "previous", before, "text", prompt));
+                                state = UsageState.PENDING;
+                                onProgress.accept(new Progress(provider, model, calls, tools, failed, compactions,
+                                        current, session.previousTokens() + current.getTotal(), state));
                                 send(writer, Map.of("id", "ask", "type", "prompt", "message", prompt));
                             }
                             case "ask" -> {
@@ -123,12 +132,19 @@ public class PiRpcClient {
                                 }
                             }
                             case "after" -> {
-                                TokenUsage total = tokens(data.required("tokens"));
+                                TokenUsage total = usageOf(data.get("tokens"));
+                                if (total == null || before == null || !session.id().equals(data.path("sessionId").asText())
+                                        || total.input() < before.input() || total.output() < before.output()
+                                        || total.cacheRead() < before.cacheRead()
+                                        || total.cacheWrite() < before.cacheWrite()) {
+                                    throw new WorkerException("Pi 最终用量回执无效，无法确认本轮最终统计");
+                                }
                                 TokenUsage delta = total.since(before);
+                                // 先把最终差值交给 Hub，答复校验失败时也能保留最终统计。
+                                onProgress.accept(new Progress(provider, model, calls, tools, failed, compactions,
+                                        delta, total.getTotal(), UsageState.FINAL));
                                 trace.write("usage", calls, Map.of("usage", delta, "session", total,
                                         "userMessages", data.path("userMessages").asInt()));
-                                onProgress.accept(new Progress(provider, model, calls, tools, failed, compactions,
-                                        delta, total.getTotal()));
                                 if (!"stop".equals(reason) || answer.isBlank()) {
                                     throw new WorkerException("Pi 未返回完整答复，结束原因 " + reason);
                                 }
@@ -147,10 +163,14 @@ public class PiRpcClient {
                         model = message.path("model").asText();
                         reason = message.path("stopReason").asText();
                         answer = visibleText(message);
-                        TokenUsage usage = tokens(message.path("usage"));
-                        current = current.plus(usage);
+                        TokenUsage usage = usageOf(message.get("usage"));
+                        if (usage != null) {
+                            current = current.plus(usage);
+                            state = UsageState.PROVISIONAL;
+                        }
+                        Object evidence = usage == null ? json.nullNode() : usage;
                         trace.write("model", calls, Map.of("model", model, "provider", provider, "stopReason", reason,
-                                "usage", usage, "text", answer, "durationMs", message.path("durationMs").asLong()));
+                                "usage", evidence, "text", answer, "durationMs", message.path("durationMs").asLong()));
                     }
                     case "tool_execution_start" -> {
                         String args = SecretRedactor.redact(json.writeValueAsString(event.path("args")));
@@ -201,7 +221,7 @@ public class PiRpcClient {
                     }
                 }
                 onProgress.accept(new Progress(provider, model, calls, tools, failed, compactions, current,
-                        session.previousTokens() + current.getTotal()));
+                        session.previousTokens() + current.getTotal(), state));
             }
             throw new WorkerException("Pi 在任务完成前退出，请检查本机运行环境");
         }
@@ -256,8 +276,36 @@ public class PiRpcClient {
         return SecretRedactor.redact(text.toString());
     }
 
-    private static TokenUsage tokens(JsonNode usage) {
-        return new TokenUsage(usage.path("input").asLong(), usage.path("output").asLong(),
-                usage.path("cacheRead").asLong(), usage.path("cacheWrite").asLong());
+    /** 四项必须齐全且各为非负整数；缺失、布尔、小数、货币格式或负值一律无效，返回 null 由调用方决定处置。 */
+    private static TokenUsage usageOf(JsonNode usage) {
+        if (usage == null || !usage.isObject()) {
+            return null;
+        }
+        Long input = amount(usage.get("input")), output = amount(usage.get("output")),
+                cacheRead = amount(usage.get("cacheRead")), cacheWrite = amount(usage.get("cacheWrite"));
+        if (input == null || output == null || cacheRead == null || cacheWrite == null) {
+            return null;
+        }
+        return new TokenUsage(input, output, cacheRead, cacheWrite);
+    }
+
+    /** 只接受非负整数节点或纯数字字符串，不做静默截断，也不把缺失读成零。 */
+    private static Long amount(JsonNode node) {
+        if (node == null) {
+            return null;
+        }
+        if (node.isIntegralNumber() && node.canConvertToLong()) {
+            long value = node.longValue();
+            return value < 0 ? null : value;
+        }
+        String text = node.isTextual() ? node.asText() : "";
+        if (!text.matches("\\d+")) {
+            return null;
+        }
+        try {
+            return Long.parseLong(text);
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 }

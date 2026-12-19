@@ -190,11 +190,13 @@ function metrics(list) {
     const running = sum(p => (p.hub.counts.QUEUED || 0) + (p.hub.counts.RUNNING || 0));
     const tokens = sum(p => p.bill.tokens);
     const unknown = sum(p => p.bill.unpricedTokens);
+    const unconfirmed = sum(p => p.bill.unconfirmedSteps);
     const cost = sum(p => p.bill.cost);
     $("metrics").replaceChildren();
     metric("在线项目", online.length + " / " + list.length, "离线项目未计入汇总");
     metric("待审批", online.length ? number(pending) : "—", number(running) + " 个任务排队或执行中");
-    metric("累计 Token", online.length ? number(tokens) : "—", "含输入、输出与缓存读写");
+    metric("已记录 Token", online.length ? number(tokens) : "—",
+        unconfirmed ? number(unconfirmed) + " 步用量未确认" : "含输入、输出与缓存读写");
     metric("已定价部分估算", !online.length ? "—" : tokens && tokens === unknown ? "未定价" : money(cost),
         unknown ? number(unknown) + " Token 未定价" : "按当前模型单价估算 · USD");
 }
@@ -222,6 +224,7 @@ function renderProjects(list) {
             flow.textContent = modes[p.askMode] + " / " + (canReview ? modes[p.reviewMode] : "角色停用");
             if (p.bill) {
                 element(usage, "span", number(p.bill.tokens), "number");
+                if (p.bill.unconfirmedSteps) element(usage, "small", number(p.bill.unconfirmedSteps) + " 步用量未确认");
                 if (p.tokenLimit) element(usage, "small", (p.bill.tokens >= p.tokenLimit ? "已达上限 " : "上限 ") + number(p.tokenLimit));
             } else usage.textContent = "—";
             const row = element(actions, "div", null, "row");
@@ -252,6 +255,8 @@ function renderTasks(list) {
             tag(status, states[t.status], tones[t.status]);
             userCell.textContent = t.submittedBy || "本机";
             usage.textContent = number(t.tokens);
+            if (t.unconfirmedSteps) element(usage, "small", number(t.unconfirmedSteps) + " 步用量未确认");
+            if (t.runTokenLimit) element(usage, "small", "本轮软上限 " + number(t.runTokenLimit));
             const row = element(actions, "div", null, "row");
             action(row, t.status === "PENDING_APPROVAL" && (admin() || user.role === "REVIEWER") ? "审批" : "详情",
                 () => openTask(p,t));
@@ -288,6 +293,7 @@ function renderUsage(list) {
             label(project,p.name,roleName(c.role));
             model.textContent = c.modelId || "尚未记录";
             steps.textContent = number(c.steps);
+            if (c.unconfirmedSteps) element(steps, "small", number(c.unconfirmedSteps) + " 步用量未确认");
             input.textContent = number(c.tokens.input);
             output.textContent = number(c.tokens.output);
             read.textContent = number(c.tokens.cacheRead);
@@ -297,7 +303,7 @@ function renderUsage(list) {
             else cost.textContent = money(c.cost);
         }, "尚无用量记录");
     if (admin()) link(heading, "管理单价 →", "#prices");
-    element(box,"p","按每步增量统计，含中断前已确认的用量。未定价模型的 Token 计入总量，费用单独留空。","caption");
+    element(box,"p","按步骤增量统计，含缓存读写。未确认步骤只计已记录值，费用可能不完整。未定价模型的费用留空。","caption");
 }
 
 function renderPrices() {
@@ -449,7 +455,9 @@ async function openTask(project, task) {
             const model = step?.model ? step.provider + "/" + step.model
                 : task.models[role] || project.hub.info.roles.find(r => r.name === role)?.model || "Pi 默认模型";
             const tokens = steps.reduce((sum, s) => sum + s.usage.total, 0);
-            element(body,"p",roleName(role) + " · " + model + (step ? " · " + steps.length + " 步 · " + number(tokens) + " Token" : ""));
+            const missing = steps.filter(s => !["NOT_SENT","FINAL"].includes(s.usageState)).length;
+            const note = missing ? " · " + missing + " 步用量未确认" : "";
+            element(body,"p",roleName(role) + " · " + model + (step ? " · " + steps.length + " 步 · " + number(tokens) + " Token" + note : " · 未执行"));
         }
         if (run.discussion?.conclusion) {
             element(body,"h3","评审结论");
@@ -472,7 +480,9 @@ async function openTask(project, task) {
             element(body,"p",task.decidedBy + " · " + time(task.decidedAt),"muted");
             if (task.note) element(body,"p",task.note);
         }
-        if (run.error && run.error !== task.note) element(body,"p",run.error,"warning");
+        if (run.runTokenLimit) element(body,"p","本轮软上限 " + number(run.runTokenLimit) + " Token，每步开始前检查");
+        if (run.error && run.error !== task.note) element(body,"p",run.error === "RUN_TOKEN_LIMIT_REACHED"
+            ? "本轮用量已达软上限，未启动后续步骤。" : run.error,"warning");
         const row = element(body,"div",null,"row");
         link(row,"打开原话题 →",projectPath(project) + "#" + task.threadId + "/" + task.runId);
         if (!active(run.status) || run.status === "WAITING_USER") {

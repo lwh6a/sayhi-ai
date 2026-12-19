@@ -32,8 +32,9 @@ public class PriceBook {
         }
     }
 
-    public record Charge(String role, String modelId, long steps, TokenUsage tokens, BigDecimal cost) {}
-    public record Bill(long tokens, long unpricedTokens, BigDecimal cost, List<Charge> charges) {}
+    public record Charge(String role, String modelId, long steps, TokenUsage tokens, BigDecimal cost,
+                         long unconfirmedSteps) {}
+    public record Bill(long tokens, long unpricedTokens, BigDecimal cost, List<Charge> charges, long unconfirmedSteps) {}
 
     public Map<String, Price> prices() {
         var result = new LinkedHashMap<String, Price>();
@@ -71,7 +72,7 @@ public class PriceBook {
     public Bill estimate(List<HubOverview.Usage> usage) {
         var prices = prices();
         var charges = new ArrayList<Charge>();
-        long total = 0, unpriced = 0;
+        long total = 0, unpriced = 0, unconfirmed = 0;
         BigDecimal amount = BigDecimal.ZERO;
         for (var row : usage) {
             String model = row.provider() == null || row.provider().isBlank() || row.model() == null || row.model().isBlank()
@@ -79,10 +80,11 @@ public class PriceBook {
             Price price = prices.get(model);
             BigDecimal cost = price == null ? null : price.estimate(row.tokens());
             total += row.tokens().getTotal();
+            unconfirmed += row.unconfirmedSteps();
             if (cost == null) unpriced += row.tokens().getTotal();
             else amount = amount.add(cost);
-            charges.add(new Charge(row.role(), model, row.steps(), row.tokens(), cost));
+            charges.add(new Charge(row.role(), model, row.steps(), row.tokens(), cost, row.unconfirmedSteps()));
         }
-        return new Bill(total, unpriced, amount, charges);
+        return new Bill(total, unpriced, amount, charges, unconfirmed);
     }
 }

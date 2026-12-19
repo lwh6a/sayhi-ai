@@ -10,7 +10,7 @@ import java.util.Map;
 public record HubOverview(HubInfo info, Map<RunStatus, Long> counts, List<Task> tasks, List<Usage> usage) {
     public record Task(String runId, String threadId, String title, RunType type, String role, RunStatus status,
                        Instant createdAt, String submittedBy, String decidedBy, Instant decidedAt,
-                       String note, long tokens, Map<String, String> models) {}
+                       String note, long tokens, Map<String, String> models, long runTokenLimit, long unconfirmedSteps) {}
 
-    public record Usage(String role, String provider, String model, long steps, TokenUsage tokens) {}
+    public record Usage(String role, String provider, String model, long steps, TokenUsage tokens, long unconfirmedSteps) {}
 }

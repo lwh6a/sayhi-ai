@@ -2,6 +2,7 @@ package dev.sayhi.agent.hub.business;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.sayhi.agent.api.RunAccepted;
 import dev.sayhi.agent.api.RunType;
 import dev.sayhi.agent.api.SubmitRunRequest;
@@ -58,7 +59,8 @@ public class RunBusiness {
         if (!files.isEmpty() && (request.message() == null || request.message().isBlank())) {
             String prompt = "请阅读附件 " + files.getFirst().name() + (files.size() > 1 ? " 等文档" : "")
                     + "，梳理需求、风险和待确认的问题。";
-            request = new SubmitRunRequest(request.requestId(), request.threadId(), request.type(), request.role(), prompt);
+            request = new SubmitRunRequest(request.requestId(), request.threadId(), request.type(), request.role(),
+                    prompt, request.runTokenLimit());
         }
         if (request.type() == null || request.message() == null || request.message().isBlank()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "任务类型和消息不能为空");
@@ -72,8 +74,14 @@ public class RunBusiness {
         if (request.type() != RunType.ASK && request.role() != null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "多人评审不需要指定单个角色");
         }
+        if (request.runTokenLimit() != null && request.runTokenLimit() <= 0) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "本轮 Token 软上限须为正整数，可留空");
+        }
         try {
-            StringBuilder payload = new StringBuilder(json.writeValueAsString(request));
+            ObjectNode body = json.valueToTree(request);
+            // 未选择上限时保持已受理请求的幂等摘要不变。
+            if (request.runTokenLimit() == null) body.remove("runTokenLimit");
+            StringBuilder payload = new StringBuilder(json.writeValueAsString(body));
             if (!"local".equals(policy.actor())) payload.append('\n').append(policy.actor());
             for (Document file : files) {
                 payload.append('\n').append(file.name()).append(':').append(file.sha256());

@@ -85,8 +85,13 @@
                 <option value="COLLAB">自主协作</option>
                 <option value="REVIEW">顺序评审</option>
             </select>
+            <label class="budget">本轮 Token 软上限
+                <input id="runTokenLimit" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="16"
+                       placeholder="不限" aria-describedby="budgetHint" autocomplete="off">
+            </label>
             <button id="submit" class="primary" type="submit">发送</button>
         </div>
+        <small id="budgetHint" hidden></small>
         <small id="hint">DOCX、文字型 PDF、MD、TXT、CSV · 最多 5 个，单个 10 MB，共 20 MB</small>
     </form>
     <p id="privacy" hidden>本话题可继续引用附件正文 · 发送会调用模型并消耗额度</p>

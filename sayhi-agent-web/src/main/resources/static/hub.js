@@ -129,7 +129,7 @@ function renderStep(parent, step, run, open) {
         append(article, "blockquote", source.turn.question.text);
     }
     if (step.status !== "SUCCEEDED") append(header, "small", states[step.status]);
-    append(header, "small", num(step.usage.total) + " token" + (step.status === "SUCCEEDED" ? "" : " · 暂计"));
+    append(header, "small", num(step.usage.total) + " token · " + step.usageLabel);
     if (step.answer) {
         if (config.admin && run.status === "SUCCEEDED" && (step.turn?.phase === "SUMMARY" || summary)) {
             const remember = append(header, "button", "存为记忆", "remember");
@@ -199,7 +199,9 @@ function renderRun(run, open) {
     if (run.collaboration) renderCollaboration(turn, run, open);
     for (const step of run.steps) renderStep(turn, step, run, open);
     const cancelled = run.status === "CANCELLED";
-    if (run.error) append(turn, "p", run.error, cancelled ? "cancelled" : "bad");
+    if (run.error) append(turn, "p", run.error === "RUN_TOKEN_LIMIT_REACHED"
+        ? "已达到本轮 Token 软上限，未启动后续步骤。可缩小需求范围后在新话题续办。"
+        : run.error, cancelled ? "cancelled" : "bad");
     const footer = append(turn, "div", undefined, "line actions");
     if (run.status !== "SUCCEEDED") {
         const withdrawn = cancelled && run.collaboration?.exitReason !== "USER_TERMINATED";
@@ -225,8 +227,12 @@ function renderRun(run, open) {
             append(footer, "small", "原评审方式已停用，请新建话题并选择其他方式");
         }
     }
-    let stats = "本轮 " + num(run.usage.total) + " token";
-    if (run.steps.some(s => s.status !== "SUCCEEDED")) stats += " · 仅含已记录用量";
+    let stats = "本轮已记录 " + num(run.usage.total) + " token";
+    if (run.unconfirmedSteps) stats += " · " + run.unconfirmedSteps + " 步用量未确认";
+    if (run.runTokenLimit) {
+        stats += " · 软上限 " + num(run.runTokenLimit);
+        if (run.usage.total > run.runTokenLimit) stats += "（已超出 " + num(run.usage.total - run.runTokenLimit) + "）";
+    }
     if (run.finishedAt) stats += " · " + ((Date.parse(run.finishedAt) - Date.parse(run.createdAt))/1000).toFixed(1) + " 秒";
     append(footer, "small", stats);
     if (run.discussion && run.status === "RUNNING" && !run.steps.some(s => s.turn.phase === "SUMMARY")) {
@@ -255,6 +261,9 @@ function renderRun(run, open) {
         const download = append(footer, "a", "下载本轮");
         directHub.file(download, base + "/report", "review-" + run.runId + ".md");
         download.download = "";
+        const usage = append(footer, "a", "下载用量");
+        directHub.file(usage, base + "/usage", "usage-" + run.runId + ".json");
+        usage.download = "";
     }
     return turn;
 }
@@ -320,6 +329,8 @@ async function load() {
     const next = route === "new" ? "" : route || threads[0]?.threadId || "";
     if (next !== threadId) {
         $("prompt").value = "";
+        $("runTokenLimit").value = "";
+        updateBudgetHint();
         resetFiles();
         completed.clear();
         visible = pageSize;
@@ -469,6 +480,11 @@ $("composer").onsubmit = async event => {
         return error("原附件未带入，请重新选择文件或确认不带附件提交。");
     }
     const payload = {threadId:threadId || null, type:teamModes[mode] ? mode : "ASK", message};
+    if ($("runTokenLimit").value) {
+        const limit = Number($("runTokenLimit").value);
+        if (!Number.isSafeInteger(limit) || limit <= 0) return error("本轮 Token 软上限须为正整数，留空则使用 Hub 设置。");
+        payload.runTokenLimit = limit;
+    }
     if (payload.type === "ASK") payload.role = mode;
     const key = JSON.stringify(payload);
     if (pending?.key !== key) pending = {key, requestId:crypto.randomUUID()};
@@ -483,6 +499,7 @@ $("composer").onsubmit = async event => {
     error();
     sending = true;
     $("discardDraft").disabled = $("withoutFiles").disabled = true;
+    $("runTokenLimit").disabled = true;
     $("submit").textContent = files.length ? "解析中…" : "提交中…";
     $("submit").disabled = $("attach").disabled = $("mode").disabled = $("prompt").readOnly = true;
     try {
@@ -491,6 +508,8 @@ $("composer").onsubmit = async event => {
         resumeDraft = null;
         resetFiles();
         $("prompt").value = "";
+        $("runTokenLimit").value = "";
+        updateBudgetHint();
         history.replaceState(null, "", "#" + accepted.threadId);
         await load();
         $("prompt").focus();
@@ -499,6 +518,7 @@ $("composer").onsubmit = async event => {
     } finally {
         sending = false;
         $("discardDraft").disabled = $("withoutFiles").disabled = false;
+        $("runTokenLimit").disabled = false;
         updateMode();
         $("submit").disabled = $("attach").disabled = $("mode").disabled = $("prompt").readOnly = false;
     }
@@ -560,6 +580,9 @@ function renderDiscussion(parent, run) {
 async function init() {
     $("platformBack").hidden = !projectPath;
     config = await api("/project");
+    $("runTokenLimit").placeholder = config.runTokenLimit ? num(config.runTokenLimit) : "不限";
+    $("runTokenLimit").oninput = updateBudgetHint;
+    updateBudgetHint();
     $("hubSettings").hidden = !config.admin;
     $("project").textContent = config.projectId + " · " + config.environment;
     if (config.allowReview === false) $("mode").replaceChildren();
@@ -603,10 +626,16 @@ function renderMembers(bar, run) {
         const steps = run.steps.filter(s => s.role === role);
         const member = append(members, "div", undefined, role);
         append(member, "b", names[role]);
+        if (!steps.length) {
+            append(member, "small", active(run.status) ? "尚未执行" : "未执行");
+            continue;
+        }
         const speaking = steps.some(s => s.status === "RUNNING");
         const count = steps.filter(s => s.status === "SUCCEEDED").length;
+        const missing = steps.filter(s => !["FINAL", "NOT_SENT"].includes(s.usageState)).length;
         append(member, "small", (speaking ? "发言中" : count + " 次发言") + " · "
-            + num(steps.reduce((sum,s) => sum + s.usage.total, 0)) + " token");
+            + num(steps.reduce((sum,s) => sum + s.usage.total, 0)) + " token"
+            + (missing ? " · " + missing + " 步用量未确认" : ""));
     }
 }
 
@@ -722,7 +751,7 @@ async function withdrawRun(run, button) {
 // 续办只在当前页面保存一份可编辑草稿。不复用旧话题、附件或提交编号。
 function prepareDraft(run, mode) {
     if (sending) return;
-    const unsent = files.length || $("prompt").value.trim() || $("decisionAnswer").value.trim();
+    const unsent = files.length || $("prompt").value.trim() || $("decisionAnswer").value.trim() || $("runTokenLimit").value;
     const text = "在新话题中复制这条需求？原记录保留，附件需重新选择。只有再次发送才会提交。";
     if (!confirm(text + (unsent ? "\n当前未发送的输入将被清空。" : ""))) return;
     resumeDraft = {runId:run.runId, threadId:run.threadId, message:run.message, mode, attachments:run.attachments};
@@ -746,7 +775,18 @@ function discardDraft() {
     resumeDraft = null;
     resetFiles();
     $("prompt").value = "";
+    $("runTokenLimit").value = "";
+    updateBudgetHint();
     navigate();
 }
 
 $("discardDraft").onclick = discardDraft;
+
+function updateBudgetHint() {
+    const field = $("runTokenLimit");
+    const hint = $("budgetHint");
+    hint.hidden = !config.runTokenLimit && !field.value;
+    const ceiling = config.runTokenLimit ? "Hub 上限 " + num(config.runTokenLimit) + "，取较小值。" : "留空不限。";
+    hint.textContent = ceiling + "每步开始前检查，单步可能超额。下一轮恢复 Hub 设置。";
+    field.title = hint.textContent;
+}

@@ -205,3 +205,7 @@ article blockquote{color:var(--muted)}
 .actions .resume{color:var(--teal)}
 .actions .withdraw{color:#8a4517}
 .turn .cancelled{background:var(--wash);color:var(--muted);border-radius:8px;padding:8px 12px;font-size:14px;overflow-wrap:anywhere}
+.budget{display:flex;gap:8px;align-items:center;font-size:13px;color:var(--muted)}
+#runTokenLimit{width:110px;font:inherit;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:7px 8px}
+#budgetHint{display:block;font-size:12px;color:var(--teal);margin-top:6px}
+@media(max-width:760px){.budget{order:1;flex-basis:100%}#runTokenLimit{min-width:0;flex:1;font-size:16px;padding:4px 8px}}

@@ -12,6 +12,7 @@ import dev.sayhi.agent.api.RunDetail;
 import dev.sayhi.agent.api.RunStatus;
 import dev.sayhi.agent.api.RunType;
 import dev.sayhi.agent.api.SubmitRunRequest;
+import dev.sayhi.agent.api.UsageState;
 import dev.sayhi.agent.api.control.ApprovalDecision;
 import dev.sayhi.agent.api.control.ExecutionPolicy;
 import dev.sayhi.agent.api.control.HubAccess.Identity;
@@ -108,7 +109,11 @@ public class RunManager implements StepRecorder {
                 """, runId, thread, settings.projectId(), settings.environment(), request.requestId(), hash,
                 request.type().name(), request.role(), request.message(), status.name(), version.codeSha(), version.agentSha(),
                 policies.configHash(policy.models()), version.piVersion(), now);
-        policies.save(runId, policy);
+        long limit = settings.runTokenLimit();
+        if (request.runTokenLimit() != null && (limit == 0 || request.runTokenLimit() < limit)) {
+            limit = request.runTokenLimit();
+        }
+        policies.save(runId, policy, limit);
         if (trigger != null) {
             int changed = db.update("""
                     UPDATE hub_routine SET last_run=?,last_at=?,last_result='已受理'
@@ -213,6 +218,10 @@ public class RunManager implements StepRecorder {
 
     @Override
     public Optional<Session> startStep(RunDetail run, int step, String role, String prompt, DiscussionTurn turn) {
+        var status = db.queryForObject("SELECT status FROM agent_run WHERE run_id=? FOR UPDATE",
+                String.class, run.runId());
+        if (!"RUNNING".equals(status)) throw new IllegalStateException("任务已停止，不能开始新步骤");
+        if (limitReached(run)) throw new RunTokenLimitReached();
         // 与提前汇总共用同一行锁。仅在写入步骤的短事务中持锁，不跨越 Pi 调用。
         if (turn != null && turn.phase() == DiscussionTurn.Phase.REPLY) {
             boolean requested = db.queryForObject("SELECT summary_requested FROM agent_discussion WHERE run_id=? FOR UPDATE",
@@ -239,8 +248,9 @@ public class RunManager implements StepRecorder {
             session = sessions.getFirst();
         }
         db.update("""
-                INSERT INTO agent_step(run_id,step_no,role_name,session_id,status,prompt,started_at,previous_tokens,session_tokens)
-                VALUES (?,?,?,?,'RUNNING',?,?,?,?)
+                INSERT INTO agent_step(run_id,step_no,role_name,session_id,status,usage_state,prompt,
+                                       started_at,previous_tokens,session_tokens)
+                VALUES (?,?,?,?,'RUNNING','NOT_SENT',?,?,?,?)
                 """, run.runId(), step, role, session.id(), prompt, now, session.previousTokens(), session.previousTokens());
         if (turn != null) {
             db.update("INSERT INTO agent_discussion_turn(run_id,step_no,phase,reply_to) VALUES (?,?,?,?)",
@@ -254,13 +264,25 @@ public class RunManager implements StepRecorder {
         return Optional.of(session);
     }
 
+    // 使用本轮已经落库的增量，工作流持有的 RunDetail 可能早于上一次发言。
+    private boolean limitReached(RunDetail run) {
+        if (run.runTokenLimit() == 0) return false;
+        long used = db.queryForObject("""
+                SELECT COALESCE(SUM(input_tokens+output_tokens+cache_read+cache_write),0)
+                FROM agent_step WHERE run_id=?
+                """, Long.class, run.runId());
+        return used >= run.runTokenLimit();
+    }
+
     @Override
     public void finishStep(RunDetail run, int step, String sessionId, String answer, long sessionTokens,
                            DiscussionTurn.Question question) {
         long now = System.currentTimeMillis();
-        db.update("""
-                UPDATE agent_step SET status='SUCCEEDED',answer=?,finished_at=? WHERE run_id=? AND step_no=?
+        int changed = db.update("""
+                UPDATE agent_step SET status='SUCCEEDED',answer=?,finished_at=?
+                WHERE run_id=? AND step_no=? AND status='RUNNING' AND usage_state='FINAL'
                 """, answer, now, run.runId(), step);
+        if (changed != 1) throw new IllegalStateException("步骤已结束或缺少最终用量回执");
         // 同一问题只派发一次。发言和提问一起提交，失败或中断的工具调用不能唤起其他角色。
         if (question != null && run.steps().stream().noneMatch(s -> question.equals(s.turn().question()))) {
             db.update("UPDATE agent_discussion_turn SET ask_role=?,question=? WHERE run_id=? AND step_no=?",
@@ -291,6 +313,11 @@ public class RunManager implements StepRecorder {
             return;
         }
         boolean waiting = CollabEngine.hasOpenQuestion(state);
+        if (waiting && limitReached(run)) {
+            var result = CollabEngine.conclude(state, RunTokenLimitReached.CODE, null, now);
+            closeCollab(id, locked, result, RunStatus.INTERRUPTED, RunTokenLimitReached.CODE, now);
+            return;
+        }
         if (waiting && (run.collaboration().approvalRequired() || !CollabEngine.canResume(state))) {
             boolean approval = run.collaboration().approvalRequired();
             String code = approval ? "REQUIRES_NEW_APPROVAL" : "BUDGET_EXHAUSTED";
@@ -457,12 +484,14 @@ public class RunManager implements StepRecorder {
                 (SELECT session_id FROM agent_step WHERE run_id=? AND status='RUNNING')
                 """, now, id);
         db.update("""
-                UPDATE agent_step SET status=?,failure=?,finished_at=? WHERE run_id=? AND status='RUNNING'
+                UPDATE agent_step SET status=?,failure=?,finished_at=?,
+                    usage_state=CASE WHEN usage_state IN ('PENDING','PROVISIONAL') THEN 'INCOMPLETE' ELSE usage_state END
+                WHERE run_id=? AND status='RUNNING'
                 """, status.name(), reason, now, id);
         if (db.queryForObject("SELECT COUNT(*) FROM agent_collab WHERE run_id=?", Integer.class, id) == 0) return;
         var locked = lockCollab(id);
         String code = switch (reason == null ? "" : reason) {
-            case "BUDGET_EXHAUSTED", "NO_PROGRESS", "PARTIAL_FAILURE", "POLICY_CHANGED" -> reason;
+            case "BUDGET_EXHAUSTED", "NO_PROGRESS", "PARTIAL_FAILURE", "POLICY_CHANGED", RunTokenLimitReached.CODE -> reason;
             default -> status == RunStatus.INTERRUPTED ? "CRASH_INTERRUPTED"
                     : reason != null && reason.contains("超时") ? "STEP_TIMEOUT" : "PARTIAL_FAILURE";
         };
@@ -483,13 +512,18 @@ public class RunManager implements StepRecorder {
 
     @Override
     public void progress(String id, int step, Progress p) {
+        if (p.usageState() == UsageState.NOT_SENT) return;
         var usage = p.usage();
+        // 暂计是快照。最终差值直接覆盖暂计，迟到的进度或重复回执不能再改写它。
         db.update("""
                 UPDATE agent_step SET provider=?,model_name=?,model_calls=?,tool_calls=?,failed_tools=?,
-                    compactions=?,input_tokens=?,output_tokens=?,cache_read=?,cache_write=?,session_tokens=?
+                    compactions=?,input_tokens=?,output_tokens=?,cache_read=?,cache_write=?,session_tokens=?,usage_state=?
                 WHERE run_id=? AND step_no=? AND status='RUNNING'
+                  AND usage_state IN ('NOT_SENT','PENDING','PROVISIONAL')
+                  AND (usage_state<>'PROVISIONAL' OR ? IN ('PROVISIONAL','FINAL'))
                 """, p.provider(), p.model(), p.modelCalls(), p.tools(), p.failedTools(), p.compactions(),
-                usage.input(), usage.output(), usage.cacheRead(), usage.cacheWrite(), p.sessionTokens(), id, step);
+                usage.input(), usage.output(), usage.cacheRead(), usage.cacheWrite(), p.sessionTokens(),
+                p.usageState().name(), id, step, p.usageState().name());
     }
 
     public RunAccepted decide(String id, ApprovalDecision decision) {

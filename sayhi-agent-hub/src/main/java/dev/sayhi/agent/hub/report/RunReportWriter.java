@@ -45,9 +45,7 @@ public class RunReportWriter {
         Files.createDirectories(directory);
         var pretty = json.writerWithDefaultPrettyPrinter();
         Files.writeString(directory.resolve("run.json"), pretty.writeValueAsString(run));
-        Map<String, Object> usage = new LinkedHashMap<>(roleUsage(run));
-        usage.put("total", run.usage());
-        Files.writeString(directory.resolve("usage.json"), pretty.writeValueAsString(usage));
+        Files.writeString(directory.resolve("usage.json"), pretty.writeValueAsString(usage(run)));
         Files.writeString(directory.resolve("dialogue.md"), markdown(run));
         Files.writeString(directory.resolve("report.html"), html(run));
         if (run.collaboration() != null && (run.status() == RunStatus.WAITING_USER || run.finishedAt() != null)) {
@@ -55,20 +53,34 @@ public class RunReportWriter {
         }
     }
 
+    /** 用量明细不含需求正文、发言或附件内容，文件和查询接口使用同一份结构。 */
+    public Map<String, Object> usage(RunDetail run) {
+        Map<String, Object> result = new LinkedHashMap<>(roleUsage(run));
+        result.put("total", run.usage());
+        var steps = run.steps().stream().map(step -> Map.of("stepNo", step.stepNo(), "role", step.role(),
+                "status", step.status(), "usageState", step.usageState(), "usage", step.usage())).toList();
+        result.put("metering", Map.of("runId", run.runId(), "status", run.status(), "runTokenLimit", run.runTokenLimit(),
+                "unconfirmedSteps", run.getUnconfirmedSteps(), "steps", steps));
+        return result;
+    }
+
     /** 整段对话仅保留用户可见的内容，避免重复导出每轮交接给模型的历史。 */
     public String conversation(List<RunDetail> runs) {
         var text = new StringBuilder("# SayHi AI · 话题对话\n\n");
         long tokens = 0;
+        long unconfirmed = 0;
         int turn = 0;
         for (var run : runs) {
             tokens += run.usage().getTotal();
+            unconfirmed += run.getUnconfirmedSteps();
             text.append("## 第 ").append(++turn).append(" 轮 · ").append(run.createdAt()).append("\n\n")
                     .append("### 我\n\n").append(block(run.message()));
             for (var file : run.attachments()) {
                 text.append(block("附件 " + file.name() + " · " + file.characters() + " 字符"));
             }
             for (var step : run.steps()) {
-                text.append("### ").append(speaker(step)).append(" · ").append(step.usage().getTotal()).append(" token\n\n");
+                text.append("### ").append(speaker(step)).append(" · ").append(step.usage().getTotal())
+                        .append(" token · ").append(step.getUsageLabel()).append("\n\n");
                 if (step.answer() != null) text.append(block(step.answer()));
                 appendQuestion(text, step);
                 appendDecision(text, run, step);
@@ -76,9 +88,23 @@ public class RunReportWriter {
             appendPending(text, run);
             appendTasks(text, run);
             if (run.error() != null) text.append(block(run.error()));
-            text.append(run.status()).append(" · 本轮 ").append(run.usage().getTotal()).append(" token\n\n");
+            text.append(run.status()).append(" · ").append(usageLine(run)).append("\n\n");
         }
-        return text.append("共 ").append(turn).append(" 轮，累计 ").append(tokens).append(" token。\n").toString();
+        return text.append("共 ").append(turn).append(" 轮，已记录 ").append(tokens).append(" token，")
+                .append(unconfirmed).append(" 步用量未确认。\n").toString();
+    }
+
+    private String usageLine(RunDetail run) {
+        long total = run.usage().getTotal();
+        long limit = run.runTokenLimit();
+        String text = "本轮已记录 " + total + " token，含缓存读写";
+        if (run.getUnconfirmedSteps() > 0) text += "，" + run.getUnconfirmedSteps() + " 步用量未确认";
+        if (limit > 0) {
+            text += "，软上限 " + limit;
+            if (total > limit) text += "（单步执行后超出 " + (total - limit) + "）";
+            else if (total == limit) text += "（已达到）";
+        }
+        return text;
     }
 
     public String markdown(RunDetail run) {
@@ -94,26 +120,25 @@ public class RunReportWriter {
             }
         }
         if (run.error() != null) text.append(block(run.error()));
-        if (run.steps().stream().anyMatch(s -> s.status() != RunStatus.SUCCEEDED)) {
-            text.append("未完成步骤的用量为暂计值，仅包括已经落盘的数据。\n\n");
-        }
         text.append("## 本次用量\n\n")
-                .append("| 角色 | 模型轮次 | 工具次数 | 输入 | 输出 | 缓存读 | 缓存写 | 合计 |\n")
-                .append("|---|---:|---:|---:|---:|---:|---:|---:|\n");
+                .append("| 角色 | 模型轮次 | 工具次数 | 输入 | 输出 | 缓存读 | 缓存写 | 已记录 | 未确认步数 |\n")
+                .append("|---|---:|---:|---:|---:|---:|---:|---:|---:|\n");
         roleUsage(run).forEach((role, total) -> {
             var u = total.usage();
-            text.append("| %s | %d | %d | %d | %d | %d | %d | %d |\n".formatted(role, total.modelCalls(),
-                    total.toolCalls(), u.input(), u.output(), u.cacheRead(), u.cacheWrite(), u.getTotal()));
+            text.append("| %s | %d | %d | %d | %d | %d | %d | %d | %d |\n".formatted(role, total.modelCalls(),
+                    total.toolCalls(), u.input(), u.output(), u.cacheRead(), u.cacheWrite(), u.getTotal(),
+                    total.unconfirmedSteps()));
         });
-        text.append("\n本次任务共 ").append(run.usage().getTotal()).append(" token，已计入缓存读取与写入。\n\n");
+        text.append("\n").append(usageLine(run)).append("。\n\n");
         appendPending(text, run);
         appendTasks(text, run);
         for (var step : run.steps()) {
             text.append("## ").append(speaker(step)).append(" · ")
                     .append(step.status()).append("\n\n会话 `").append(step.sessionId()).append("`　")
                     .append(step.provider()).append("/").append(step.model()).append("\n\n")
-                    .append("累计用量从 ").append(step.previousTokens()).append(" 到 ")
-                    .append(step.sessionTokens()).append(" token。\n\n### 实际发送的消息\n\n").append(block(step.prompt()));
+                    .append("本步 ").append(step.usage().getTotal()).append(" token · ").append(step.getUsageLabel())
+                    .append("，会话累计从 ").append(step.previousTokens()).append(" 到 ")
+                    .append(step.sessionTokens()).append(" token。\n\n### 本步请求内容\n\n").append(block(step.prompt()));
             if (step.answer() != null) text.append("### 公开发言\n\n").append(block(step.answer()));
             appendQuestion(text, step);
             appendDecision(text, run, step);
@@ -169,16 +194,18 @@ public class RunReportWriter {
         }
     }
 
-    private record RoleUsage(TokenUsage usage, int modelCalls, int toolCalls, long previousTokens, long sessionTokens) {}
+    private record RoleUsage(TokenUsage usage, int modelCalls, int toolCalls, long previousTokens, long sessionTokens,
+                             int unconfirmedSteps) {}
 
     private Map<String, RoleUsage> roleUsage(RunDetail run) {
         var totals = new LinkedHashMap<String, RoleUsage>();
         for (var step : run.steps()) {
-            var next = new RoleUsage(step.usage(), step.modelCalls(), step.toolCalls(), step.previousTokens(), step.sessionTokens());
+            var next = new RoleUsage(step.usage(), step.modelCalls(), step.toolCalls(), step.previousTokens(),
+                    step.sessionTokens(), step.usageState().confirmed() ? 0 : 1);
             // 同一角色可能发言多次。消耗按步相加，会话累计值只取首尾。
             totals.merge(step.role(), next, (first, last) -> new RoleUsage(first.usage().plus(last.usage()),
                     first.modelCalls() + last.modelCalls(), first.toolCalls() + last.toolCalls(),
-                    first.previousTokens(), last.sessionTokens()));
+                    first.previousTokens(), last.sessionTokens(), first.unconfirmedSteps() + last.unconfirmedSteps()));
         }
         return totals;
     }

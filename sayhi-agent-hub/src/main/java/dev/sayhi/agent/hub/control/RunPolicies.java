@@ -80,10 +80,10 @@ public class RunPolicies {
         return ContentHash.sha256(info.configHash() + "|" + new TreeMap<>(models));
     }
 
-    public void save(String runId, ExecutionPolicy policy) {
+    public void save(String runId, ExecutionPolicy policy, long runTokenLimit) {
         try {
-            db.update("INSERT INTO agent_run_policy (run_id,submitted_by,models) VALUES (?,?,?)",
-                    runId, policy.actor(), json.writeValueAsString(policy.models()));
+            db.update("INSERT INTO agent_run_policy (run_id,submitted_by,models,run_token_limit) VALUES (?,?,?,?)",
+                    runId, policy.actor(), json.writeValueAsString(policy.models()), runTokenLimit);
         } catch (JsonProcessingException e) {
             throw new IllegalStateException("无法保存模型策略", e);
         }

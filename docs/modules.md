@@ -86,6 +86,7 @@ sayhi-agent-hub
 | POST | `/runs/titles` | 项目客户端批量查询任务标题，请求体为最多 200 个任务 ID 组成的 JSON 数组 |
 | POST | `/attachments/preview` | 表单传入单个 `file`，仅返回本机解析的纯文本 |
 | POST | `/runs` | 发起群聊评审、自主协作、顺序评审或单角色问答 |
+| GET | `/runs/{runId}/usage` | 下载[用量明细](collaboration.md#token-口径)，含角色汇总、四项增量、每步确认状态及实际软上限 |
 | POST | `/runs/{runId}/collab/questions/{questionId}/answer` | 对等待中的自主协作补答，传 `{"answer":"决定内容"}`，继续相同轮次 |
 | POST | `/runs/{runId}/collab/terminate` | 终止等待中的自主协作，传当前 `questionId`，保留历史用量 |
 | POST | `/runs/{runId}/cancel` | [撤回待审批或排队任务](collaboration.md#撤回与续办)，传 `expectedStatus`，协作轮另传 `expectedVersion` |

@@ -65,6 +65,8 @@ Hub 常驻期间，只有执行角色发言才启动 Pi 进程。默认安装从
 
 通过 `SAYHI_DISCUSSION_REPLY_LIMIT` 设置每场群聊的额外答疑次数，范围 1 至 12，默认 6。三人首轮和最后一次产品汇总单独计算。比如 `SAYHI_DISCUSSION_REPLY_LIMIT=3 ./start.command` 最多安排 7 次发言。已提交的任务沿用提交时的次数上限。
 
+`SAYHI_RUN_TOKEN_LIMIT=250000 ./start.command` 为每轮设置 250,000 Token 软上限。默认 0 关闭。按步骤检查，单步可以超额。提交时可设置更小的值，详见[每轮软上限](../docs/collaboration.md#每轮软上限)。
+
 配置入口是 [application.yml](../sayhi-agent-hub/src/main/resources/application.yml)。修改设置后重启服务。登录凭据留在 Pi 的用户目录。
 
 ## 本机记录
@@ -87,6 +89,13 @@ Hub 常驻期间，只有执行角色发言才启动 Pi 进程。默认安装从
 ## 可选的 MySQL 存储
 
 准备一个独立空库，设置 `SPRING_PROFILES_ACTIVE=mysql`，通过运行环境提供 `SAYHI_DB_URL`、`SAYHI_DB_USER` 和 `SAYHI_DB_PASSWORD`。参阅 [连接配置](../sayhi-agent-hub/src/main/resources/application-mysql.yml) 与 [建表脚本](../sayhi-agent-hub/src/main/resources/schema.sql)。
+
+已有 H2 和 MySQL 库升级前先停 Hub 并备份。启动时会检查并只补缺少的两列，历史数据不回填。使用无 `ALTER` 权限的账号时，请由数据库管理员事先对缺列的表执行相应语句。
+
+```sql
+ALTER TABLE agent_step ADD COLUMN usage_state VARCHAR(16);
+ALTER TABLE agent_run_policy ADD COLUMN run_token_limit BIGINT;
+```
 
 每个项目和环境只启动一个 Hub。数据库切换时，使用新的数据目录。会话和报告仍存储在文件系统中，已有历史不会自动迁移。
 

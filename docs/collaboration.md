@@ -104,4 +104,30 @@ git diff --no-index -- planning implementation
 
 ## Token 口径
 
+`steps[].usageState` 单独描述每个步骤的计量依据，任务是否成功看 `status`。例如模型没有给出有效答复，但已提供可核对的最终统计时，该步为 `FAILED` 和 `FINAL`。
+
+| 计量状态 | 含义 |
+| --- | --- |
+| `NOT_SENT` | 尚未尝试发送本步需求，未产生本步模型消耗 |
+| `PENDING` | 已进入发送阶段，尚未收到有效统计 |
+| `PROVISIONAL` | 已收到一项或多项有效的模型响应用量，属于暂计 |
+| `FINAL` | Pi 报告稳定结束后，会话的四项累计均有效且未回退，使用同会话执行前后的差值覆盖暂计 |
+| `INCOMPLETE` | 已尝试调用但失败或中断，未拿到最终统计，保留已记录用量 |
+| `UNKNOWN` | 历史记录没有计量来源，保留原始数字 |
+
+除 `FINAL` 与 `NOT_SENT` 外的步骤均计入 `unconfirmedSteps`。未确认时，即使显示 0，也不能据此推断模型没有消耗。下载 `GET /api/v1/runs/{runId}/usage` 查看各角色、`total` 和 `metering` 明细。平台按记录值估算，未确认条目单独标识。
+
 `runs/<runId>/usage.json` 按角色汇总当前轮次的增量。输入、输出、缓存读和缓存写相加为合计。多次发言会复用会话，不能把各步的累计会话值重复相加。Kun 的 `input_tokens` 已包含缓存命中，取 `total_tokens`；Claude Code 分开返回普通输入、输出、缓存读写；MiniMax Code 以 `totalTokens` 和 `usageIncomplete` 为准。发生中断时应保留已知用量，注明不完整。不同渠道的 Token 合计仅表示工具报告的用量，不等同于账单金额。
+
+### 每轮软上限
+
+在工作页填写本轮上限，或者在 JSON 请求或附件请求的 `request` 部分传 `runTokenLimit`。以下为指定上限的请求示例。
+
+```json
+{"requestId":"review-budget-01","type":"COLLAB","message":"评审任务状态流转并汇总改进建议","runTokenLimit":250000}
+```
+
+- `SAYHI_RUN_TOKEN_LIMIT` 设置 Hub 每轮的默认上限，0 表示不设限。请求中的上限须为正整数或整数字符串，留空时省略字段。两处都有设置时取较小值。Java 客户端可使用六参数 `SubmitRunRequest`，最后一项为 `Long`。
+- 提交时保存有效值，详情里 `runTokenLimit` 为 0 表示本轮不限。审批、等待及补答均不改变该值。相同 `requestId` 换上限会被视为不同内容。需要另开一轮时，请重新确认本轮设置。
+- ASK、REVIEW、DISCUSS 和 COLLAB 均在创建每个步骤前检查本轮的输入、输出和缓存读写合计。达到或超过上限时不再开始下一步，包含答疑和汇总。仍有后续步骤的任务进入 `INTERRUPTED`，原因为 `RUN_TOKEN_LIMIT_REACHED`，保留已完成内容并释放话题。
+- 已经开始的步骤可能包含多次模型与工具调用。若最后一步完成时超额，保留原完成状态。缺少有效最终统计的步骤会停止工作流，保留已记录值。每轮限制、平台项目累计额度、协作步数是三项独立限制。后续外部客户端的用量另计。
