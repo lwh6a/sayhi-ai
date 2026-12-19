@@ -175,6 +175,15 @@ client.submit(followUp, List.of(Path.of("examples/notes-prd.md")));
 
 [Java 客户端示例](examples/ReviewClient.java)展示了如何读取任务和会话。构建完成后运行 `./scripts/example.command <runId>` 查询已有任务。给成功的评审追加参数 `ask` 会向后端角色提交一次复核，使用模型额度。
 
+示例还支持两种只读查询。默认访问 `http://127.0.0.1:8098`，可通过 `SAYHI_AGENT_ENDPOINT` 指定 Hub 或托管项目地址。
+
+```bash
+./scripts/example.command tasks       # 最新 20 条项目任务
+./scripts/example.command usage       # 最近 24 小时的 Pi 用量
+# 指定北京时间范围，结束时刻不包含在内
+./scripts/example.command usage 2026-06-01T00:00:00+08:00 2026-06-02T00:00:00+08:00
+```
+
 ## 项目结构
 
 根目录聚合八个 Maven 模块，另有一份可以直接编辑的角色资料。只启动 [AgentHubApplication](sayhi-agent-hub/src/main/java/dev/sayhi/agent/hub/AgentHubApplication.java) 即可使用单项目工作页和 HTTP 接口。Worker、Tools、Bot 和 Web 都随 Hub 加载。集中管理时另启 [AgentPlatformApplication](sayhi-agent-platform/src/main/java/dev/sayhi/agent/platform/AgentPlatformApplication.java)。
