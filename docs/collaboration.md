@@ -93,6 +93,8 @@ node scripts/handoff.mjs "$RUN_ID" minimax
 2. Claude Code 接收原讨论、Kun 方案和指定的带行号源码，不开放工具权限。检查它提出的修订和未核实事项。
 3. MiniMax Code 在 `implementation/` 副本中编写代码，使用客户端的 `smart` 权限策略。副本用于隔离工作文件，权限边界以本机客户端为准。只对信任的材料执行此阶段。
 
+可选的 `SAYHI_HANDOFF_NOTE` 会把本次的额外要求写入该阶段输入。例如给 MiniMax Code 指明允许修改的文件，或给 Kun 限定本轮关注点。只放可发送给模型的内容。这是文本要求，操作系统权限仍由客户端与本机环境决定。
+
 数据保存在 `.local/self/handoff/<runId>/`。`history/` 放公开发言，`records/` 放阶段输入、模型与用量，已存在的阶段回执不会被新运行覆盖。可用以下命令查看差异，有差异时 `git diff --no-index` 返回 1 属正常行为。
 
 ```bash
@@ -126,6 +128,44 @@ node scripts/handoff-report.mjs "$RUN_ID" --dialogue
 umask 077
 node scripts/handoff-report.mjs "$RUN_ID" --dialogue > ".local/self/$RUN_ID-review.md"
 ```
+
+## 中断后恢复交接
+
+先运行上面的只读报告。脚本按项目根目录解析默认路径及相对的 `SAYHI_DATA_DIR`，同一数据根下每个 `runId` 同时只允许一个执行入口。锁不跨电脑或数据目录，也不约束手工打开的其他客户端。保留该轮目录，避免在同步副本同时执行。
+
+| 只读报告 | 如何处理 |
+| --- | --- |
+| 执行锁占用 | 先查原进程和它启动的客户端。执行时间长不表示进程已退出 |
+| 可人工回查 | 有线程和轮次引用，暂无 Kun 结果。原 `kun` 命令只读取已有轮次，不创建新线程 |
+| 须人工核对 | 调用可能已发出，当前不能推定成功或安全重试。保留所有文件，先检查原客户端 |
+| 正文缺失 | 核对前序、成功回执、尝试编号及输入摘要后，用 `--repair-history` 离线补缺 |
+| 历史记录 | 可以查看已配对的正文和用量。旧版 CLI 缺少退出码等凭据，不能据此补写或放行 |
+
+下列命令用于不同情形，不要按顺序全部执行。将 `claude` 换成要处理的阶段。
+
+```bash
+# 仅离线核对已有成功回执并补齐缺失的 history 文件。已有文件不覆盖
+node scripts/handoff.mjs "$RUN_ID" claude --repair-history
+
+# 已有 Kun 回执时，按原线程和轮次向本机 Kun 回查一次，保存核对结果
+node scripts/handoff.mjs "$RUN_ID" kun --recheck
+```
+
+`--recheck` 只调用本机 Kun 的查询接口。结果与旧回执、线程、轮次和正文一致时，可继续复核旧版设计。存在分歧时另存回查结果，保留旧回执和原文。报告不会自动执行回查。
+
+**手动解除占用**只用于异常退出。须先确认持锁进程和相关客户端都已停止，再从报告复制 `lockId`。脚本复核锁编号和原进程号，先留痕再解锁，不会清除尝试记录或触发任何收费请求。
+
+```bash
+node scripts/handoff.mjs "$RUN_ID" --unlock "$LOCK_ID"
+```
+
+**人工确认未发送**仅用于已从原客户端证实请求没有发出的情况。仍有疑问时不要运行。请确认尝试编号属于当前阶段，已有有效回执、Kun 轮次或交接正文时不能使用。缺少尝试编号的旧记录也不能这样放行。
+
+```bash
+node scripts/handoff.mjs "$RUN_ID" claude --resolve-unsent "$ATTEMPT_ID"
+```
+
+该操作把先前素材与人工确认记录保存在 `held/<attemptId>/`，不启动客户端。再次显式执行原阶段才会发出新请求。执行时在创建 Kun 线程、创建轮次及启动各 CLI 前分别记录凭据。CLI 返回后就地保存退出码、信号、所选结果字段和用量，不保存原始终端输出。网络或进程在返回回执前中断时，本机无法单独判断服务端是否计费。
 
 ## Token 口径
 

@@ -1,10 +1,9 @@
 // 本机只读交接报告：node scripts/handoff-report.mjs <runId> [--dialogue]
 // 只向 stdout 输出 Markdown。不启动子进程、不联网、不写文件、不读凭据，输入正文一律不读。
 import {lstatSync, readFileSync, realpathSync} from "node:fs";
-import {dirname, join, resolve} from "node:path";
-import {fileURLToPath} from "node:url";
+import {join} from "node:path";
+import {UUID, bodyOf, dataRoot, digest, sameAttempt, stages as definitions, succeeded, validText} from "./handoff-evidence.mjs";
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const REFUSED = Symbol("refused");
 const [id, ...args] = process.argv.slice(2);
 
@@ -18,13 +17,11 @@ if (!UUID.test(id ?? "") || args.some(a => a !== "--dialogue")) {
 }
 
 // 数据根按脚本位置解析，不依赖 cwd；根只解析一次，其下每一层都必须是普通目录或普通文件。
-const dataDir = process.env.SAYHI_DATA_DIR || join(dirname(fileURLToPath(import.meta.url)), "..", ".local/self");
 let root;
 try {
-    if (lstatSync(resolve(dataDir)).isSymbolicLink()) fail("拒绝使用指向其他位置的数据目录");
-    root = realpathSync(resolve(dataDir));
+    root = dataRoot();
 } catch {
-    fail("数据目录不可用，请确认 SAYHI_DATA_DIR 或脚本上级的 .local/self");
+    fail("数据目录不可用，请确认 SAYHI_DATA_DIR 或仓库内的 .local/self");
 }
 
 // 逐层 lstat：任何一层是符号链接、非常规文件或读取受限都拒读，路径不会越出数据根。
@@ -79,7 +76,6 @@ function num(value) {
     if (typeof value === "string" && /^\d+$/.test(value)) value = Number(value);
     return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
-const validText = v => typeof v === "string" && v.trim().length > 0;
 const bad = file => file.state === "bad" || file.state === "refused";
 const label = file => ({ok:"文件", missing:"未见", bad:"损坏", refused:"拒读"})[file.state];
 const damaged = () => ({state:"check", notes:["产物损坏或被拒读，不能据此判断是否已调用"]});
@@ -108,59 +104,76 @@ if (!Array.isArray(r.steps) || r.steps.some(step => !validText(step?.role))) {
 }
 const steps = r.steps;
 
-const kun = {input:input("02-kun-input.md"), thread:rec("kun-thread.json"), turn:rec("kun-turn.json"),
-    result:rec("02-kun.json"), hist:hist("02-Kun设计.md")};
-const claude = {input:input("03-claude-input.md"), result:rec("03-claude.json"), hist:hist("03-Claude-Code复核.md")};
-const minimax = {input:input("04-minimax-input.md"), result:rec("04-minimax.json"), hist:hist("04-MiniMax-Code实施.md")};
+function stageFiles(name) {
+    const {stem, history} = definitions[name];
+    return {
+        input:input(stem + "-input.md"), start:rec(stem + "-start.json"),
+        result:rec(stem + ".json"), hist:hist(history)
+    };
+}
+
+const lock = rec("handoff-lock.json");
+const kun = {...stageFiles("kun"), thread:rec("kun-thread.json"), turn:rec("kun-turn.json"),
+    turnStart:rec("02-kun-turn-start.json"), verified:rec("02-kun-verified.json")};
+const claude = stageFiles("claude");
+const minimax = stageFiles("minimax");
 const extra = {planning:present(base + "/planning"), work:present(base + "/implementation"),
     first:present(base + "/history/01-三方原始讨论.md"), review:present(base + "/history/03b-Claude-Code源码复核.md")};
 
 const kunRecord = obj(kun.result.value), claudeRecord = obj(claude.result.value), minimaxRecord = obj(minimax.result.value);
-const kunBody = Array.isArray(kunRecord.replies) && kunRecord.replies.every(s => typeof s === "string")
-    ? kunRecord.replies.join("\n\n") : "";
-const claudeBody = claudeRecord.result;
-const minimaxBody = minimaxRecord.output;
+const kunBody = bodyOf("kun", kunRecord);
+const claudeBody = bodyOf("claude", claudeRecord);
+const minimaxBody = bodyOf("minimax", minimaxRecord);
 const matched = (file, body) => file.state === "ok" && validText(body) && file.text === body;
 const kunMatched = matched(kun.hist, kunBody);
 const claudeMatched = matched(claude.hist, claudeBody);
 const minimaxMatched = matched(minimax.hist, minimaxBody);
 
-function kunState() {
-    if ([kun.thread, kun.turn, kun.result, kun.hist].some(bad) || kun.input === "拒读") return damaged();
+const check = note => ({state:"check", notes:[note]});
+function stateOf(name, files, matching) {
+    const result = files.result.value;
+    const start = files.start.value;
+    const isKun = name === "kun";
+    const refs = isKun ? [kun.thread, kun.turn, kun.turnStart, kun.verified] : [];
+    if ([files.start, files.result, files.hist, ...refs].some(bad) || files.input === "拒读") return damaged();
     const threadId = kun.thread.value?.id;
     const turnId = kun.turn.value?.id;
     const known = validText(threadId) && validText(turnId);
-    if (kun.result.state === "ok") {
-        const notes = [];
-        if (!known || threadId !== kunRecord.id || turnId !== kunRecord.turnId) notes.push("线程或轮次引用缺失或与回执不一致");
-        if (kunRecord.status !== "completed" || !kunMatched) notes.push("未完成或结果与设计正文无法核对");
-        if (kun.input !== "文件" || extra.planning !== "目录" || extra.first !== "文件") notes.push("讨论、输入或只读快照不完整");
-        return {state:notes.length ? "check" : "done", notes};
+    if (!result) {
+        if (start && lock.value?.runId === id && lock.value.pid === start.pid) {
+            return {state:"occupied", notes:["发起进程持有执行锁，需查看原进程进度"]};
+        }
+        if (isKun && known && files.hist.state === "missing" && files.input === "文件" && extra.planning === "目录") {
+            return {state:"recheck", notes:["已存线程和轮次，原命令只回查该轮次"]};
+        }
+        if (start || files.input !== "未见" || files.hist.state === "ok" || refs.some(f => f.value)
+                || (isKun && (extra.planning !== "未见" || extra.first !== "未见"))
+                || (name === "claude" && extra.review !== "未见")
+                || (name === "minimax" && extra.work !== "未见")) {
+            return check("尚无完整结果，须先核对客户端，不能推定未发送");
+        }
+        return {state:"none", notes:[]};
     }
-    if (known && kun.hist.state === "missing" && kun.input === "文件" && extra.planning === "目录") {
-        return {state:"recheck", notes:["请在 Kun 核对原线程和轮次，勿重新创建"]};
+    if (files.input !== "文件" || extra.planning !== "目录" || extra.first !== "文件") {
+        return check("讨论、输入或只读快照不完整");
     }
-    if (kun.input !== "未见" || kun.thread.value || kun.turn.value || kun.hist.state === "ok"
-            || extra.planning !== "未见" || extra.first !== "未见") {
-        return {state:"check", notes:["仅有部分设计资料，无法确认调用结果"]};
+    if (name === "minimax" && extra.work !== "目录") return check("未找到实施副本");
+    if (isKun && (!known || threadId !== result.id || turnId !== result.turnId)) return check("线程或轮次引用不一致");
+    const verified = kun.verified.value;
+    const observed = isKun && !start && verified?.runId === id && verified.threadId === threadId
+        && verified.turnId === turnId && validText(kunBody) && verified.bodySha === digest(kunBody);
+    if (!observed && !start && !result.handoff && !result.execution) {
+        const status = {kun:"completed", claude:"success", minimax:"succeeded"}[name];
+        if (!matching || result.status !== status) return check("旧回执无法与成功正文配对");
+        return {state:"legacy", notes:["正文一致，缺少调用凭据，仅可查阅"]};
     }
-    return {state:"none", notes:[]};
-}
-
-function cliState(stage, success, matching, copyRequired) {
-    if (bad(stage.result) || bad(stage.hist) || stage.input === "拒读") return damaged();
-    if (stage.result.state === "ok") {
-        const notes = [];
-        if (stage.input !== "文件") notes.push("缺少输入记录");
-        if (!success) notes.push("回执未确认成功");
-        if (!matching) notes.push("回执与交接正文无法核对");
-        if (copyRequired && extra.work !== "目录") notes.push("未找到实施副本");
-        return {state:notes.length ? "check" : "done", notes};
-    }
-    if (stage.input !== "未见" || stage.hist.state === "ok" || (copyRequired && extra.work !== "未见")) {
-        return {state:"check", notes:["仅有部分文件，重新调用可能重复收费"]};
-    }
-    return {state:"none", notes:[]};
+    if (!succeeded(name, result)) return check("结果未确认成功，已保留可用回执");
+    if (!observed && !sameAttempt(id, name, result, start)) return check("发起凭据和结果不匹配");
+    if (isKun && !observed && (!sameAttempt(id, name, result, kun.turnStart.value)
+            || kun.turnStart.value.threadId !== threadId)) return check("轮次发起凭据与回执不匹配");
+    if (files.hist.state === "missing") return {state:"repair", notes:["可离线核对 --repair-history 条件"]};
+    if (!matching) return check("正文与结果不一致，拒绝覆盖");
+    return {state:"done", notes:[observed ? "已回查原轮次" : "正文与回执一致"]};
 }
 
 const ku = obj(kunRecord.usage), cu = obj(claudeRecord.usage), mu = obj(minimaxRecord.usage);
@@ -174,11 +187,17 @@ out.push("# SayHi AI 交接报告\n\n" + kv("运行概要", [["runId", str(r.run
     ["codeSha", str(r.codeSha)], ["agentSha", str(r.agentSha)]]));
 
 const stages = [
-    ["Kun 设计", kunState()],
-    ["Claude Code 复核", cliState(claude, claudeRecord.status === "success", claudeMatched, false)],
-    ["MiniMax Code 实施", cliState(minimax, minimaxRecord.status === "succeeded", minimaxMatched, true)]
+    ["Kun 设计", stateOf("kun", kun, kunMatched)],
+    ["Claude Code 复核", stateOf("claude", claude, claudeMatched)],
+    ["MiniMax Code 实施", stateOf("minimax", minimax, minimaxMatched)]
 ];
-const STATE = {none:"未见记录", recheck:"可人工回查", check:"须人工核对", done:"记录齐备（非验收）"};
+const STATE = {none:"未见记录", occupied:"执行锁占用", recheck:"可人工回查", check:"须人工核对", legacy:"历史记录",
+    repair:"正文缺失", done:"记录齐备（非验收）"};
+if (lock.state !== "missing") {
+    out.push("本轮有执行锁。请先确认原进程是否仍在运行，不能凭经过的时间解锁。"
+        + "\n\n" + kv("执行锁", [["lockId", str(lock.value?.lockId)], ["pid", num(lock.value?.pid)],
+            ["createdAt", str(lock.value?.createdAt)]]));
+}
 out.push("## 状态\n\n" + table(["阶段", "状态", "说明"],
     stages.map(([name, s]) => [name, STATE[s.state], s.notes.join("；") || "—"])));
 
@@ -187,11 +206,24 @@ if (r.status !== "SUCCEEDED" || !["DISCUSS", "COLLAB"].includes(r.type)
         || !["pm", "backend", "qa"].every(role => steps.some(s => s.role === role))) {
     checks.push("Pi 记录未满足三角色交接条件。");
 }
-if (stages.some(([, s], i) => i > 0 && s.state !== "none" && stages[i-1][1].state !== "done")) {
+if (stages.some(([, s], i) => i > 0 && s.state !== "none" && !["done","legacy"].includes(stages[i-1][1].state))) {
     checks.push("已有后续产物，前一阶段记录不全。请先核对原有客户端。");
 }
 if (minimaxRecord.usageIncomplete === true) checks.push("MiniMax Code 明确标记本次用量不完整。");
 if (checks.length) out.push(checks.map(text => "- " + text).join("\n"));
+
+const attempts = [["Kun 线程", kun.start], ["Kun 轮次", kun.turnStart], ["Claude Code", claude.start],
+    ["MiniMax Code", minimax.start]].filter(([, f]) => f.state !== "missing");
+if (attempts.length) {
+    out.push("## 发起记录\n\n" + table(["阶段", "尝试编号", "进程", "时间"],
+        attempts.map(([name, f]) => [name, cell(str(f.value?.attemptId)), cell(num(f.value?.pid)), cell(str(f.value?.createdAt))])));
+}
+const exits = [["Claude Code", claudeRecord], ["MiniMax Code", minimaxRecord]].filter(([, r]) => r.execution);
+if (exits.length) {
+    out.push("## 进程回执\n\n" + table(["客户端", "退出码", "信号", "系统错误", "is_error"],
+        exits.map(([name, r]) => [name, cell(num(r.execution.exitCode)), cell(str(r.execution.signal) || "—"),
+            cell(str(r.execution.errorCode) || "—"), name === "Claude Code" ? cell(str(r.isError)) : "—"])));
+}
 
 out.push("## 结果、正文与用量\n\n" + table(["渠道", "结果已保存", "正文与回执", "用量"], [
     ["Pi 内部讨论", "run.json 可读", "无配对回执，未核对",
@@ -252,7 +284,7 @@ out.push("## Claude Code 调用用量（仅合计 usage 四项）\n\n" + (claude
     ["usage.cache_read_input_tokens", num(cu.cache_read_input_tokens)], ["usage.cache_creation_input_tokens", num(cu.cache_creation_input_tokens)],
     ["usage 四项合计", claudeTotal],
     ["modelUsage 的 key（模型名）", Object.keys(obj(claudeRecord.modelUsage)).join("、") || null]])
-    + "\n\n未保存 is_error 与 CLI 退出码，调用是否完整不能由报告证明。" : "未见可用的 Claude Code 结果记录，用量未知。"));
+    : "未见可用的 Claude Code 结果记录，用量未知。"));
 
 const modelRows = Object.entries(obj(claudeRecord.modelUsage));
 if (modelRows.length) {
@@ -278,7 +310,7 @@ if (args.includes("--dialogue")) {
     }
     const bodies = [kunBody, claudeBody, minimaxBody];
     stages.forEach(([name, evidence], i) => {
-        const body = evidence.state === "done" ? block(bodies[i]) : "记录尚未核对完整，未展示正文。";
+        const body = ["done","legacy"].includes(evidence.state) ? block(bodies[i]) : "记录尚未核对完整，未展示正文。";
         parts.push("### " + name + "\n\n" + body);
     });
     out.push(parts.join("\n\n"));

@@ -1,0 +1,48 @@
+// 执行入口和只读报告共用相同的路径、身份和回执判定。此模块没有写入或客户端调用。
+import {createHash} from "node:crypto";
+import {lstatSync, realpathSync} from "node:fs";
+import {dirname, join, resolve} from "node:path";
+import {fileURLToPath} from "node:url";
+
+export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const stages = {
+    kun: {stem:"02-kun", history:"02-Kun设计.md"},
+    claude: {stem:"03-claude", history:"03-Claude-Code复核.md"},
+    minimax: {stem:"04-minimax", history:"04-MiniMax-Code实施.md"}
+};
+
+export function dataRoot() {
+    const project = join(dirname(fileURLToPath(import.meta.url)), "..");
+    const path = resolve(project, process.env.SAYHI_DATA_DIR || ".local/self");
+    if (!lstatSync(path).isDirectory()) throw new Error("数据根须为本机目录");
+    return realpathSync(path);
+}
+
+export const digest = text => createHash("sha256").update(text).digest("hex");
+export const validText = text => typeof text === "string" && text.trim().length > 0;
+
+export function bodyOf(stage, result) {
+    if (stage === "kun") {
+        const replies = result?.replies;
+        if (!Array.isArray(replies) || !replies.every(text => typeof text === "string")) return null;
+        return replies.join("\n\n");
+    }
+    return stage === "claude" ? result?.result : result?.output;
+}
+
+// 旧记录可以查看。执行和修复还需要新的调用凭据，不能根据已保存正文反推进程退出状态。
+export function succeeded(stage, result) {
+    if (!validText(bodyOf(stage, result))) return false;
+    if (stage === "kun") return result.status === "completed" && validText(result.id) && validText(result.turnId);
+    const exit = result.execution;
+    if (exit?.exitCode !== 0 || exit.signal !== null || exit.errorCode || !validText(result.sessionId)) return false;
+    if (stage === "claude") return result.status === "success" && result.isError === false;
+    return result.status === "succeeded" && validText(result.runId);
+}
+
+export function sameAttempt(id, stage, result, start) {
+    const ref = result?.handoff;
+    return start?.runId === id && start.stage === stage && UUID.test(start.attemptId)
+        && ref?.runId === id && ref.stage === stage && ref.attemptId === start.attemptId
+        && validText(start.inputSha) && ref.inputSha === start.inputSha;
+}

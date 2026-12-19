@@ -35,6 +35,8 @@ SayHi AI 用 Spring Boot 和 Pi 组织有源码依据的群聊评审。产品经
 
 在仓库根目录用 `node scripts/handoff-report.mjs "$RUN_ID"` [核对本机各阶段](docs/collaboration.md#只读交接报告)。命令只读已有文件，不会调用模型。需要查看公开发言时再加 `--dialogue`。
 
+同一轮交接有进程互斥和发起记录。超时后请先[核对回执并恢复](docs/collaboration.md#中断后恢复交接)，避免重复发送。收到有效成功回执但缺少交接正文时，可以离线补齐。
+
 ## 四种协作方式
 
 | 工作页 | API 类型 | 一次提交的执行过程 |

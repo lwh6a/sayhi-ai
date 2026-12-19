@@ -149,8 +149,8 @@ public class WorkspaceProvider {
     }
 
     private boolean reviewSource(String name) {
-        return List.of("AGENTS.md", "README.md", "pom.xml", "scripts/handoff.mjs", "scripts/handoff-report.mjs")
-                .contains(name)
+        return List.of("AGENTS.md", "README.md", "pom.xml", "scripts/handoff.mjs", "scripts/handoff-report.mjs",
+                "scripts/handoff-guard.mjs", "scripts/handoff-evidence.mjs").contains(name)
                 || name.matches("sayhi-agent-[a-z-]+/pom\\.xml")
                 || name.matches("sayhi-agent-[a-z-]+/src/main/java/dev/sayhi/agent/[a-zA-Z0-9_/]+\\.java")
                 || name.matches("sayhi-agent-(hub|platform)/src/main/resources/schema\\.sql")
