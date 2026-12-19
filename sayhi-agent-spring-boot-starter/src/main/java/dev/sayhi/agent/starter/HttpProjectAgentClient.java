@@ -9,8 +9,10 @@ import dev.sayhi.agent.api.RunStatus;
 import dev.sayhi.agent.api.SubmitRunRequest;
 import dev.sayhi.agent.api.ThreadDetail;
 import dev.sayhi.agent.api.ThreadSummary;
+import dev.sayhi.agent.api.UsageReport;
 import dev.sayhi.agent.api.control.HubAccess;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import org.springframework.core.ParameterizedTypeReference;
@@ -129,5 +131,13 @@ final class HttpProjectAgentClient implements ProjectAgentClient {
             if (cursor != null) uri.queryParam("cursor", cursor);
             return uri.build();
         }).retrieve().body(RunPage.class);
+    }
+
+    @Override
+    public UsageReport usage(boolean mine, Instant from, Instant to) {
+        return http().get().uri(uri -> uri.path("/api/v1/usage")
+                .queryParam("view", mine ? "mine" : "activity")
+                .queryParam("from", from.toEpochMilli()).queryParam("to", to.toEpochMilli())
+                .build()).retrieve().body(UsageReport.class);
     }
 }

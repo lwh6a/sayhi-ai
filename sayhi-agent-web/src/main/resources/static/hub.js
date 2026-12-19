@@ -30,7 +30,16 @@ async function api(path, data, method = "GET") {
             options.body = JSON.stringify(data);
         }
     }
+    const response = await hubResponse(path, options);
+    if (response.status === 204) return;
+    if (response.headers.get("Content-Type")?.startsWith("text/plain")) return response.text();
+    return response.json();
+}
+
+// 需要保留原始下载内容时也经过同一条 Hub 直连和错误处理路径。
+async function hubResponse(path, options) {
     const response = await directHub.request(baseUrl + path, options);
+    if (response.ok) return response;
     if (response.status === 401 && projectPath) {
         location.replace("/");
         throw new Error("请重新登录管理平台");
@@ -39,16 +48,11 @@ async function api(path, data, method = "GET") {
     if (response.status === 403 && !response.headers.get("Content-Type")?.includes("json")) {
         throw new Error("当前身份无权访问该项目");
     }
-    if (response.status === 204) return;
     if (response.status === 413) throw new Error("文件过大，单个文件不超过 10 MB，合计不超过 20 MB");
-    if (response.ok && response.headers.get("Content-Type")?.startsWith("text/plain")) return response.text();
     const result = await response.json();
-    if (!response.ok) {
-        const failure = new Error(result.detail || result.message || "请求失败，请检查 Hub");
-        failure.status = response.status;
-        throw failure;
-    }
-    return result;
+    const failure = new Error(result.detail || result.message || "请求失败，请检查 Hub");
+    failure.status = response.status;
+    throw failure;
 }
 
 function error(message = "") {
@@ -597,7 +601,7 @@ async function init() {
     $("runTokenLimit").oninput = updateBudgetHint;
     updateBudgetHint();
     $("hubSettings").hidden = !config.admin;
-    $("projectTasks").disabled = false;
+    $("projectTasks").disabled = $("projectUsage").disabled = false;
     $("project").textContent = config.projectId + " · " + config.environment;
     if (config.allowReview === false) $("mode").replaceChildren();
     if (config.askMode !== "DISABLED") {

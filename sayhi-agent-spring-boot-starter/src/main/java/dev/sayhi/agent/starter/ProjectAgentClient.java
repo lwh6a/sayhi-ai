@@ -8,7 +8,9 @@ import dev.sayhi.agent.api.RunStatus;
 import dev.sayhi.agent.api.SubmitRunRequest;
 import dev.sayhi.agent.api.ThreadDetail;
 import dev.sayhi.agent.api.ThreadSummary;
+import dev.sayhi.agent.api.UsageReport;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.List;
 
 public interface ProjectAgentClient {
@@ -39,4 +41,7 @@ public interface ProjectAgentClient {
 
     /** 只读项目任务。mine 按提交人筛选。status 传 null 查询六类状态，首页 cursor 传 null。 */
     RunPage runs(boolean mine, RunStatus status, String cursor, int limit);
+
+    /** 按 Pi 步骤开始时间汇总用量。包含起点，不含终点，最多 31 天。 */
+    UsageReport usage(boolean mine, Instant from, Instant to);
 }

@@ -85,6 +85,7 @@ sayhi-agent-hub
 | POST | `/events/{name}` | 本机事件系统使用独立密钥触发已启用的规则 |
 | POST | `/runs/titles` | 项目客户端批量查询任务标题，请求体为最多 200 个任务 ID 组成的 JSON 数组 |
 | GET | `/runs` | [跨话题查看项目任务](#项目任务与分页)，支持按提交来源和状态筛选 |
+| GET | `/usage` | [跨话题用量](#跨话题用量)，按步骤开始时间筛选项目内的 Pi 计量记录 |
 | POST | `/attachments/preview` | 表单传入单个 `file`，仅返回本机解析的纯文本 |
 | POST | `/runs` | 发起群聊评审、自主协作、顺序评审或单角色问答 |
 | GET | `/runs/{runId}/usage` | 下载[用量明细](collaboration.md#token-口径)，含角色汇总、四项增量、每步确认状态及实际软上限 |
@@ -143,6 +144,42 @@ if (page.nextCursor() != null) {
 ```
 
 工作页通过 `#<threadId>/<runId>` 在新标签页打开原轮。页面核对话题和轮次，找不到目标时不展示其他轮的操作区。点击「查看完整话题」可继续对话。提交来源只用于筛选，打开任务后仍按最新权限和状态判断能否补答、终止或撤回。审批由托管平台处理。
+
+## 跨话题用量
+
+`GET /api/v1/usage` 与项目任务共用项目授权和 `view=activity|mine`。默认查看当前项目和环境的所有来源。`mine` 只按服务端的提交身份筛选，不接受客户端指定账号。
+
+`from` 和 `to` 为必填的 Unix 时间戳，单位为毫秒。按步骤开始时间选择 `[from,to)`，开始时间必须早于结束时间，最多 31 天。页面按北京时间设置范围。跨越日期边界的步骤始终归入开始时段，已开始的步骤也会出现。进行中的结果可能变化，重新查询可更新快照。
+
+在独立 Hub 查询最近 24 小时，用本次响应保存 JSON。
+
+```bash
+TO_MS=$(($(date +%s) * 1000))
+FROM_MS=$((TO_MS - 86400000))
+curl -fsS "http://127.0.0.1:8098/api/v1/usage?from=$FROM_MS&to=$TO_MS&view=activity" -o pi-usage.json
+```
+
+Java 客户端使用 `java.time.Instant`。传 `true` 只统计当前身份提交的任务。
+
+```java
+Instant to = Instant.now();
+var usage = client.usage(false, to.minusSeconds(86400), to);
+long confirmed = usage.confirmed().getTotal();
+long pendingSteps = usage.unconfirmedSteps();
+```
+
+[UsageReport](../sayhi-agent-api/src/main/java/dev/sayhi/agent/api/UsageReport.java) 按角色、供应商、实际模型和[计量状态](collaboration.md#token-口径)聚合，使用步骤增量。它不累加会话累计值，也不根据当前配置推断历史模型。返回的是计量汇总，不含任务编号、提交账号、正文、附件或失败详情。
+
+| 字段 | 读取方法 |
+| --- | --- |
+| `from`、`to`、`view`、`generatedAt` | 查询范围、提交范围和生成时间。时间均以毫秒计 |
+| `steps`、`groups` | 总步数和分组列表。没有步骤时返回 0 和空数组 |
+| `finalSteps`、`confirmed` | 仅计 `FINAL`。有确认步骤且 `confirmed.total=0` 才表示确认量为零 |
+| `unconfirmedSteps`、`unconfirmed` | `PENDING`、`PROVISIONAL`、`INCOMPLETE`、`UNKNOWN` 的步数与已记录增量。历史状态为空归入 `UNKNOWN`，保留数值。即使合计为 0 也不表示没有消耗 |
+| `notSentSteps` | 确认未发送，只计步数 |
+| `groups[].tokens` | 记录值按 `input`、`output`、`cacheRead`、`cacheWrite` 和 `total` 返回。同一角色可以有多种模型或计量状态 |
+
+页面查询一次后保留原始响应，修改条件后须重新查询才能下载。跨话题汇总不能反查具体任务，单轮仍可通过 `GET /api/v1/runs/{runId}/usage` 获取步骤详情。平台的累计费用估算和本机外部客户端用量分别统计。
 
 ## 附件与只读范围
 

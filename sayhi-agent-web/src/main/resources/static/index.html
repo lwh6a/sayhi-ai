@@ -21,7 +21,10 @@
     <div id="project"></div>
     <a id="platformBack" href="/" hidden>← 返回管理平台</a>
     <button id="hubSettings" type="button" hidden>Hub 设置 · 记忆与任务</button>
-    <button id="projectTasks" type="button" aria-haspopup="dialog" disabled>项目任务</button>
+    <div class="projectViews">
+        <button id="projectTasks" type="button" aria-haspopup="dialog" disabled>项目任务</button>
+        <button id="projectUsage" type="button" aria-haspopup="dialog" disabled>Token 用量</button>
+    </div>
     <button id="new" class="primary">＋ 新建话题</button>
     <h2>历史话题</h2>
     <nav id="threads" aria-label="历史话题"></nav>
@@ -201,7 +204,42 @@
     <ul id="taskRows" aria-label="任务列表"></ul>
     <button type="button" id="moreTasks" hidden>加载更早的任务</button>
 </dialog>
+<dialog id="usageBoard" aria-labelledby="usageHeading">
+    <div class="line settingsHead">
+        <h2 id="usageHeading">Token 用量</h2>
+        <button type="button" id="closeUsage" autofocus>关闭</button>
+    </div>
+    <p id="usageScope"></p>
+    <form id="usageQuery">
+        <label>开始时间<input type="datetime-local" id="usageFrom" required></label>
+        <label>结束时间（不含）<input type="datetime-local" id="usageTo" required></label>
+        <label>提交范围<select id="usageView">
+            <option value="activity">项目全部来源</option>
+            <option value="mine" id="usageMine">本机提交</option>
+        </select></label>
+        <button class="primary" type="submit">查询</button>
+    </form>
+    <small>按步骤开始时间统计 · 北京时间 · 最长 31 天 · 仅含当前项目环境的 Pi 步骤</small>
+    <div class="line usageStatus">
+        <p id="usageFeedback" role="status"></p>
+        <a id="downloadUsage" hidden download>下载本次 JSON ↓</a>
+    </div>
+    <div id="usageResult" hidden>
+        <div id="usageFigures"></div>
+        <div class="usageTable" tabindex="0" role="region" aria-label="用量明细">
+            <table aria-label="按角色、实际模型和计量状态汇总">
+                <thead><tr>
+                    <th>角色 / 供应商与模型</th><th>计量状态</th><th>记录合计</th><th>步骤</th>
+                    <th>输入</th><th>输出</th><th>缓存读</th><th>缓存写</th>
+                </tr></thead>
+                <tbody id="usageRows"></tbody>
+            </table>
+        </div>
+        <small>未确认值保留已记录的数字。即使记录为 0，也无法据此确定没有消耗。未发送步骤单列，外部客户端用量另计。</small>
+    </div>
+</dialog>
 <script src="/settings.js" defer></script>
 <script src="/tasks.js" defer></script>
+<script src="/usage.js" defer></script>
 </body>
 </html>

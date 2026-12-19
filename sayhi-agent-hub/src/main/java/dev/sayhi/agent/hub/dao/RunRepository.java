@@ -17,6 +17,7 @@ import dev.sayhi.agent.api.StepResult;
 import dev.sayhi.agent.api.ThreadDetail;
 import dev.sayhi.agent.api.ThreadSummary;
 import dev.sayhi.agent.api.TokenUsage;
+import dev.sayhi.agent.api.UsageReport;
 import dev.sayhi.agent.api.UsageState;
 import dev.sayhi.agent.worker.ProjectProperties;
 import java.sql.ResultSet;
@@ -255,7 +256,7 @@ public class RunRepository {
                 WHERE r.project_id=:project AND r.environment=:environment
                   AND r.status IN (:statuses) %s
                 ORDER BY r.seq DESC LIMIT :size
-                """.formatted(mine ? "JOIN agent_run_policy p ON p.run_id=r.run_id AND p.submitted_by=:account" : "",
+                """.formatted(submitterJoin(mine),
                 cursor == null ? "" : "AND r.seq<:cursor");
         var rows = new NamedParameterJdbcTemplate(db).query(sql, params, (rs, n) -> new Row(
                 rs.getLong("seq"), new RunPage.Item(rs.getString("run_id"),
@@ -265,5 +266,52 @@ public class RunRepository {
         var page = more ? rows.subList(0, limit) : rows;
         return new RunPage(page.stream().map(Row::item).toList(),
                 more ? Long.toString(page.getLast().seq()) : null);
+    }
+
+    /** 按步骤开始时间汇总增量。空状态在分组前归为 UNKNOWN，保留旧记录的数值。 */
+    public UsageReport usage(long from, long to, boolean mine, String account) {
+        var params = Map.of("project", settings.projectId(), "environment", settings.environment(),
+                "from", from, "to", to, "account", account);
+        String sql = """
+                SELECT NULLIF(s.role_name,'') AS step_role, NULLIF(s.provider,'') AS step_provider,
+                       NULLIF(s.model_name,'') AS step_model, COALESCE(NULLIF(s.usage_state,''),'UNKNOWN') AS metering,
+                       COUNT(*),SUM(s.input_tokens),SUM(s.output_tokens),SUM(s.cache_read),SUM(s.cache_write)
+                FROM agent_step s JOIN agent_run r ON r.run_id=s.run_id
+                %s
+                WHERE r.project_id=:project AND r.environment=:environment
+                  AND s.started_at>=:from AND s.started_at<:to
+                GROUP BY step_role,step_provider,step_model,metering
+                ORDER BY step_role,step_provider,step_model,metering
+                """.formatted(submitterJoin(mine));
+        var groups = new NamedParameterJdbcTemplate(db).query(sql, params, (rs, n) ->
+                new UsageReport.Group(rs.getString(1), rs.getString(2), rs.getString(3),
+                        UsageState.valueOf(rs.getString(4)), rs.getLong(5),
+                        new TokenUsage(rs.getLong(6), rs.getLong(7), rs.getLong(8), rs.getLong(9))));
+        long steps = 0;
+        long finalSteps = 0;
+        long unconfirmedSteps = 0;
+        long notSentSteps = 0;
+        TokenUsage confirmed = TokenUsage.ZERO;
+        TokenUsage unconfirmed = TokenUsage.ZERO;
+        for (var group : groups) {
+            steps += group.steps();
+            switch (group.usageState()) {
+                case FINAL -> {
+                    finalSteps += group.steps();
+                    confirmed = confirmed.plus(group.tokens());
+                }
+                case NOT_SENT -> notSentSteps += group.steps();
+                default -> {
+                    unconfirmedSteps += group.steps();
+                    unconfirmed = unconfirmed.plus(group.tokens());
+                }
+            }
+        }
+        return new UsageReport(from, to, System.currentTimeMillis(), mine ? "mine" : "activity",
+                steps, finalSteps, unconfirmedSteps, notSentSteps, confirmed, unconfirmed, List.copyOf(groups));
+    }
+
+    private String submitterJoin(boolean mine) {
+        return mine ? "JOIN agent_run_policy p ON p.run_id=r.run_id AND p.submitted_by=:account" : "";
     }
 }

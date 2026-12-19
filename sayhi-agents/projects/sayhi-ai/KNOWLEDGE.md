@@ -7,3 +7,5 @@
 - COLLAB 的任务、答复、状态和事件位于 collaboration。控制台发起的协作与开发者在本机手动执行的 Kun、Claude Code、MiniMax Code 交接相互独立。
 - 任务状态与计量依据分开记录。StepResult.usageState 表示用量来源，runTokenLimit 在同一轮内固定，发起新步骤前核对已记录值。
 - scripts/handoff.mjs 在开发者本机发起各阶段。scripts/handoff-report.mjs 只读核对已有记录。评审快照只含脚本源码，无法从文件缺失推定客户端没有执行。
+- RunPage 按提交序号分页列出当前项目环境的六类任务。mine 只筛选提交来源，独立模式共用 local 身份。任务详情按 threadId 和 runId 定位。
+- UsageReport 按步骤开始时间汇总本项目 Pi 用量。仅 FINAL 计入最终确认，未发送只计步数，历史来源未知与暂计值单列。管理平台估价和外部交接用量不进入这份报告。

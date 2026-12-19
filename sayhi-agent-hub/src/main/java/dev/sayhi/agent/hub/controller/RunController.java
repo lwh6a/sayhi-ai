@@ -10,6 +10,7 @@ import dev.sayhi.agent.api.RunType;
 import dev.sayhi.agent.api.SubmitRunRequest;
 import dev.sayhi.agent.api.ThreadDetail;
 import dev.sayhi.agent.api.ThreadSummary;
+import dev.sayhi.agent.api.UsageReport;
 import dev.sayhi.agent.hub.business.DocumentReader;
 import dev.sayhi.agent.hub.business.RunBusiness;
 import dev.sayhi.agent.hub.control.HubAuthority;
@@ -22,6 +23,8 @@ import dev.sayhi.agent.worker.workspace.WorkspaceProvider;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -241,15 +244,31 @@ public class RunController {
                         @RequestParam(required = false) Long cursor,
                         @RequestParam(defaultValue = "20") int limit) {
         var identity = authority.current();
-        if (!view.equals("activity") && !view.equals("mine")) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "view 只支持 activity 或 mine");
-        }
         if (status != null && !RunPage.STATUSES.contains(status)) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "该状态不在项目任务列表中");
         }
         if ((cursor != null && cursor <= 0) || limit < 1 || limit > 50) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "cursor 须为正整数，limit 须在 1 到 50 之间");
         }
-        return repository.listRuns(view.equals("mine"), identity.account(), status, cursor, limit);
+        return repository.listRuns(mine(view), identity.account(), status, cursor, limit);
+    }
+
+    @GetMapping("/usage")
+    public UsageReport usage(@RequestParam long from, @RequestParam long to,
+                             @RequestParam(defaultValue = "activity") String view) {
+        var identity = authority.current();
+        Duration span = Duration.between(Instant.ofEpochMilli(from), Instant.ofEpochMilli(to));
+        if (from >= to || span.compareTo(Duration.ofDays(31)) > 0) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "开始时间须早于结束时间，范围最多 31 天");
+        }
+        return repository.usage(from, to, mine(view), identity.account());
+    }
+
+    private boolean mine(String view) {
+        return switch (view) {
+            case "activity" -> false;
+            case "mine" -> true;
+            default -> throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "view 只支持 activity 或 mine");
+        };
     }
 }
