@@ -33,6 +33,8 @@ SayHi AI 用 Spring Boot 和 Pi 组织有源码依据的群聊评审。产品经
 
 需要从评审推进到开发时，可以再按 [本机交接指南](docs/collaboration.md) 依次使用 Kun、Claude Code 和 MiniMax Code。评审和实施分别授权，实施改动先落在独立副本。
 
+在仓库根目录用 `node scripts/handoff-report.mjs "$RUN_ID"` [核对本机各阶段](docs/collaboration.md#只读交接报告)。命令只读已有文件，不会调用模型。需要查看公开发言时再加 `--dialogue`。
+
 ## 四种协作方式
 
 | 工作页 | API 类型 | 一次提交的执行过程 |

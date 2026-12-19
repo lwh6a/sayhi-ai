@@ -7,3 +7,5 @@
 保持原有 API 和可读性，优先做最小且完整的改动。除非用户明确要求，不新增测试用例，不运行测试。使用 Maven 的 -DskipTests 编译主代码与测试源码。使用中文沟通。
 
 项目自评使用 `./start.command --self`。后续规划、设计和实施按 [本机交接指南](docs/collaboration.md) 依次调用 `node scripts/handoff.mjs <runId> kun`、`claude` 和 `minimax` 阶段。核对每个阶段的产物后再进入下一步。开发阶段审查副本差异，保留本地其他改动，将确认过的变更合入工作区。公开发言和用量留在 `.local/self/`，不把运行资料加入 Git。
+
+核对已有交接时使用 `node scripts/handoff-report.mjs <runId>`。缺少结果不代表客户端没有收到请求，不要为了查看记录而重新启动收费阶段。用户要查看发言时，加 `--dialogue` 并将材料保存在本机。

@@ -102,6 +102,31 @@ git diff --no-index -- planning implementation
 
 审查后把需要的改动合入工作区，在仓库根目录执行 `mvn -DskipTests clean package` 编译主代码与测试源码。脚本不自动合入、提交、推送或部署。不要公开包含需求和源码片段的本机记录。
 
+## 只读交接报告
+
+在本机打开终端，切换到项目根目录。把 `RUN_ID` 设为工作页发言详情里的「本轮」编号。Hub 停止后仍可查看已落盘的记录。使用其他数据目录时请指定相同的 `SAYHI_DATA_DIR`。
+
+```bash
+node scripts/handoff-report.mjs "$RUN_ID"
+node scripts/handoff-report.mjs "$RUN_ID" --dialogue
+```
+
+默认输出 Markdown，列出 Pi 步骤、各角色用量、外部客户端的原始统计项和交接状态。只有 `--dialogue` 会展开 Pi 公开发言和可以与回执核对的交接正文。用户原始消息、附件正文、步骤提示词、工具轨迹和原始交接输入不作为展示字段。发言本身仍可能引用代码或需求，请勿直接公开。需要查看完整话题时，请在 Hub 工作页下载整段对话。
+
+| 看到的情况 | 可采取的操作 |
+| --- | --- |
+| 没找到记录 | 核实数据目录和任务编号。缺少文件无法证明从未调用过模型 |
+| Kun 线程和轮次引用齐全，暂缺结果 | 在 Kun 里核对该轮。先确认原引用仍在，再从原线程回查 |
+| 只有已保存的输入、孤立副本、损坏的文件或不一致的正文 | 先核对对应客户端，不要直接重发。孤立的输入不能证明已经发送 |
+| 回执和交接正文一致 | 可以审阅该阶段产物。实施阶段仍需检查代码差异并编译 |
+
+只读命令不会联网、启动子进程、修复文件或直接发起下一阶段。要保存文件，可用 shell 重定向到 Git 忽略的本机目录。
+
+```bash
+umask 077
+node scripts/handoff-report.mjs "$RUN_ID" --dialogue > ".local/self/$RUN_ID-review.md"
+```
+
 ## Token 口径
 
 `steps[].usageState` 单独描述每个步骤的计量依据，任务是否成功看 `status`。例如模型没有给出有效答复，但已提供可核对的最终统计时，该步为 `FAILED` 和 `FINAL`。
