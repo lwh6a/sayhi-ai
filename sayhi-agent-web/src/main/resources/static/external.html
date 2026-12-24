@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>外部执行 · 时间线</title>
+<link rel="stylesheet" href="/external.css">
+</head>
+<body>
+<header class="top">
+  <div class="toolbar">
+    <h1>外部执行</h1>
+    <label class="pick"><span>项目</span><select id="project"></select></label>
+    <label class="pick"><span>任务</span><select id="run"></select></label>
+    <button id="refresh" type="button">刷新</button>
+    <a class="back" href="/">回主工作台</a>
+    <span id="status" class="status" role="status"></span>
+  </div>
+</header>
+<nav class="quick" aria-label="分区跳转">
+  <a href="#summary">当前</a>
+  <a href="#timeline">时间线</a>
+  <a href="#stages">用量</a>
+  <a href="#diff">差异</a>
+  <a href="#review">独立复核</a>
+  <a href="#approval">审批</a>
+  <a href="#files">文件</a>
+</nav>
+
+<main id="main">
+  <section class="card hero" id="summary" aria-label="当前任务">
+    <div class="body"></div>
+  </section>
+
+  <section class="card" id="timeline">
+    <h2>时间线 <span class="sub">最近在前</span></h2>
+    <div class="filters">
+      <label><span>类型</span><select id="typeFilter">
+        <option value="all">全部</option>
+        <option value="talk">对话</option>
+        <option value="tool">工具</option>
+        <option value="change">变更</option>
+        <option value="audit">审核</option>
+        <option value="usage">计量</option>
+      </select></label>
+      <label><span>阶段</span><select id="stageFilter">
+        <option value="all">全部</option>
+        <option value="design">设计</option>
+        <option value="develop">开发</option>
+        <option value="review">复核</option>
+        <option value="orchestrate">调度</option>
+      </select></label>
+      <label><span>Agent</span><select id="agentFilter">
+        <option value="all">全部</option>
+        <option value="codex">Codex</option>
+        <option value="claude">Claude Code</option>
+        <option value="mcode">MiniMax Code</option>
+        <option value="antigravity">Antigravity</option>
+      </select></label>
+      <span id="eventCount" class="status" role="status"></span>
+    </div>
+    <ol id="events" class="events"></ol>
+  </section>
+
+  <section class="card" id="stages"><h2>用量</h2><div class="body"></div></section>
+  <section class="card" id="diff"><h2>差异</h2><div class="body diff" id="diffBody"></div></section>
+  <section class="card" id="review"><h2>独立复核</h2><div class="body"></div></section>
+  <section class="card" id="approval"><h2>人工审批</h2><div class="body"></div></section>
+  <section class="card" id="files"><h2>文件与产物</h2><div class="body"></div></section>
+</main>
+
+<dialog id="confirm">
+  <form method="dialog" id="confirmForm">
+    <h3 id="confirmTitle">确认审批</h3>
+    <p id="confirmSummary" class="summary"></p>
+    <p class="warn">审批只记录外部意见，不合并、不推送、不发布，也不授予内部执行权。</p>
+    <p class="warn">提交只针对上面这一版摘要；期间若补丁或复核发生变化，弹窗会自动关闭并要求重新核对。</p>
+    <label class="field">意见（可选，500 字内）<textarea id="confirmNote" maxlength="500" rows="3"></textarea></label>
+    <label class="check"><input type="checkbox" id="confirmAck"> 我已核对上面的摘要与差异</label>
+    <p id="confirmError" class="error" role="alert"></p>
+    <div class="actions">
+      <button type="button" id="confirmCancel">取消</button>
+      <button type="button" id="confirmSubmit">提交</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="/external.js" defer></script>
+</body>
+</html>

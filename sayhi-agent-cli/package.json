@@ -1,0 +1,16 @@
+{
+  "name": "sayhi-agent-cli",
+  "version": "1.0.0",
+  "private": true,
+  "description": "外部多 Agent 执行时间线 CLI（与内部角色群聊/开发工单隔离）",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "bin": {
+    "sayhi-agent": "./cli.mts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit --target es2022 --module nodenext --allowImportingTsExtensions --strict --skipLibCheck *.mts"
+  }
+}
