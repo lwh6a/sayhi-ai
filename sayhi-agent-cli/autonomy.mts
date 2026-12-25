@@ -677,10 +677,10 @@ function artifactText(projectId: string, runId: string, manifest: Manifest, kind
   return text;
 }
 
-export function autonomyPrompt(manifest: Manifest, stage: string): string {
+export function autonomyPrompt(manifest: Manifest, stage: string, model = ''): string {
   const base = `公开需求：\n${manifest.brief}`;
   if (stage === 'design') {
-    return `${base}\n\n你负责设计交接。只读分析，禁止修改文件、执行命令或访问网络。输出可供另一新会话直接实施的完整设计，包含范围、文件建议、步骤与验收；不要写代码补丁。`;
+    return `${base}\n\n你负责设计交接。只基于上述公开需求直接分析并输出，禁止读取文件、修改文件、调用任何工具、执行命令或访问网络。输出可供另一新会话直接实施的完整设计，包含范围、文件建议、步骤与验收；不要写代码补丁。`;
   }
   if (stage === 'develop') {
     const design = artifactText(manifest.projectId, manifest.runId, manifest, 'design');
@@ -688,7 +688,14 @@ export function autonomyPrompt(manifest: Manifest, stage: string): string {
   }
   if (stage === 'review') {
     const summary = artifactText(manifest.projectId, manifest.runId, manifest, 'summary');
-    return `${base}\n\n上一开发阶段的真实完整输出：\n${summary || '（原工单未登记开发摘要；请只依据下列全量补丁独立复核。）'}\n\n你是全新会话的只读复核者，与实现者不同模型。检查完整补丁的正确性、安全性与需求覆盖，不修改任何文件。`;
+    const developModel = manifest.stages.develop?.model ?? '';
+    const identity =
+      model && developModel && model === developModel
+        ? '你是全新独立会话的只读复核者（同模型不同独立会话，无开发上下文）。'
+        : developModel
+          ? '你是全新独立会话的只读复核者，与实现者不同模型。'
+          : '你是全新独立会话的只读复核者（无开发上下文）。';
+    return `${base}\n\n上一开发阶段的真实完整输出：\n${summary || '（原工单未登记开发摘要；请只依据下列全量补丁独立复核。）'}\n\n${identity}禁止调用任何工具、读取文件、修改文件、执行命令或访问网络；请严格检查完整补丁的正确性、安全性与需求覆盖，保持同等独立复核门槛。`;
   }
   throw new Error('未知自主调度阶段');
 }

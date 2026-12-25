@@ -2731,7 +2731,7 @@
         badge: decisionText(sit.decided),
         actor: '人工审批',
         avatar: '审',
-        headline: '你已' + decisionText(sit.decided) + '当前补丁',
+        headline: '你' + decisionText(sit.decided) + '当前补丁',
         detail: sit.decided.note ? '审批意见：' + sit.decided.note : '已记录针对当前补丁摘要的外部决定。',
         targetUrl: '',
         time: sit.decided.createdAt || ''

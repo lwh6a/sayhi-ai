@@ -33,6 +33,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -48,8 +49,12 @@ public class ExternalAutonomyService {
   private static final Pattern UUID_RE =
       Pattern.compile("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$");
   private static final String QUOTA_5H = "QUOTA_5H";
-  private static final String DEVELOP_FALLBACK_MODEL = "gemini-4-neon-high";
+  private static final String NEON_MODEL = "gemini-4-neon-high";
+  private static final String DEVELOP_FALLBACK_MODEL = NEON_MODEL;
   private static final String REVIEW_FALLBACK_MODEL = "claude-opus-5-5-high";
+  private static final String REVIEW_NEON_FALLBACK_MODEL = NEON_MODEL;
+  private static final String ROUTE_FALLBACK = "fallback";
+  private static final String ROUTE_FALLBACK_NEON = "fallback-neon";
   private static final Duration MAX_QUOTA_5H_WINDOW = Duration.ofHours(5).plusMinutes(5);
   private static final Pattern QUOTA_5H_BODY =
       Pattern.compile(
@@ -73,8 +78,47 @@ public class ExternalAutonomyService {
   private final String reviewModel;
   private final long timeoutMs;
   private final boolean splitReview;
+  private final boolean neonOnly;
   private final Map<String, Context> contexts = new HashMap<>();
 
+  public ExternalAutonomyService(
+      ObjectMapper mapper,
+      ExternalHubService hubService,
+      String mode,
+      String dir,
+      boolean enabled,
+      String allowedProject,
+      String nodeBin,
+      String cliBin,
+      String gitBin,
+      String claudeBin,
+      String agyBin,
+      String designModel,
+      String developModel,
+      String reviewModel,
+      long timeoutMs,
+      boolean splitReview) {
+    this(
+        mapper,
+        hubService,
+        mode,
+        dir,
+        enabled,
+        allowedProject,
+        nodeBin,
+        cliBin,
+        gitBin,
+        claudeBin,
+        agyBin,
+        designModel,
+        developModel,
+        reviewModel,
+        timeoutMs,
+        splitReview,
+        false);
+  }
+
+  @Autowired
   public ExternalAutonomyService(
       ObjectMapper mapper,
       ExternalHubService hubService,
@@ -91,7 +135,8 @@ public class ExternalAutonomyService {
       @Value("${sayhi.hub.autonomy.develop-model:kimi-k3-1-pro-261024}") String developModel,
       @Value("${sayhi.hub.autonomy.review-model:glm-5-4-261123}") String reviewModel,
       @Value("${sayhi.hub.autonomy.timeout-ms:7200000}") long timeoutMs,
-      @Value("${sayhi.hub.autonomy.split-review:false}") boolean splitReview) {
+      @Value("${sayhi.hub.autonomy.split-review:false}") boolean splitReview,
+      @Value("${sayhi.hub.autonomy.neon-only:false}") boolean neonOnly) {
     this.mapper = mapper;
     this.hubService = hubService;
     this.allowedProject = allowedProject == null ? "" : allowedProject.trim();
@@ -105,6 +150,7 @@ public class ExternalAutonomyService {
     this.reviewModel = clean(reviewModel);
     this.timeoutMs = timeoutMs;
     this.splitReview = splitReview;
+    this.neonOnly = neonOnly;
     Path resolved = null;
     if ("standalone".equalsIgnoreCase(clean(mode)) && !clean(dir).isEmpty()) {
       try {
@@ -124,13 +170,24 @@ public class ExternalAutonomyService {
   private String configurationProblem() {
     if (!enabled || !hubService.isEnabled()) return "自主调度未明确启用或 standalone 数据目录不可用";
     if (!ID.matcher(allowedProject).matches()) return "未配置唯一的 sayhi.hub.autonomy.project-id";
-    if (!program(nodeBin) || !program(cliBin) || !program(gitBin) || !program(claudeBin) || !program(agyBin)) {
-      return "node、CLI、git、claude、agy 都必须配置为可读的绝对普通文件";
-    }
-    if (!"gemini-4-neon-high".equals(designModel)
-        || !"kimi-k3-1-pro-261024".equals(developModel)
-        || !"glm-5-4-261123".equals(reviewModel)) {
-      return "自主调度模型与固定渠道不一致";
+    if (neonOnly) {
+      if (!program(nodeBin) || !program(cliBin) || !program(gitBin) || !program(agyBin)) {
+        return "全 Neon 模式需要 node、CLI、git、agy 都配置为可读的绝对普通文件";
+      }
+      boolean validDevelop = NEON_MODEL.equals(developModel) || "kimi-k3-1-pro-261024".equals(developModel);
+      boolean validReview = NEON_MODEL.equals(reviewModel) || "glm-5-4-261123".equals(reviewModel);
+      if (!NEON_MODEL.equals(designModel) || !validDevelop || !validReview) {
+        return "自主调度模型与固定渠道不一致";
+      }
+    } else {
+      if (!program(nodeBin) || !program(cliBin) || !program(gitBin) || !program(claudeBin) || !program(agyBin)) {
+        return "node、CLI、git、claude、agy 都必须配置为可读的绝对普通文件";
+      }
+      if (!NEON_MODEL.equals(designModel)
+          || !"kimi-k3-1-pro-261024".equals(developModel)
+          || !"glm-5-4-261123".equals(reviewModel)) {
+        return "自主调度模型与固定渠道不一致";
+      }
     }
     if (timeoutMs < 0) return "timeout-ms 不能为负数";
     return "";
@@ -232,7 +289,10 @@ public class ExternalAutonomyService {
       context.state = state;
       state.put("lastRequestCreatedAt", requestCreatedAt);
       saveState(context);
-      event(projectId, runId, "design", "meta", "本机自主调度已接单", "等待 Hub 核实已完成阶段并交接；不会由页面或普通 run create 触发。", "");
+      event(projectId, runId, "design", "meta", "本机自主调度已接单",
+          "等待 Hub 核实已完成阶段并交接"
+              + (neonOnly ? "（全 Neon 路线：agy / " + NEON_MODEL + "）" : "")
+              + "；不会由页面或普通 run create 触发。", "");
     }
 
     String status = state.path("status").asText("queued");
@@ -328,12 +388,12 @@ public class ExternalAutonomyService {
     state.put("status", "queued");
     state.put("waitingOn", "hub");
     state.put("currentStage", "design");
-    state.put("route", "design=agy/gemini-4-neon-high;develop=claude/kimi-k3-1-pro-261024;review=claude/glm-5-4-261123");
     state.put("reasonCode", "");
     state.put("confirmRetry", false);
     state.putObject("launch");
     state.putObject("routes");
     state.putObject("fallbacks");
+    state.put("route", routeSummary(state));
     state.put("updatedAt", Instant.now().toString());
     return state;
   }
@@ -513,8 +573,10 @@ public class ExternalAutonomyService {
         if (!retryAllowed(context, develop)) return;
         if (!Files.isRegularFile(worktreeFile(context), LinkOption.NOFOLLOW_LINKS)) {
           start(context, new Action("prepare", "develop", "hub", "", ""), manifest);
+        } else if (neonOnly) {
+          start(context, new Action("develop", "develop", "agy", NEON_MODEL, UUID.randomUUID().toString()), manifest);
         } else {
-          boolean devFallback = "fallback".equals(state.path("routes").path("develop").asText(""));
+          boolean devFallback = ROUTE_FALLBACK.equals(state.path("routes").path("develop").asText(""));
           start(context, new Action("develop", "develop", devFallback ? "agy" : "claude",
               devFallback ? DEVELOP_FALLBACK_MODEL : developModel, UUID.randomUUID().toString()), manifest);
         }
@@ -547,9 +609,12 @@ public class ExternalAutonomyService {
       return;
     }
     if (!retryAllowed(context, review)) return;
-    boolean revFallback = resolveReviewFallback(context, manifest);
-    start(context, new Action("review", "review", revFallback ? "agy" : "claude",
-        revFallback ? REVIEW_FALLBACK_MODEL : reviewModel, UUID.randomUUID().toString()), manifest);
+    if (neonOnly) {
+      start(context, new Action("review", "review", "agy", NEON_MODEL, UUID.randomUUID().toString()), manifest);
+      return;
+    }
+    ReviewTarget target = resolveReviewTarget(context, manifest, currentPatchSha);
+    start(context, new Action("review", "review", target.client(), target.model(), UUID.randomUUID().toString()), manifest);
   }
 
   private void ensurePauseMetadata(Context context) throws IOException {
@@ -632,13 +697,34 @@ public class ExternalAutonomyService {
     return latest;
   }
 
-  private static String routeSummary(JsonNode state) {
-    boolean devFb = "fallback".equals(state.path("routes").path("develop").asText(""));
-    boolean revFb = "fallback".equals(state.path("routes").path("review").asText(""));
-    return "design=agy/gemini-4-neon-high;develop="
-        + (devFb ? "agy/" + DEVELOP_FALLBACK_MODEL : "claude/kimi-k3-1-pro-261024")
-        + ";review="
-        + (revFb ? "agy/" + REVIEW_FALLBACK_MODEL : "claude/glm-5-4-261123");
+  private String routeSummary(JsonNode state) {
+    if (neonOnly) {
+      return "design=agy/" + NEON_MODEL
+          + ";develop=agy/" + NEON_MODEL
+          + ";review=agy/" + NEON_MODEL;
+    }
+    boolean devFb = ROUTE_FALLBACK.equals(state.path("routes").path("develop").asText(""));
+    String revRoute = state.path("routes").path("review").asText("");
+    String revPart = ROUTE_FALLBACK_NEON.equals(revRoute)
+        ? "agy/" + REVIEW_NEON_FALLBACK_MODEL
+        : ROUTE_FALLBACK.equals(revRoute)
+            ? "agy/" + REVIEW_FALLBACK_MODEL
+            : "claude/" + reviewModel;
+    return "design=agy/" + designModel
+        + ";develop=" + (devFb ? "agy/" + DEVELOP_FALLBACK_MODEL : "claude/" + developModel)
+        + ";review=" + revPart;
+  }
+
+  private void resetOpusReviewFallback(ObjectNode state) {
+    ensureObject(state, "fallbacks").put("reviewOpus", 0);
+    state.remove("reviewOpusFallbackPatchSha");
+    if (ROUTE_FALLBACK_NEON.equals(state.path("routes").path("review").asText(""))) {
+      if (state.path("fallbacks").path("review").asInt(0) > 0) {
+        ensureObject(state, "routes").put("review", ROUTE_FALLBACK);
+      } else {
+        ensureObject(state, "routes").remove("review");
+      }
+    }
   }
 
   private boolean resumeForNewPatchIfEligible(Context context, String requestCreatedAt, boolean fromAwaitingUser)
@@ -725,6 +811,8 @@ public class ExternalAutonomyService {
     state.remove("pauseId");
     state.remove("pausedAt");
     state.remove("pauseReason");
+    resetOpusReviewFallback(state);
+    state.put("route", routeSummary(state));
     saveState(context);
     event(context.projectId, context.runId, "review", "meta", "本机已提交新补丁待复核",
         "已核实本机按新补丁重置规则登记新补丁（摘要 " + shortSha(newPatchSha)
@@ -834,12 +922,22 @@ public class ExternalAutonomyService {
         && reviewView.blocking() == 0;
   }
 
-  private boolean resolveReviewFallback(Context context, JsonNode manifest) throws IOException {
+  private ReviewTarget resolveReviewTarget(Context context, JsonNode manifest, String currentPatchSha)
+      throws IOException {
     ObjectNode state = context.state;
     Instant now = Instant.now();
-    boolean revFallback = "fallback".equals(state.path("routes").path("review").asText(""));
+    String revRoute = state.path("routes").path("review").asText("");
     String fallbackSource = state.path("reviewFallbackSource").asText("");
-    if (revFallback) {
+    if (ROUTE_FALLBACK_NEON.equals(revRoute)) {
+      String opusPatchSha = state.path("reviewOpusFallbackPatchSha").asText("");
+      if (!currentPatchSha.isBlank() && !opusPatchSha.isBlank() && !currentPatchSha.equals(opusPatchSha)) {
+        resetOpusReviewFallback(state);
+        revRoute = state.path("routes").path("review").asText("");
+        state.put("route", routeSummary(state));
+        saveState(context);
+      }
+    }
+    if (ROUTE_FALLBACK.equals(revRoute)) {
       Instant resetAt = parseInstant(state.path("reviewQuotaResetAt").asText(""));
       boolean recovered = false;
       String recoverReason = "";
@@ -858,36 +956,42 @@ public class ExternalAutonomyService {
       if (recovered) {
         ensureObject(state, "routes").remove("review");
         ensureObject(state, "fallbacks").put("review", 0);
+        ensureObject(state, "fallbacks").put("reviewOpus", 0);
         state.remove("reviewQuotaResetAt");
         state.remove("reviewFallbackSource");
+        state.remove("reviewOpusFallbackPatchSha");
         state.put("route", routeSummary(state));
         if (QUOTA_5H.equals(state.path("reasonCode").asText(""))) {
           state.put("reasonCode", "");
         }
         saveState(context);
         event(context.projectId, context.runId, "review", "meta", "五小时限额已恢复：切回主复核路线", recoverReason, "");
-        revFallback = false;
+        revRoute = "";
       }
     }
-    if (!revFallback) {
-      QuotaEvidence devQuota = activeDevelopQuotaFallback(context, manifest, now);
-      if (devQuota != null) {
-        ensureObject(state, "fallbacks").put("review", 1);
-        ensureObject(state, "routes").put("review", "fallback");
-        state.put("reviewQuotaResetAt", devQuota.resetAt().toString());
-        state.put("reviewFallbackSource", "develop_quota_5h");
-        state.put("route", routeSummary(state));
-        state.put("reasonCode", QUOTA_5H);
-        saveState(context);
-        event(context.projectId, context.runId, "review", "meta", "同套餐五小时限额：直接切换独立复核",
-            "已核实本工单原生 Claude 开发 5h 限额失败（重置时刻 " + devQuota.rawResetText()
-                + "，尚未到期）且开发已由 agy / " + DEVELOP_FALLBACK_MODEL
-                + " 真实完成；不再调用受限 GLM，直接派给固定备用独立复核 agy / " + REVIEW_FALLBACK_MODEL + "。",
-            QUOTA_5H);
-        return true;
-      }
+    if (ROUTE_FALLBACK_NEON.equals(revRoute)) {
+      return new ReviewTarget("agy", REVIEW_NEON_FALLBACK_MODEL);
     }
-    return revFallback;
+    if (ROUTE_FALLBACK.equals(revRoute)) {
+      return new ReviewTarget("agy", REVIEW_FALLBACK_MODEL);
+    }
+    QuotaEvidence devQuota = activeDevelopQuotaFallback(context, manifest, now);
+    if (devQuota != null) {
+      ensureObject(state, "fallbacks").put("review", 1);
+      ensureObject(state, "routes").put("review", ROUTE_FALLBACK);
+      state.put("reviewQuotaResetAt", devQuota.resetAt().toString());
+      state.put("reviewFallbackSource", "develop_quota_5h");
+      state.put("route", routeSummary(state));
+      state.put("reasonCode", QUOTA_5H);
+      saveState(context);
+      event(context.projectId, context.runId, "review", "meta", "同套餐五小时限额：直接切换独立复核",
+          "已核实本工单原生 Claude 开发 5h 限额失败（重置时刻 " + devQuota.rawResetText()
+              + "，尚未到期）且开发已由 agy / " + DEVELOP_FALLBACK_MODEL
+              + " 真实完成；不再调用受限 GLM，直接派给固定备用独立复核 agy / " + REVIEW_FALLBACK_MODEL + "。",
+          QUOTA_5H);
+      return new ReviewTarget("agy", REVIEW_FALLBACK_MODEL);
+    }
+    return new ReviewTarget("claude", reviewModel);
   }
 
   private QuotaEvidence activeDevelopQuotaFallback(Context context, JsonNode manifest, Instant now) {
@@ -1013,6 +1117,86 @@ public class ExternalAutonomyService {
       return null;
     }
     return null;
+  }
+
+  private boolean hasTrustedAgyOpusQuota5hEvent(
+      Context context, String attemptId, JsonNode stage, String currentPatchSha) {
+    if (attemptId == null || attemptId.isBlank() || stage == null) return false;
+    if (!"agy".equals(stage.path("client").asText(""))
+        || !REVIEW_FALLBACK_MODEL.equals(stage.path("model").asText(""))
+        || !"result".equals(stage.path("terminal").asText(""))) {
+      return false;
+    }
+    JsonNode exitCode = stage.path("exitCode");
+    if (exitCode.isMissingNode() || exitCode.isNull() || !exitCode.isIntegralNumber() || exitCode.asInt(0) == 0) {
+      return false;
+    }
+    String sessionId = stage.path("sessionId").asText("");
+    if (!UUID_RE.matcher(sessionId).matches()) return false;
+    Path eventsDir = root.resolve("projects").resolve(context.projectId).resolve("runs").resolve(context.runId)
+        .resolve("events");
+    if (!Files.isDirectory(eventsDir, LinkOption.NOFOLLOW_LINKS)) return false;
+    String splitPrefix =
+        currentPatchSha != null && !currentPatchSha.isBlank()
+            ? "review-part|" + currentPatchSha + "|"
+            : "";
+    try (DirectoryStream<Path> files = Files.newDirectoryStream(eventsDir, "*.json")) {
+      for (Path file : files) {
+        JsonNode ev;
+        try {
+          ev = readJson(file, 256 * 1024);
+        } catch (IOException ignored) {
+          continue;
+        }
+        if (isNativeAgyOpusReviewQuotaEvent(
+            ev, context.projectId, context.runId, attemptId, sessionId, splitPrefix)) {
+          return true;
+        }
+      }
+    } catch (IOException ignored) {
+      return false;
+    }
+    return false;
+  }
+
+  private static boolean isNativeAgyOpusReviewQuotaEvent(
+      JsonNode ev,
+      String projectId,
+      String runId,
+      String attemptId,
+      String sessionId,
+      String splitPrefix) {
+    if (ev == null || !ev.isObject()) return false;
+    if (!"external".equals(ev.path("namespace").asText(""))) return false;
+    if (!projectId.equals(ev.path("projectId").asText(""))
+        || !runId.equals(ev.path("runId").asText(""))) {
+      return false;
+    }
+    if (!"terminal".equals(ev.path("type").asText(""))
+        || !"review".equals(ev.path("stage").asText(""))
+        || !"agy".equals(ev.path("agent").asText(""))
+        || !"live".equals(ev.path("provenance").asText(""))
+        || !"result".equals(ev.path("nativeId").asText(""))) {
+      return false;
+    }
+    if (!ev.path("nativeSession").isBoolean() || !ev.path("nativeSession").asBoolean(false)) {
+      return false;
+    }
+    if (!attemptId.equals(ev.path("attemptId").asText(""))
+        || !sessionId.equals(ev.path("sessionId").asText(""))
+        || !REVIEW_FALLBACK_MODEL.equals(ev.path("model").asText(""))
+        || !QUOTA_5H.equals(ev.path("reasonCode").asText(""))) {
+      return false;
+    }
+    String source = ev.path("source").asText("");
+    String dedupKey = ev.path("dedupKey").asText("");
+    if ("cli:agy".equals(source)) {
+      return ("live|" + attemptId + "|terminal").equals(dedupKey);
+    }
+    if (!splitPrefix.isEmpty() && source.startsWith(splitPrefix)) {
+      return dedupKey.startsWith("live|" + attemptId + "|part-") && dedupKey.endsWith("|terminal");
+    }
+    return false;
   }
 
   private static boolean isNativeClaudeTerminalEvent(JsonNode ev, String projectId, String runId) {
@@ -1303,14 +1487,18 @@ public class ExternalAutonomyService {
     }
 
     boolean quota = "failed".equals(stageStatus) && QUOTA_5H.equals(stage.path("reasonCode").asText());
-    boolean canFallback = ("develop".equals(action) || "review".equals(action))
+    String launchModel = launch.path("model").asText("");
+    String stageRoute = context.state.path("routes").path(stageName).asText("");
+    boolean canFallback = !neonOnly
+        && ("develop".equals(action) || "review".equals(action))
         && "claude".equals(launchClient)
         && context.state.path("fallbacks").path(stageName).asInt(0) == 0
-        && !"fallback".equals(context.state.path("routes").path(stageName).asText(""));
+        && !ROUTE_FALLBACK.equals(stageRoute)
+        && !ROUTE_FALLBACK_NEON.equals(stageRoute);
     if (quota && canFallback) {
       context.state.putObject("launch");
       ensureObject(context.state, "fallbacks").put(stageName, 1);
-      ensureObject(context.state, "routes").put(stageName, "fallback");
+      ensureObject(context.state, "routes").put(stageName, ROUTE_FALLBACK);
       if ("review".equals(action)) {
         Instant resetAt = findAttemptQuotaResetAt(context, stageName, expectedAttemptId, Instant.now());
         if (resetAt != null) {
@@ -1333,9 +1521,41 @@ public class ExternalAutonomyService {
       return;
     }
 
-    context.state.putObject("launch");
     JsonNode latestPatch = latestArtifact(manifest, "patch");
     String latestPatchSha = latestPatch == null ? "" : latestPatch.path("sha256").asText("");
+    boolean canOpusReviewFallback = !neonOnly
+        && "review".equals(action)
+        && "review".equals(stageName)
+        && "agy".equals(launchClient)
+        && REVIEW_FALLBACK_MODEL.equals(launchModel)
+        && REVIEW_FALLBACK_MODEL.equals(stage.path("model").asText(""))
+        && context.state.path("fallbacks").path("reviewOpus").asInt(0) == 0
+        && !ROUTE_FALLBACK_NEON.equals(stageRoute)
+        && !latestPatchSha.isBlank()
+        && !latestPatchSha.equals(context.state.path("reviewOpusFallbackPatchSha").asText(""))
+        && hasTrustedAgyOpusQuota5hEvent(context, expectedAttemptId, stage, latestPatchSha);
+    if (quota && canOpusReviewFallback) {
+      context.state.putObject("launch");
+      ensureObject(context.state, "fallbacks").put("reviewOpus", 1);
+      ensureObject(context.state, "routes").put("review", ROUTE_FALLBACK_NEON);
+      context.state.put("reviewOpusFallbackPatchSha", latestPatchSha);
+      context.state.put("lastPatchSha256", latestPatchSha);
+      context.state.put("route", routeSummary(context.state));
+      context.state.put("confirmRetry", false);
+      context.state.remove("retryStage");
+      context.state.put("reasonCode", QUOTA_5H);
+      saveState(context);
+      event(context.projectId, context.runId, stageName, "meta", "Opus 五小时限额：单次切换 Neon 复核",
+          "已核实本次 Antigravity 独立复核（" + REVIEW_FALLBACK_MODEL
+              + "）可信 5h 限额失败终态；保留原失败记录、会话与真实用量，不重跑设计或开发，同工单新会话切换一次到 agy / "
+              + REVIEW_NEON_FALLBACK_MODEL + "。",
+          QUOTA_5H);
+      start(context, new Action("review", "review", "agy", REVIEW_NEON_FALLBACK_MODEL, UUID.randomUUID().toString()),
+          manifest, true);
+      return;
+    }
+
+    context.state.putObject("launch");
     if ("review".equals(stageName)
         && ("agy".equals(launchClient) || "claude".equals(launchClient))
         && "failed".equals(stageStatus)
@@ -1465,6 +1685,7 @@ public class ExternalAutonomyService {
     context.state.put("status", "paused");
     context.state.put("waitingOn", "human-check");
     context.state.put("currentStage", stage);
+    context.state.put("route", routeSummary(context.state));
     context.state.put("pauseReason", reason);
     context.state.put("reasonCode", code);
     context.state.put("pauseId", UUID.randomUUID().toString());
@@ -1481,6 +1702,7 @@ public class ExternalAutonomyService {
     context.state.put("status", "awaiting_user");
     context.state.put("waitingOn", "user");
     context.state.put("currentStage", stage);
+    context.state.put("route", routeSummary(context.state));
     context.state.put("reasonCode", "WAITING_APPROVAL");
     context.state.put("confirmRetry", false);
     context.state.remove("retryStage");
@@ -1547,6 +1769,8 @@ public class ExternalAutonomyService {
   }
 
   private record Action(String action, String stage, String client, String model, String attemptId) {}
+
+  private record ReviewTarget(String client, String model) {}
 
   private record ParsedReset(Instant resetAt, String rawText) {}
 

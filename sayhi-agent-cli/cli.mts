@@ -935,13 +935,13 @@ async function cmdRunStart(args: Args): Promise<void> {
     if (!args.flags.has('confirm-retry') && hasImportedClientTerminal(projectId, runId, stage, manifest)) {
       fail(`阶段 ${stage} 已有外部导入的终态记录；确认重发请显式加 --confirm-retry`);
     }
+    const requestedModel = opt(args, 'model');
+    if (autonomous && !requestedModel) fail('自主调度必须显式使用本机配置模型');
     let prompt = autonomous
-      ? autonomyPrompt(manifest, stage)
+      ? autonomyPrompt(manifest, stage, requestedModel)
       : (await readInput(promptSpec, MAX_PROMPT_BYTES, '任务简报')).trim();
     if (!prompt) fail('任务简报为空');
     if (utf8Bytes(prompt) > MAX_PROMPT_BYTES) fail('自主调度交接提示超过上限，未启动模型');
-    const requestedModel = opt(args, 'model');
-    if (autonomous && !requestedModel) fail('自主调度必须显式使用本机配置模型');
     let splitPlan: ReviewSplitPlan | undefined;
     let claudeNativeReview = false;
     if (stage === 'review' && client === 'agy') {
@@ -2441,12 +2441,13 @@ async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
     lastOutcome = outcome;
     if (outcome.finalText) emitPublicReply(outcome.finalText);
     const result = nativeReviewResult(outcome, c.client, c.requestedModel, c.plan.patchSha, part, isFinal);
+    const quotaLabel = c.client === 'agy' ? 'Antigravity' : 'Claude';
     if (isFinal) {
       finalOutcome = outcome;
       finalResult = result;
       if (!result) {
         failure = outcome.quota5h
-          ? '最后一片触发 Claude 5h 限额，未登记审批回执，已立即停止'
+          ? `最后一片触发 ${quotaLabel} 5h 限额，未登记审批回执，已立即停止`
           : '最后一片未产生有效 FULL_PATCH 全量回执，未登记审批回执；核实后可显式 --confirm-retry 续验';
       } else if (!UUID_RE.test(st.attemptId)) {
         finalResult = undefined;
@@ -2469,7 +2470,7 @@ async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
     appendLiveSplitPart(c, part, outcome, independent && cleanPass, partReasonCode);
     if (!result) {
       failure = outcome.quota5h
-        ? `第 ${part.index}/${part.count} 片触发 Claude 5h 限额，已立即停止，后续片未发送`
+        ? `第 ${part.index}/${part.count} 片触发 ${quotaLabel} 5h 限额，已立即停止，后续片未发送`
         : `第 ${part.index}/${part.count} 片未成功或 COVERED 回显/严格协议校验失败，已立即停止，后续片未发送；不会自动重试`;
       break;
     }

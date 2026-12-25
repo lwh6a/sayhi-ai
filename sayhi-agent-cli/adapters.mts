@@ -22,7 +22,7 @@ export type Outcome = {
   denied: number;
   turns: number;
   strict: boolean;
-  /** 仅从 Claude 唯一可信失败终态的固定 5h 限额格式或显式供应商失败字段识别；普通正文与模糊 429 永远为 false。 */
+  /** 仅从 Claude 唯一可信失败终态或 Antigravity Opus 独立复核可信供应商 5h 限额失败终态识别；普通正文、工具与模糊 429 永远为 false。 */
   quota5h: boolean;
 };
 
@@ -85,8 +85,95 @@ export const AUTONOMOUS_DEVELOP_SETTINGS =
 const KIMI_DEVELOP_MODEL = 'kimi-k3-1-pro-261024';
 const KIMI_DEVELOP_ASSISTANT_ALIAS = 'kimi-k3.1-pro';
 const GLM_REVIEW_MODEL = 'glm-5-4-261123';
+const OPUS_REVIEW_MODEL = 'claude-opus-5-5-high';
 const CLAUDE_QUOTA_5H_RESULT_RE =
   /^API Error: Request rejected \(429\) \u00b7 You have exceeded the 5-hour usage quota\. It will reset at (\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?)(?: ?(Z|[+-]\d{2}:?\d{2}))(?: [A-Za-z0-9_+.-]{1,16})?\.(?: [^\r\n]*)?$/;
+const AGY_QUOTA_5H_TEXT_RE =
+  /\b5[- ]hour\s+third[- ]party\s+usage\s+limit\s+(?:reached|exceeded)\b|\b(?:reached|exceeded)\s+(?:your\s+|the\s+)?5[- ]hour\s+third[- ]party\s+usage\s+limit\b/i;
+const AGY_ERROR_TEXT_KEYS: readonly string[] = [
+  'error_message',
+  'errorMessage',
+  'user_error_message',
+  'userErrorMessage',
+  'model_error_message',
+  'modelErrorMessage',
+  'short_error',
+  'shortError',
+  'full_error',
+  'fullError',
+  'error',
+  'message',
+  'reason',
+  'detail',
+  'error_reason',
+  'errorReason',
+  'error_detail',
+  'errorDetail',
+];
+const AGY_ERROR_OBJECT_KEYS: readonly string[] = [
+  'error',
+  'error_message',
+  'errorMessage',
+  'details',
+  'error_details',
+  'errorDetails',
+  'cause',
+  'quota',
+  'rate_limit',
+  'rateLimit',
+];
+
+function isAgyErrorStepType(stepType: string): boolean {
+  return stepType === 'error_message' || stepType === 'cortex_step_type_error_message';
+}
+
+// 仅检查 agy 错误元数据字段（绝不读取 response、正文、prompt 或工具输出）。
+function inspectAgyErrorMetadata(
+  sources: Json[],
+  allowTopMessage: boolean,
+): { quota5h: boolean; summary: string } {
+  const queue: { node: Json; depth: number; topLevel: boolean }[] = sources.map((node) => ({
+    node,
+    depth: 0,
+    topLevel: true,
+  }));
+  const seen = new Set<Json>();
+  let quota5h = false;
+  let quotaSummary = '';
+  let firstSummary = '';
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    if (seen.has(current.node) || current.depth > 4) continue;
+    seen.add(current.node);
+    if (explicitProviderFiveHourQuota(current.node)) quota5h = true;
+    for (const key of AGY_ERROR_TEXT_KEYS) {
+      if (current.topLevel && !allowTopMessage && (key === 'message' || key === 'reason' || key === 'detail')) {
+        continue;
+      }
+      const val = current.node[key];
+      if (typeof val !== 'string') continue;
+      const trimmed = val.trim();
+      if (!trimmed) continue;
+      if (!firstSummary) firstSummary = trimmed;
+      if (AGY_QUOTA_5H_TEXT_RE.test(trimmed)) {
+        quota5h = true;
+        if (!quotaSummary) quotaSummary = trimmed;
+      }
+    }
+    if (current.depth >= 4) continue;
+    for (const key of AGY_ERROR_OBJECT_KEYS) {
+      const child = current.node[key];
+      if (child && typeof child === 'object' && !Array.isArray(child)) {
+        queue.push({ node: child as Json, depth: current.depth + 1, topLevel: false });
+      }
+    }
+  }
+  const chosen = quotaSummary || firstSummary;
+  return {
+    quota5h,
+    summary: chosen ? scrub(chosen).slice(0, 500) : '',
+  };
+}
 
 function matchesClaudeQuota5hResult(text: string): boolean {
   const m = CLAUDE_QUOTA_5H_RESULT_RE.exec(text.replace(/[\r\n]+$/, ''));
@@ -269,6 +356,8 @@ function explicitProviderFiveHourQuota(o: Json): boolean {
 
 type State = {
   quota5hSignal: boolean;
+  agyStepQuota5h: boolean;
+  agyErrorText: string;
   syntheticApiError: boolean;
   terminal: string;
   terminals: number;
@@ -305,6 +394,8 @@ type State = {
 function newState(): State {
   return {
     quota5hSignal: false,
+    agyStepQuota5h: false,
+    agyErrorText: '',
     syntheticApiError: false,
     terminal: '',
     terminals: 0,
@@ -608,9 +699,19 @@ function onAgy(o: Json, st: State, emit: Emit, l: Launch): void {
   const event = str(o.event);
   if (event === 'init') {
     st.inits += 1;
-    const model = str(o.model) || str(obj(o.init).model);
+    const topModel = str(o.model);
+    const nestedModel = str(obj(o.init).model);
+    if (topModel && nestedModel && topModel !== nestedModel) st.modelConflict = true;
+    const model = topModel || nestedModel;
+    if (st.initModel && model && st.initModel !== model) st.modelConflict = true;
     if (model && !st.initModel) st.initModel = model;
     if (model) st.model = model;
+    const topSession = str(o.conversation_id) || str(o.session_id);
+    const nestedSession = str(obj(o.init).conversation_id) || str(obj(o.init).session_id);
+    if (topSession && nestedSession && topSession !== nestedSession) st.sessionConflict = true;
+    const sessionId = topSession || nestedSession;
+    if (st.initSessionId && sessionId && st.initSessionId !== sessionId) st.sessionConflict = true;
+    if (sessionId && !st.initSessionId) st.initSessionId = sessionId;
     return;
   }
   if (event === 'step_update') {
@@ -636,7 +737,20 @@ function onAgy(o: Json, st: State, emit: Emit, l: Launch): void {
         st.tools += 1;
         emit({ type: 'tool', title: `工具 ${tool || '未知'}`, body: toolPath(step, l.cwd) || toolPath(o, l.cwd) });
       }
-    } else if (stepType) emit({ type: 'step', title: `步骤 ${stepType}`, body: '' });
+    } else if (stepType) {
+      if (isAgyErrorStepType(stepType)) {
+        const stepMeta = inspectAgyErrorMetadata([step], true);
+        const topMeta = inspectAgyErrorMetadata([o], false);
+        if (stepMeta.quota5h || topMeta.quota5h) st.agyStepQuota5h = true;
+        const summary = stepMeta.quota5h
+          ? stepMeta.summary
+          : topMeta.quota5h
+            ? topMeta.summary
+            : stepMeta.summary || topMeta.summary;
+        if (summary) st.agyErrorText = summary;
+      }
+      emit({ type: 'step', title: `步骤 ${stepType}`, body: '' });
+    }
     return;
   }
   if (event !== 'result') return;
@@ -651,9 +765,34 @@ function onAgy(o: Json, st: State, emit: Emit, l: Launch): void {
   st.statusText = str(r.status);
   st.statusOk = st.statusText === 'SUCCESS';
   st.finalText = str(r.response);
-  st.sessionId = str(r.conversation_id);
-  const model = str(r.model) || str(o.model);
+  const nestedSession = str(r.conversation_id);
+  const topSession = str(o.conversation_id);
+  if (nestedSession && topSession && nestedSession !== topSession) st.sessionConflict = true;
+  st.sessionId = nestedSession || topSession;
+  if (st.initSessionId && st.sessionId && st.initSessionId !== st.sessionId) st.sessionConflict = true;
+  const nestedModel = str(r.model);
+  const topModel = str(o.model);
+  if (nestedModel && topModel && nestedModel !== topModel) st.modelConflict = true;
+  const model = nestedModel || topModel;
+  st.resultModel = model;
+  if (st.initModel && model && st.initModel !== model) st.modelConflict = true;
   if (model) st.model = model;
+  if (st.statusText === 'ERROR') {
+    const resultMeta = inspectAgyErrorMetadata([r], true);
+    const topMeta = inspectAgyErrorMetadata([o], false);
+    if (resultMeta.quota5h || topMeta.quota5h || st.agyStepQuota5h) {
+      st.quota5hSignal = true;
+    }
+    const summary = resultMeta.quota5h
+      ? resultMeta.summary
+      : topMeta.quota5h
+        ? topMeta.summary
+        : st.agyStepQuota5h && st.agyErrorText
+          ? st.agyErrorText
+          : resultMeta.summary || topMeta.summary || st.agyErrorText;
+    if (summary) st.agyErrorText = summary;
+    if (!st.finalText && st.agyErrorText) st.finalText = st.agyErrorText;
+  }
   const turns = num(r.num_turns);
   if (turns !== undefined) st.turns = turns;
   const deniedActions = r.denied_actions;
@@ -708,6 +847,7 @@ function dispatch(l: Launch, o: Json, st: State, emit: Emit): void {
 // 唯一终态、单轮、零工具、零拒绝（含步骤拒绝记录）、denied_actions 合法、用量自洽。
 function agyStrictOk(st: State, l: Launch): boolean {
   if (st.inits !== 1 || st.terminals !== 1 || st.dupTerminal) return false;
+  if (st.modelConflict || st.sessionConflict) return false;
   if (!st.initModel || st.model !== st.initModel) return false;
   if (l.model && st.initModel !== l.model) return false;
   if (st.terminal !== 'result' || !st.statusOk) return false;
@@ -757,8 +897,31 @@ function claudeTrustedQuota5h(
   return UUID_RE.test(st.initSessionId) && UUID_RE.test(st.sessionId) && st.initSessionId === st.sessionId;
 }
 
+// 只有 Antigravity 独立复核实际运行 claude-opus-5-5-high 且收到唯一可信 ERROR 失败终态（非零退出、UUID 会话、模型一致、零工具、零拒绝，且明确来自 step_update error_message 或 result 错误元数据中的 5h 第三方限额）才识别。
+function agyTrustedQuota5h(
+  st: State,
+  l: Launch,
+  status: Outcome['status'],
+  timedOut: boolean,
+  exitCode: number | null,
+): boolean {
+  if (l.client !== 'agy' || l.stage !== 'review' || !st.quota5hSignal) return false;
+  if (l.model !== OPUS_REVIEW_MODEL) return false;
+  if (timedOut || exitCode === null || exitCode === 0 || status !== 'failed') return false;
+  if (st.inits !== 1 || st.terminals !== 1 || st.dupTerminal || st.terminal !== 'result') return false;
+  if (st.statusText !== 'ERROR' || st.statusOk) return false;
+  if (st.modelConflict || st.sessionConflict) return false;
+  if (st.tools !== 0 || st.denied !== 0 || st.stepDenied !== 0 || !st.deniedActionsOk) return false;
+  if (st.initModel !== OPUS_REVIEW_MODEL || st.model !== OPUS_REVIEW_MODEL) return false;
+  if (st.resultModel && st.resultModel !== OPUS_REVIEW_MODEL) return false;
+  if (!UUID_RE.test(st.sessionId)) return false;
+  if (st.initSessionId && st.initSessionId !== st.sessionId) return false;
+  return true;
+}
+
 function agyAutonomousEditOk(st: State, l: Launch): boolean {
   if (st.inits !== 1 || st.terminals !== 1 || st.dupTerminal || st.terminal !== 'result') return false;
+  if (st.modelConflict || st.sessionConflict) return false;
   if (!st.statusOk || !l.model || st.initModel !== l.model || st.model !== l.model) return false;
   return st.sessionId !== '' && st.denied === 0 && st.stepDenied === 0 && st.deniedActionsOk;
 }
@@ -891,7 +1054,9 @@ export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
             : l.client === 'claude' && l.stage === 'review' && l.strictReview === true
               ? claudeStrictOk(st, l)
               : false,
-        quota5h: claudeTrustedQuota5h(st, l, status, timedOut, exitCode),
+        quota5h:
+          claudeTrustedQuota5h(st, l, status, timedOut, exitCode) ||
+          agyTrustedQuota5h(st, l, status, timedOut, exitCode),
       });
     };
 
