@@ -357,7 +357,8 @@ public class ExternalHubService {
         state,
         stage,
         text(m, "createdAt"),
-        text(m, "updatedAt"));
+        text(m, "updatedAt"),
+        text(m, "parentRunId"));
   }
 
   // ---------- 详情 ----------
@@ -1125,7 +1126,14 @@ public class ExternalHubService {
           e.eventId().isBlank()
               ? ("k:" + e.time() + "\n" + e.attemptId() + "\n" + e.sessionId())
               : ("id:" + e.eventId());
-      picked.putIfAbsent(key, e);
+      ExternalHubModels.EventView old = picked.get(key);
+      if (old == null
+          || ((old.tokens() == null || !old.tokens().known())
+              && e.tokens() != null
+              && e.tokens().known())) {
+        // 同一 eventId 同时出现未知与已知记录时，已知记录优先，不能因先后顺序丢失真实用量。
+        picked.put(key, e);
+      }
     }
     return new ArrayList<>(picked.values());
   }
@@ -1617,6 +1625,214 @@ public class ExternalHubService {
         "/external.html?project=" + pid + "&run=" + rid,
         all.size(),
         usage);
+  }
+
+  // ---------- 同项目单层主/子任务只读汇总 ----------
+
+  private record OwnedEvent(String runId, ExternalHubModels.EventView event) {}
+
+  private record AggregateSelection(
+      List<ExternalHubModels.EventView> execution,
+      List<ExternalHubModels.EventView> scheduling,
+      int executionMissing,
+      int schedulingMissing,
+      int dedupedCount) {}
+
+  private static ExternalHubModels.AggregateRun aggregateRun(ExternalHubModels.RunDetail d) {
+    return new ExternalHubModels.AggregateRun(d.run(), d.gate(), d.url(), d.eventsTotal());
+  }
+
+  private static String aggregateFinalKey(OwnedEvent owned) {
+    ExternalHubModels.EventView e = owned.event();
+    return e.sessionId().isEmpty()
+        ? "id:" + owned.runId() + "\n" + e.eventId()
+        : "s:" + e.sessionId() + "\n" + stageOf(e);
+  }
+
+  /** 与单 run 的 finalEvents/codexMeters 同口径；无会话终态额外绑定 runId，避免跨 run 误合并。 */
+  private static AggregateSelection aggregateSelection(List<OwnedEvent> all) {
+    Map<String, OwnedEvent> knownFinals = new LinkedHashMap<>();
+    Map<String, OwnedEvent> unknownFinals = new LinkedHashMap<>();
+    List<ExternalHubModels.EventView> plain = new ArrayList<>();
+    int rawFinals = 0;
+    int rawMeters = 0;
+    for (OwnedEvent owned : all) {
+      ExternalHubModels.EventView e = owned.event();
+      plain.add(e);
+      if (isCodexMeter(e)) {
+        rawMeters += 1;
+        continue;
+      }
+      if (!isFinalEvent(e)) {
+        continue;
+      }
+      rawFinals += 1;
+      String key = aggregateFinalKey(owned);
+      if (e.tokens() == null || !e.tokens().known()) {
+        unknownFinals.put(key, owned);
+        continue;
+      }
+      OwnedEvent old = knownFinals.get(key);
+      if (old == null || e.time().compareTo(old.event().time()) >= 0) {
+        knownFinals.put(key, owned);
+      }
+    }
+    unknownFinals.keySet().removeAll(knownFinals.keySet());
+    List<ExternalHubModels.EventView> execution = new ArrayList<>();
+    for (OwnedEvent owned : knownFinals.values()) {
+      execution.add(owned.event());
+    }
+    List<ExternalHubModels.EventView> scheduling = codexMeters(plain);
+    int schedulingMissing = 0;
+    for (ExternalHubModels.EventView e : scheduling) {
+      if (e.tokens() == null || !e.tokens().known()) {
+        schedulingMissing += 1;
+      }
+    }
+    int uniqueFinals = knownFinals.size() + unknownFinals.size();
+    int deduped = Math.max(0, rawFinals - uniqueFinals + rawMeters - scheduling.size());
+    return new AggregateSelection(
+        execution, scheduling, unknownFinals.size(), schedulingMissing, deduped);
+  }
+
+  private static ExternalHubModels.AggregateTokenBucket aggregateBucket(Sum sum, boolean cacheIncluded) {
+    String note =
+        cacheIncluded
+            ? "输入含缓存读；去除缓存读=input-cacheRead，不重复相加"
+            : "输入不含缓存读；去除缓存读=input";
+    return new ExternalHubModels.AggregateTokenBucket(
+        cacheIncluded,
+        sum.rows > 0 ? view(sum, note) : unknown(),
+        sum.rows > 0 ? sum.input - (cacheIncluded ? sum.cacheRead : 0) : 0,
+        sum.rows);
+  }
+
+  private static List<ExternalHubModels.AggregateTokenBucket> aggregateBuckets(
+      List<ExternalHubModels.EventView> events) {
+    Sum included = new Sum();
+    Sum excluded = new Sum();
+    for (ExternalHubModels.EventView e : events) {
+      if (e.tokens() == null || !e.tokens().known()) {
+        continue;
+      }
+      add(e.tokens().cacheIncluded() ? included : excluded, e.tokens());
+    }
+    return List.of(aggregateBucket(included, true), aggregateBucket(excluded, false));
+  }
+
+  private static ExternalHubModels.AggregateUsage aggregateUsage(List<OwnedEvent> all) {
+    AggregateSelection selection = aggregateSelection(all);
+    return new ExternalHubModels.AggregateUsage(
+        aggregateBuckets(selection.execution()),
+        aggregateBuckets(selection.scheduling()),
+        selection.executionMissing(),
+        selection.schedulingMissing(),
+        selection.dedupedCount());
+  }
+
+  public ExternalHubModels.RunAggregate aggregate(String pid, String rid) {
+    ExternalHubModels.RunDetail selected = detail(pid, rid, "");
+    List<String> warnings = new ArrayList<>();
+    Map<String, JsonNode> manifests = new LinkedHashMap<>();
+    List<String> childIds = new ArrayList<>();
+    Path runsDir = safeResolve("projects", pid, "runs");
+    try (DirectoryStream<Path> ds = Files.newDirectoryStream(runsDir)) {
+      for (Path dirPath : ds) {
+        String candidate = dirPath.getFileName().toString();
+        if (!ID.matcher(candidate).matches()
+            || !Files.isDirectory(dirPath, LinkOption.NOFOLLOW_LINKS)) {
+          continue;
+        }
+        try {
+          JsonNode manifest = readJson(safeChild(dirPath, "manifest.json"));
+          checkOwnership(manifest, pid, candidate);
+          manifests.put(candidate, manifest);
+          if (rid.equals(text(manifest, "parentRunId")) && !rid.equals(candidate)) {
+            childIds.add(candidate);
+          } else if (rid.equals(candidate) && rid.equals(text(manifest, "parentRunId"))) {
+            warnings.add("主任务不能指向自身，已忽略这条坏关联");
+          }
+        } catch (RuntimeException e) {
+          if (rid.equals(candidate)) {
+            throw e;
+          }
+          // 与现有列表一致，忽略无关的损坏 run；已识别的直接子任务在 detail 读取时单独降级。
+        }
+      }
+    } catch (IOException e) {
+      warnings.add("关联清单目录不可读，仅显示当前任务");
+    }
+    childIds.sort(
+        Comparator.comparing((String id) -> text(manifests.get(id), "createdAt")).thenComparing(id -> id));
+    if (!childIds.isEmpty() && selected.run().parentRunId() != null && !selected.run().parentRunId().isBlank()) {
+      warnings.add("当前工单同时具有主任务与子任务，已按单层视图截断更深层关系");
+    }
+
+    // 只沿直接子边读取一次；visited 使手工成环或多层清单不会递归、死循环或重复计量。
+    Set<String> visited = new java.util.HashSet<>();
+    visited.add(rid);
+    List<ExternalHubModels.AggregateRun> runs = new ArrayList<>();
+    List<OwnedEvent> ownedEvents = new ArrayList<>();
+    List<ExternalHubModels.AggregateEvent> timeline = new ArrayList<>();
+    runs.add(aggregateRun(selected));
+    for (ExternalHubModels.EventView e : selected.events()) {
+      ownedEvents.add(new OwnedEvent(rid, e));
+      timeline.add(new ExternalHubModels.AggregateEvent(rid, e));
+    }
+    for (String childId : childIds) {
+      if (!visited.add(childId)) {
+        warnings.add("子任务 " + childId + " 形成回环，已截断该边");
+        continue;
+      }
+      try {
+        ExternalHubModels.RunDetail child = detail(pid, childId, "");
+        runs.add(aggregateRun(child));
+        for (ExternalHubModels.EventView e : child.events()) {
+          ownedEvents.add(new OwnedEvent(childId, e));
+          timeline.add(new ExternalHubModels.AggregateEvent(childId, e));
+        }
+        for (Map.Entry<String, JsonNode> entry : manifests.entrySet()) {
+          if (childId.equals(text(entry.getValue(), "parentRunId"))) {
+            warnings.add("检测到多层关联，仅汇总当前主任务与直接子任务；" + entry.getKey() + " 未并入");
+            break;
+          }
+        }
+      } catch (RuntimeException e) {
+        warnings.add("子任务 " + childId + " 不可读，已从汇总跳过");
+      }
+    }
+
+    // 父链只用于诊断，不向上合并；正常子任务仍可打开自己的原页面并返回主任务。
+    Set<String> chain = new java.util.HashSet<>();
+    chain.add(rid);
+    String parent = selected.run().parentRunId();
+    while (parent != null && !parent.isBlank()) {
+      if (!UUID_RE.matcher(parent).matches()) {
+        warnings.add("主任务标识损坏，已忽略向上关联");
+        break;
+      }
+      if (!chain.add(parent)) {
+        warnings.add("检测到 parentRunId 回环，已截断向上关联");
+        break;
+      }
+      JsonNode parentManifest = manifests.get(parent);
+      if (parentManifest == null) {
+        warnings.add("主任务不存在或不可读，已忽略向上关联");
+        break;
+      }
+      String next = text(parentManifest, "parentRunId");
+      if (!next.isBlank() && chain.contains(next)) {
+        warnings.add("检测到 parentRunId 回环，已截断向上关联");
+        break;
+      }
+      if (!next.isBlank()) {
+        warnings.add("检测到多层 parentRunId，仅保留当前层级的汇总");
+        break;
+      }
+      parent = next;
+    }
+    return new ExternalHubModels.RunAggregate(
+        selected.run(), runs, timeline, aggregateUsage(ownedEvents), warnings);
   }
 
   // ---------- 审批 ----------

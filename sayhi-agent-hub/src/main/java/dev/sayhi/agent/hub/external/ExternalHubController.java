@@ -99,6 +99,14 @@ public class ExternalHubController {
     return service.detail(projectId, runId, after);
   }
 
+  /** 主/子任务只读汇总；不包含也不接受任何审批写入。 */
+  @GetMapping("/api/external/projects/{projectId}/runs/{runId}/aggregate")
+  public ExternalHubModels.RunAggregate aggregate(
+      HttpServletRequest request, @PathVariable String projectId, @PathVariable String runId) {
+    guard(request);
+    return service.aggregate(projectId, runId);
+  }
+
   @PostMapping("/api/external/projects/{projectId}/runs/{runId}/decisions")
   public ExternalHubModels.DecisionView decide(
       HttpServletRequest request,

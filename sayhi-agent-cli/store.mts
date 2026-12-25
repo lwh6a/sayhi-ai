@@ -106,6 +106,8 @@ export type Manifest = {
   namespace: string;
   projectId: string;
   runId: string;
+  /** 可选同项目主任务；历史清单缺省时仍是独立 run。 */
+  parentRunId?: string;
   title: string;
   brief: string;
   state: string;

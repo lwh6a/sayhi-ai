@@ -12,6 +12,7 @@
     nodes: {},
     known: 0,
     detail: null,
+    aggregate: null,
     frozen: null,
     typeFilter: 'all',
     stageFilter: 'all',
@@ -50,7 +51,7 @@
 
   var STATUS_LABEL = {
     pending: '未开始',
-    waiting: '等待回执',
+    waiting: '当前空闲 / 等待后续安排',
     running: '进行中',
     in_progress: '进行中',
     'in-progress': '进行中',
@@ -361,10 +362,13 @@
     state.nodes = {};
     state.known = 0;
     state.detail = null;
+    state.aggregate = null;
     state.frozen = null;
     state.queued = false;
     closeConfirm();
     clear(qs('events'));
+    qs('aggregate').hidden = true;
+    qs('aggregateJump').hidden = true;
   }
 
   function showLoading() {
@@ -401,15 +405,21 @@
     state.loading = true;
     var gen = state.gen;
     try {
-      // 服务端始终返回完整事件列表：晚到且时间早于游标的事件不会被漏掉。
-      var d = await api(detailUrl(''));
+      // 每次都独立重取聚合，子任务变化不依赖主任务恰好产生新事件。
+      // 聚合读取失败时保留原单任务页面，不扩大故障面。
+      var responses = await Promise.all([
+        api(detailUrl('')),
+        api(detailUrl('') + '/aggregate').catch(function () { return null; })
+      ]);
+      var d = responses[0];
+      var aggregate = responses[1];
       if (gen !== state.gen || key !== state.runKey) {
         state.queued = true; // 切换任务后丢弃旧响应，避免串线
         return;
       }
       state.detail = d;
       if (d.cursor) state.cursor = d.cursor;
-      render(d);
+      render(d, aggregate);
       checkFrozen(d);
       setStatus('已连接 · 更新于 ' + clock(), false);
     } catch (e) {
@@ -447,12 +457,62 @@
     }
   }
 
-  function render(d) {
+  function hasAggregate(a) {
+    return !!(a && ((a.runs && a.runs.length > 1) || (a.warnings && a.warnings.length)));
+  }
+
+  function aggregateEventList(d, a) {
+    if (!hasAggregate(a)) return d.events || [];
+    var runs = Object.create(null);
+    for (var i = 0; i < (a.runs || []).length; i += 1) {
+      var run = a.runs[i].run || {};
+      if (run.runId) runs[run.runId] = run;
+    }
+    return (a.events || []).map(function (item) {
+      var ev = Object.assign({}, item.event || {});
+      var run = runs[item.runId] || {};
+      ev._runId = item.runId || '';
+      ev._runTitle = run.title || '未命名任务';
+      return ev;
+    });
+  }
+
+  function syncAggregateDetail(d, a) {
+    if (!hasAggregate(a) || !d.run || !d.run.runId) return;
+    var runId = d.run.runId;
+    if (a.run && a.run.runId === runId) a.run = Object.assign({}, a.run, d.run);
+    for (var i = 0; i < (a.runs || []).length; i += 1) {
+      var item = a.runs[i];
+      if (!item.run || item.run.runId !== runId) continue;
+      a.runs[i] = Object.assign({}, item, {
+        run: Object.assign({}, item.run, d.run),
+        gate: d.gate,
+        eventsTotal: d.eventsTotal
+      });
+    }
+    var events = [];
+    for (var j = 0; j < (a.events || []).length; j += 1) {
+      if (a.events[j].runId !== runId) events.push(a.events[j]);
+    }
+    for (var k = 0; k < (d.events || []).length; k += 1) {
+      events.push({ runId: runId, event: d.events[k] });
+    }
+    a.events = events;
+  }
+
+  function render(d, aggregate) {
+    if (arguments.length < 2) {
+      aggregate = state.aggregate; // 审批后的局部刷新不改变当前汇总模式
+      syncAggregateDetail(d, aggregate);
+    }
+    state.aggregate = aggregate;
     syncRunOption(d);
-    renderSummary(d);
+    renderSummary(d, aggregate);
+    renderAggregate(aggregate);
     renderStages(d);
     renderApproval(d);
-    appendEvents(d.events || []);
+    appendEvents(aggregateEventList(d, aggregate));
+    qs('timelineMode').textContent = hasAggregate(aggregate) ? '主/子任务 · 最近在前' : '最近在前';
     renderDiff(d);
     renderReview(d);
     renderFiles(d);
@@ -606,11 +666,12 @@
     return x && x.decision === 'approve' ? '已同意' : '已驳回';
   }
 
-  function renderSummary(d) {
+  function renderSummary(d, aggregate) {
     var body = qs('summary').querySelector('.body');
     var sig = JSON.stringify([
       d.project, d.run, d.brief, d.url, d.eventsTotal,
-      d.gate, d.review, d.decisions, d.usage && d.usage.agents, latestSig(d)
+      d.gate, d.review, d.decisions, d.usage && d.usage.agents, latestSig(d),
+      hasAggregate(aggregate), aggregate === null
     ]);
     renderIfChanged('summary', sig, body, function (node) {
       var run = d.run || {};
@@ -618,6 +679,19 @@
       var decided = currentDecision(d);
       var runState = decided ? (decided.decision === 'approve' ? 'approved' : 'rejected') : run.state;
       node.appendChild(el('p', 'title', run.title || '未命名任务'));
+      if (run.parentRunId) {
+        var parentNav = el('div', 'inline-actions');
+        var parentLink = el('a', 'jump', '← 返回主任务与汇总');
+        parentLink.href = '/external.html?project=' + encodeURIComponent(state.projectId) +
+          '&run=' + encodeURIComponent(run.parentRunId) + '#aggregate';
+        parentNav.appendChild(parentLink);
+        node.appendChild(parentNav);
+      }
+      if (aggregate === null) {
+        node.appendChild(el('p', 'warn', '暂时只能看到当前工单：关联汇总读取失败，将随页面自动刷新重试。当前时间线、差异、复核、用量和审批均只针对本工单。'));
+      } else if (hasAggregate(aggregate)) {
+        node.appendChild(el('p', 'summary', '已显示主/子任务只读汇总；下方时间线包含所有关联工单，差异、复核、用量和审批仍属于当前原工单。'));
+      }
 
       var row = el('div', 'row');
       var st = el('span', 'chip');
@@ -705,6 +779,84 @@
       inner.appendChild(pre);
       fold.appendChild(inner);
       node.appendChild(fold);
+    });
+  }
+
+  function aggregateRunLink(item, hash, text) {
+    var link = el('a', 'jump', text);
+    link.href = (item.url || '#') + hash;
+    return link;
+  }
+
+  function appendAggregateTokenGroup(node, title, buckets, missing) {
+    node.appendChild(el('h3', null, title));
+    var rows = [];
+    var total = 0;
+    var knownRows = 0;
+    for (var i = 0; i < (buckets || []).length; i += 1) {
+      var bucket = buckets[i];
+      var t = bucket.tokens;
+      if (!t || t.known !== true || !(bucket.rows > 0)) continue;
+      total += Number(t.total || 0);
+      knownRows += Number(bucket.rows || 0);
+      rows.push([
+        bucket.cacheIncluded ? '输入含缓存' : '输入不含缓存',
+        num(t.total), num(t.input), num(t.cacheRead), num(bucket.inputWithoutCacheRead),
+        num(t.output), num(t.cacheCreation), num(bucket.rows)
+      ]);
+    }
+    if (rows.length) {
+      node.appendChild(el('p', 'total', title + '总量：' + num(total) + ' Token（去重后 ' + num(knownRows) + ' 条已知记录）'));
+      node.appendChild(table([
+        '输入口径', '总 Token', '输入', '缓存读', '输入去除缓存读', '输出', '缓存写', '条数'
+      ], rows));
+    } else {
+      node.appendChild(el('p', 'empty', title + '：未上报或暂无已知用量（非 0）'));
+    }
+    if (missing > 0) {
+      node.appendChild(el('p', 'warn', title + '另有 ' + num(missing) + ' 条去重后用量未知，未计入合计，不能理解为实际消耗或计费为 0。'));
+    }
+  }
+
+  function renderAggregate(a) {
+    var visible = hasAggregate(a);
+    qs('aggregate').hidden = !visible;
+    qs('aggregateJump').hidden = !visible;
+    if (!visible) return;
+    var body = qs('aggregate').querySelector('.body');
+    var sig = JSON.stringify([a.runs, a.usage, a.warnings]);
+    renderIfChanged('aggregate', sig, body, function (node) {
+      node.appendChild(el('p', 'summary', '共 ' + num(a.runs.length) + ' 个关联工单。点击入口会打开对应原工单；不会合并补丁、决定、回执或权限。'));
+      node.appendChild(el('p', 'summary', '各卡片可直达原工单的按会话用量与对话；下方为关联汇总用量，原工单“用量”区只统计本工单。'));
+      var grid = el('div', 'usage-grid aggregate-runs');
+      for (var i = 0; i < a.runs.length; i += 1) {
+        var item = a.runs[i];
+        var run = item.run || {};
+        var box = el('div', 'usage-cell aggregate-run');
+        box.appendChild(el('div', 'who', (run.title || '未命名任务') + (run.runId === a.run.runId ? ' · 主任务' : ' · 子任务')));
+        box.appendChild(el('div', 'summary', statusText(run.state) + ' · 阶段 ' + label(STAGE_LABEL, run.currentStage)));
+        box.appendChild(el('div', 'note', 'run ' + (run.runId || '-') + ' · 事件 ' + num(item.eventsTotal || 0) + ' 条'));
+        var decided = run.state === 'approved' || run.state === 'rejected';
+        box.appendChild(el('div', 'note', decided ? '已记录该原工单的独立决定' :
+          (item.gate && item.gate.ready ? '当前补丁可独立审批' : '审批与补丁状态以原工单为准')));
+        var actions = el('div', 'inline-actions');
+        actions.appendChild(aggregateRunLink(item, '#stages', '会话用量'));
+        actions.appendChild(aggregateRunLink(item, '#timeline', '对话记录'));
+        actions.appendChild(aggregateRunLink(item, '#diff', '原补丁差异'));
+        actions.appendChild(aggregateRunLink(item, '#review', '独立复核'));
+        actions.appendChild(aggregateRunLink(item, '#approval', '原工单审批'));
+        box.appendChild(actions);
+        grid.appendChild(box);
+      }
+      node.appendChild(grid);
+
+      var usage = a.usage || {};
+      node.appendChild(el('p', 'warn', '以下只汇总可核对的真实记录，不估算费用。输入含缓存时只从输入中减一次缓存读；不同缓存口径不混算。去重省略 ' + num(usage.dedupedCount || 0) + ' 条重复终态/计量记录。'));
+      appendAggregateTokenGroup(node, '执行用量', usage.execution, usage.executionMissing || 0);
+      appendAggregateTokenGroup(node, 'Codex 调度用量', usage.scheduling, usage.schedulingMissing || 0);
+      for (var w = 0; w < (a.warnings || []).length; w += 1) {
+        node.appendChild(el('p', 'warn', '关联告警：' + a.warnings[w]));
+      }
     });
   }
 
@@ -882,12 +1034,15 @@
   }
 
   function eventKey(ev) {
-    if (ev.eventId) return ev.eventId;
-    return [ev.time, ev.type, ev.stage, ev.sessionId, ev.attemptId, ev.title].join('|');
+    var prefix = ev._runId ? 'run:' + ev._runId + '|' : '';
+    if (ev.eventId) return prefix + ev.eventId;
+    return prefix + [ev.time, ev.type, ev.stage, ev.sessionId, ev.attemptId, ev.title].join('|');
   }
 
   function appendEvents(list) {
     var added = 0;
+    var removed = 0;
+    var seen = Object.create(null);
     var reviews = reviewUsageIndex(list);
     var ol = qs('events');
     var top = ol.scrollTop;
@@ -895,6 +1050,7 @@
     for (var i = 0; i < list.length; i += 1) {
       var ev = list[i];
       var k = eventKey(ev);
+      seen[k] = true;
       var covered = coveredByReview(ev, reviews);
       var old = state.nodes[k];
       if (old) {
@@ -908,7 +1064,15 @@
       state.known += 1;
       added += 1;
     }
-    if (added || !ol.firstChild) {
+    // 关联解除或汇总暂时不可用时也移除旧节点，不把其他 run 的事件留在当前视图。
+    var oldKeys = Object.keys(state.nodes);
+    for (var j = 0; j < oldKeys.length; j += 1) {
+      if (seen[oldKeys[j]]) continue;
+      delete state.nodes[oldKeys[j]];
+      state.known -= 1;
+      removed += 1;
+    }
+    if (added || removed || !ol.firstChild) {
       paintEvents();
       ol.scrollTop = top;
       ol.scrollLeft = left;
@@ -963,6 +1127,14 @@
     head.appendChild(el('span', 'event-title', ev.title || ''));
     if (ev.agent) head.appendChild(el('span', 'chip', agentName(ev.agent)));
     if (ev.stage) head.appendChild(el('span', 'chip', label(STAGE_LABEL, ev.stage)));
+    if (ev._runId) {
+      var runTitle = ev._runTitle || '未命名任务';
+      var runLink = el('a', 'jump', runTitle + ' · ' + short(ev._runId));
+      runLink.title = runTitle + ' · 完整 run ID：' + ev._runId;
+      runLink.href = '/external.html?project=' + encodeURIComponent(state.projectId) +
+        '&run=' + encodeURIComponent(ev._runId) + '#timeline';
+      head.appendChild(runLink);
+    }
     head.appendChild(el('span', 'event-meta', provenanceText(ev) + (ev.model ? ' · 模型 ' + ev.model : '')));
     head.appendChild(el('span', 'event-meta', timeOf(ev.time)));
     if (isMetered(ev)) head.appendChild(el('span', 'event-meta', covered ? '同源终态不重复计量；用量见复核回执' : tokensText(ev.tokens, ev.agent))); // 只有终态与计量才显示用量

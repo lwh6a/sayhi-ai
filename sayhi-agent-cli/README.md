@@ -22,6 +22,15 @@ node "$CLI" run create --project P --run 3f1c0f2a-9c7d-4c1e-8b2a-5d6e7f8091a2 \
 公开简报：目标、范围、约束、验收要点（不要粘贴 Codex 原始指令）。
 BRIEF
 # 创建后、启动前即可打开输出里的详情链接
+# 新建子任务时可追加 --parent "$PARENT_RUN"；已有任务也可事后显式关联/解除。
+# 先把 CHILD_RUN、PARENT_RUN 分别设为子任务和主任务的 UUID：
+node "$CLI" run link --project P --run "$CHILD_RUN" --parent "$PARENT_RUN"
+node "$CLI" run link --project P --run "$CHILD_RUN" --unlink
+# 仅允许同项目单层主/子；跨项目、自指、成环、多层均拒绝，失败不改清单。
+# 关联/解除已有子任务时，进行状态只检查被修改的子任务；其有进行中或尚未核实的尝试才拒绝。
+# 主任务仅作只读校验，不要求空闲，也不修改其清单；--parent 不能为空，也不能与 --unlink 同用。
+# 主任务详情页的“主/子任务汇总”可进入各原工单的按会话用量与对话，并查看合并时间线和汇总用量。
+# 汇总只读；差异、复核和审批始终属于各原工单，不能在主单批量审批。
 
 # 3) 发起一次 attempt（每次调用前都会打印可打开的 URL；新会话，不续跑）
 node "$CLI" run start --project P --run 3f1c0f2a-9c7d-4c1e-8b2a-5d6e7f8091a2 \

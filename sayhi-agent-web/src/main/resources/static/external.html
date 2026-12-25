@@ -19,6 +19,7 @@
 </header>
 <nav class="quick" aria-label="分区跳转">
   <a href="#summary">当前</a>
+  <a id="aggregateJump" href="#aggregate" hidden>主子汇总</a>
   <a href="#timeline">时间线</a>
   <a href="#stages">用量</a>
   <a href="#diff">差异</a>
@@ -32,8 +33,13 @@
     <div class="body"></div>
   </section>
 
+  <section class="card" id="aggregate" hidden>
+    <h2>主/子任务汇总 <span class="sub">只读 · 审批仍在各原工单独立提交</span></h2>
+    <div class="body"></div>
+  </section>
+
   <section class="card" id="timeline">
-    <h2>时间线 <span class="sub">最近在前</span></h2>
+    <h2>时间线 <span class="sub" id="timelineMode">最近在前</span></h2>
     <div class="filters">
       <label><span>类型</span><select id="typeFilter">
         <option value="all">全部</option>

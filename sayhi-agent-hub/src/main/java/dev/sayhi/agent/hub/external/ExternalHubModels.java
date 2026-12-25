@@ -18,7 +18,8 @@ public final class ExternalHubModels {
       String state,
       String currentStage,
       String createdAt,
-      String updatedAt) {}
+      String updatedAt,
+      String parentRunId) {}
 
   public record TokenView(
       boolean known,
@@ -131,6 +132,29 @@ public final class ExternalHubModels {
       String url,
       int eventsTotal,
       UsageView usage) {}
+
+  /** 汇总中的每个原工单仍保留自己的审批闸门与详情入口。 */
+  public record AggregateRun(RunSummary run, Gate gate, String url, int eventsTotal) {}
+
+  public record AggregateEvent(String runId, EventView event) {}
+
+  /** 按 cacheIncluded 分桶，避免把两种输入口径混加。 */
+  public record AggregateTokenBucket(
+      boolean cacheIncluded, TokenView tokens, long inputWithoutCacheRead, int rows) {}
+
+  public record AggregateUsage(
+      List<AggregateTokenBucket> execution,
+      List<AggregateTokenBucket> scheduling,
+      int executionMissing,
+      int schedulingMissing,
+      int dedupedCount) {}
+
+  public record RunAggregate(
+      RunSummary run,
+      List<AggregateRun> runs,
+      List<AggregateEvent> events,
+      AggregateUsage usage,
+      List<String> warnings) {}
 
   public record DecisionRequest(
       String decision, String note, String patchSha256, String reviewSha256, Boolean acknowledged) {}

@@ -76,7 +76,8 @@ const HELP = `sayhi-agent —— 外部执行时间线 CLI（与内部角色群�
   project list
 
 运行
-  run create --project P --run <UUID> --brief-file -|<绝对路径> [--title 标题]
+  run create --project P --run <UUID> --brief-file -|<绝对路径> [--title 标题] [--parent <UUID>]
+  run link   --project P --run R (--parent <UUID> | --unlink)
   run start  --project P --run R --stage design|develop|review --client claude|mcode|agy \\
               --bin /绝对路径 --prompt-file -|<绝对路径> [--model M] [--timeout-ms N] [--confirm-retry] [--split-review]
   run resume --project P --run R
@@ -357,19 +358,104 @@ function cmdProject(args: Args): void {
 
 // ---------- run ----------
 
+function validateParent(projectId: string, runId: string, parentRunId: string): void {
+  if (!UUID_RE.test(parentRunId)) fail('--parent 必须是 UUID');
+  if (parentRunId === runId) fail('主任务不能是自身');
+  const runs = listRuns(projectId);
+  const byId = new Map(runs.map((m) => [m.runId, m]));
+  if (!byId.has(parentRunId)) fail('主任务必须已存在于同一项目');
+  if (runs.some((m) => m.parentRunId === runId)) fail('当前 run 已有子任务，不能再作为子任务（仅允许单层主/子）');
+
+  // 同时防御手工改坏的父链：任何错误都在写当前清单前抛出。
+  const visited = new Set<string>([runId]);
+  let cursor: string | undefined = parentRunId;
+  while (cursor) {
+    if (visited.has(cursor)) fail('父子关系会成环，已拒绝');
+    visited.add(cursor);
+    const current: Manifest | undefined = byId.get(cursor);
+    if (!current) fail('父链包含不存在的同项目 run，已拒绝');
+    cursor = current.parentRunId;
+    if (cursor && visited.has(cursor)) fail('父子关系会成环，已拒绝');
+    if (cursor) fail('主任务已有上级，仅允许单层主/子关系');
+  }
+}
+
 async function cmdRunCreate(args: Args): Promise<void> {
   const projectId = need(args, 'project');
   requireProject(projectId);
   const runId = need(args, 'run');
   if (!UUID_RE.test(runId)) fail('--run 必须是新 UUID');
   if (loadManifest(projectId, runId)) fail(`run ${runId} 已存在`);
+  const parentRunId = opt(args, 'parent');
+  if (args.flags.has('parent') || (args.opts.has('parent') && !parentRunId)) {
+    fail('--parent 需要一个非空 UUID 值');
+  }
+  if (parentRunId && !UUID_RE.test(parentRunId)) fail('--parent 必须是 UUID');
   const briefRaw = await readInput(need(args, 'brief-file'), MAX_PROMPT_BYTES, '公开任务简报');
   const brief = clip(scrub(briefRaw.trim()), 8000);
   if (!brief) fail('公开任务简报为空');
   const title = opt(args, 'title') ?? clip(brief.split('\n')[0] ?? '', 60);
-  const manifest = newManifest(projectId, runId, title, brief);
-  saveManifest(manifest);
+  const release = tryLock(`run-links:${projectId}`);
+  if (!release) fail('项目关联关系正被另一进程修改，请稍后重试');
+  try {
+    if (loadManifest(projectId, runId)) fail(`run ${runId} 已存在`);
+    if (parentRunId) validateParent(projectId, runId, parentRunId);
+    const manifest = newManifest(projectId, runId, title, brief);
+    if (parentRunId) manifest.parentRunId = parentRunId;
+    saveManifest(manifest);
+  } finally {
+    release();
+  }
   out(`已创建 run ${runId}（状态 created，尚未启动）`);
+  printUrl(projectId, runId);
+}
+
+function cmdRunLink(args: Args): void {
+  const projectId = need(args, 'project');
+  const runId = need(args, 'run');
+  const parentRunId = opt(args, 'parent');
+  const hasParent = args.opts.has('parent') || args.flags.has('parent');
+  if (args.opts.has('unlink')) fail('--unlink 不接受值');
+  const unlink = args.flags.has('unlink');
+  if (hasParent && unlink) fail('--parent 与 --unlink 不能同时使用');
+  if (!hasParent && !unlink) fail('必须指定 --parent 或 --unlink');
+  if (hasParent && !parentRunId) fail('--parent 需要一个非空 UUID 值');
+  requireRun(projectId, runId);
+  if (parentRunId && (!UUID_RE.test(parentRunId) || parentRunId === runId)) {
+    fail(parentRunId === runId ? '主任务不能是自身' : '--parent 必须是 UUID');
+  }
+
+  const releaseRelation = tryLock(`run-links:${projectId}`);
+  if (!releaseRelation) fail('项目关联关系正被另一进程修改，请稍后重试');
+  const releaseRun = tryLock(`run:${projectId}:${runId}`);
+  if (!releaseRun) {
+    releaseRelation();
+    fail('该 run 正被另一进程写入，拒绝关联或解除');
+  }
+  try {
+    const manifest = loadManifest(projectId, runId);
+    if (!manifest) fail(`run ${runId} 不存在`);
+    if (manifest.activeAttemptId) fail('该 run 有进行中或尚未核实的尝试，拒绝修改关联关系');
+    if (unlink) {
+      if (!manifest.parentRunId) {
+        out(`run ${runId} 本就是独立任务，未修改清单`);
+        return;
+      }
+      delete manifest.parentRunId;
+    } else {
+      validateParent(projectId, runId, parentRunId!);
+      if (manifest.parentRunId === parentRunId) {
+        out(`run ${runId} 已关联该主任务，未修改清单`);
+        return;
+      }
+      manifest.parentRunId = parentRunId!;
+    }
+    saveManifest(manifest);
+  } finally {
+    releaseRun();
+    releaseRelation();
+  }
+  out(unlink ? `已解除 run ${runId} 的主任务关联` : `已将 run ${runId} 关联到主任务 ${parentRunId}`);
   printUrl(projectId, runId);
 }
 
@@ -1626,6 +1712,7 @@ async function main(): Promise<void> {
   if (cmd === 'run') {
     const sub = args.positional[1] ?? '';
     if (sub === 'create') return await cmdRunCreate(args);
+    if (sub === 'link') return cmdRunLink(args);
     if (sub === 'start') return await cmdRunStart(args);
     if (sub === 'resume') return cmdRunResume(args);
     if (sub === 'status') return cmdRunStatus(args);
