@@ -30,6 +30,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -49,6 +50,21 @@ public class ExternalAutonomyService {
   private static final Pattern UUID_RE =
       Pattern.compile("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$");
   private static final String QUOTA_5H = "QUOTA_5H";
+  private static final String DESIGN_READ_DENIED = "DESIGN_READ_DENIED";
+  private static final String EVIDENCE_READ_ONLY_TOOL_DENIED = "READ_ONLY_TOOL_DENIED";
+  private static final Set<String> READ_ONLY_TOOLS = Set.of(
+      "read_file",
+      "view_file",
+      "view_file_outline",
+      "view_code_item",
+      "list_dir",
+      "list_directory",
+      "find_by_name",
+      "glob",
+      "grep",
+      "grep_search",
+      "search_files",
+      "read_directory");
   private static final String NEON_MODEL = "gemini-4-neon-high";
   private static final String DEVELOP_FALLBACK_MODEL = NEON_MODEL;
   private static final String REVIEW_FALLBACK_MODEL = "claude-opus-5-5-high";
@@ -1199,6 +1215,110 @@ public class ExternalAutonomyService {
     return false;
   }
 
+  private static ReadDeniedEvidence parseTrustedReadDeniedEvidence(
+      JsonNode evidence, String expectedModel, String expectedSessionId, int exitCode) {
+    if (evidence == null || !evidence.isObject()) return null;
+    if (!EVIDENCE_READ_ONLY_TOOL_DENIED.equals(evidence.path("code").asText(""))) return null;
+    JsonNode executedNode = evidence.path("executedTools");
+    if (!executedNode.isIntegralNumber() || executedNode.asInt(-1) != 0) return null;
+    JsonNode sideEffectsNode = evidence.path("hasSideEffects");
+    if (!sideEffectsNode.isBoolean() || sideEffectsNode.asBoolean(true)) return null;
+    String model = evidence.path("model").asText("");
+    String sessionId = evidence.path("sessionId").asText("");
+    if (!expectedModel.equals(model) || !expectedSessionId.equals(sessionId)) return null;
+    String terminalStatus = evidence.path("terminalStatus").asText("");
+    boolean terminalStatusOk = ("SUCCESS".equals(terminalStatus) && exitCode == 0)
+        || "ERROR".equals(terminalStatus)
+        || "DENIED".equals(terminalStatus)
+        || "PERMISSION_DENIED".equals(terminalStatus);
+    if (!terminalStatusOk) return null;
+    JsonNode toolsNode = evidence.path("deniedTools");
+    if (!toolsNode.isArray() || toolsNode.isEmpty()) return null;
+    List<String> tools = new ArrayList<>();
+    for (JsonNode item : toolsNode) {
+      if (!item.isTextual()) return null;
+      String name = item.asText("").trim().toLowerCase();
+      if (!READ_ONLY_TOOLS.contains(name)) return null;
+      if (!tools.contains(name)) tools.add(name);
+    }
+    if (tools.isEmpty()) return null;
+    tools.sort(String::compareTo);
+    return new ReadDeniedEvidence(List.copyOf(tools), terminalStatus, model, sessionId);
+  }
+
+  private ReadDeniedEvidence findTrustedDesignReadDeniedEvidence(
+      Context context, String attemptId, String expectedModel, JsonNode stage) {
+    if (attemptId == null || attemptId.isBlank()
+        || expectedModel == null || expectedModel.isBlank()
+        || stage == null) {
+      return null;
+    }
+    if (!"failed".equals(stage.path("status").asText(""))
+        || !DESIGN_READ_DENIED.equals(stage.path("reasonCode").asText(""))
+        || !"agy".equals(stage.path("client").asText(""))
+        || !expectedModel.equals(stage.path("model").asText(""))
+        || !"result".equals(stage.path("terminal").asText(""))) {
+      return null;
+    }
+    JsonNode exitCodeNode = stage.path("exitCode");
+    if (exitCodeNode.isMissingNode() || exitCodeNode.isNull() || !exitCodeNode.isIntegralNumber()) {
+      return null;
+    }
+    int exitCode = exitCodeNode.asInt();
+    String sessionId = stage.path("sessionId").asText("");
+    if (!UUID_RE.matcher(sessionId).matches()) return null;
+    ReadDeniedEvidence stageEvidence =
+        parseTrustedReadDeniedEvidence(stage.path("evidence"), expectedModel, sessionId, exitCode);
+    if (stageEvidence == null) return null;
+
+    Path eventsDir = root.resolve("projects").resolve(context.projectId).resolve("runs").resolve(context.runId)
+        .resolve("events");
+    if (!Files.isDirectory(eventsDir, LinkOption.NOFOLLOW_LINKS)) return null;
+    String expectedDedup = "live|" + attemptId + "|terminal";
+    try (DirectoryStream<Path> files = Files.newDirectoryStream(eventsDir, "*.json")) {
+      for (Path file : files) {
+        JsonNode ev;
+        try {
+          ev = readJson(file, 256 * 1024);
+        } catch (IOException ignored) {
+          continue;
+        }
+        if (!ev.isObject()) continue;
+        if (!"external".equals(ev.path("namespace").asText(""))
+            || !context.projectId.equals(ev.path("projectId").asText(""))
+            || !context.runId.equals(ev.path("runId").asText(""))) {
+          continue;
+        }
+        if (!"terminal".equals(ev.path("type").asText(""))
+            || !"design".equals(ev.path("stage").asText(""))
+            || !"agy".equals(ev.path("agent").asText(""))
+            || !"cli:agy".equals(ev.path("source").asText(""))
+            || !"live".equals(ev.path("provenance").asText(""))
+            || !"result".equals(ev.path("nativeId").asText(""))) {
+          continue;
+        }
+        if (!ev.path("nativeSession").isBoolean() || !ev.path("nativeSession").asBoolean(false)) {
+          continue;
+        }
+        if (!attemptId.equals(ev.path("attemptId").asText(""))
+            || !sessionId.equals(ev.path("sessionId").asText(""))
+            || !expectedModel.equals(ev.path("model").asText(""))
+            || !DESIGN_READ_DENIED.equals(ev.path("reasonCode").asText(""))
+            || !expectedDedup.equals(ev.path("dedupKey").asText(""))) {
+          continue;
+        }
+        ReadDeniedEvidence eventEvidence =
+            parseTrustedReadDeniedEvidence(ev.path("evidence"), expectedModel, sessionId, exitCode);
+        if (eventEvidence != null && eventEvidence.equals(stageEvidence)) {
+          return eventEvidence;
+        }
+      }
+    } catch (IOException ignored) {
+      return null;
+    }
+    return null;
+  }
+
   private static boolean isNativeClaudeTerminalEvent(JsonNode ev, String projectId, String runId) {
     if (ev == null || !ev.isObject()) return false;
     if (!"external".equals(ev.path("namespace").asText(""))) return false;
@@ -1471,6 +1591,17 @@ public class ExternalAutonomyService {
     }
 
     String stageStatus = stage.path("status").asText("");
+    String priorDesignSessionId = context.state.path("designReadDeniedSessionId").asText("");
+    if ("done".equals(stageStatus)
+        && "design".equals(stageName)
+        && !priorDesignSessionId.isBlank()
+        && priorDesignSessionId.equals(stage.path("sessionId").asText(""))) {
+      context.state.putObject("launch");
+      pause(context, stageName,
+          "设计阶段自动纯文本续跑复用了首次失败会话（非全新会话），未采信结果；保留各次尝试并暂停等待人工核查",
+          "STAGE_NOT_CONFIRMED");
+      return;
+    }
     if ("done".equals(stageStatus)) {
       context.state.putObject("launch");
       context.state.put("status", "queued");
@@ -1555,6 +1686,40 @@ public class ExternalAutonomyService {
       return;
     }
 
+    boolean isDesignAgy = "design".equals(action)
+        && "design".equals(stageName)
+        && "agy".equals(launchClient)
+        && designModel.equals(launchModel);
+    int priorDesignReadDeniedRetries = context.state.path("designReadDeniedRetries").asInt(0);
+    ReadDeniedEvidence readDeniedEvidence = isDesignAgy && priorDesignReadDeniedRetries == 0
+        ? findTrustedDesignReadDeniedEvidence(context, expectedAttemptId, launchModel, stage)
+        : null;
+    if (readDeniedEvidence != null) {
+      String deniedToolsText = String.join(", ", readDeniedEvidence.deniedTools());
+      context.state.putObject("launch");
+      context.state.put("designReadDeniedRetries", 1);
+      context.state.put("designReadDeniedAttemptId", expectedAttemptId);
+      context.state.put("designReadDeniedSessionId", readDeniedEvidence.sessionId());
+      context.state.put("designReadDeniedTools", deniedToolsText);
+      context.state.put("confirmRetry", false);
+      context.state.remove("retryStage");
+      context.state.put("reasonCode", DESIGN_READ_DENIED);
+      saveState(context);
+      event(context.projectId, context.runId, stageName, "meta", "交接：设计只读拒权自动纯文本续跑（1/1）",
+          "Agent=Antigravity · 调用方式=CLI 全新纯文本只读续跑（1/1） · 模型=" + designModel
+              + " · 任务=仅基于公开需求直接输出完整设计（禁止工具）"
+              + " · 说明=已核实首次设计（attempt " + shortSha(expectedAttemptId)
+              + "，会话 " + shortSha(readDeniedEvidence.sessionId())
+              + "，模型 " + readDeniedEvidence.model()
+              + "）在确认失败终态（" + readDeniedEvidence.terminalStatus()
+              + "）仅因只读工具权限被拒（" + deniedToolsText
+              + "），零已执行工具、零副作用；已保留原失败尝试、原因与真实用量，自动发起唯一一次全新纯文本设计会话。",
+          DESIGN_READ_DENIED);
+      start(context, new Action("design", "design", "agy", designModel, UUID.randomUUID().toString(), true),
+          manifest, true);
+      return;
+    }
+
     context.state.putObject("launch");
     if ("review".equals(stageName)
         && ("agy".equals(launchClient) || "claude".equals(launchClient))
@@ -1570,9 +1735,21 @@ public class ExternalAutonomyService {
           "CHANGES_REQUESTED");
       return;
     }
-    pause(context, stageName,
-        quota ? "5h 限额但不满足单次切换条件，保留失败用量与编辑，等待人工" : "阶段未成功、缺真实终态或回执未通过；不自动重试、不切换渠道",
-        quota ? QUOTA_5H : "STAGE_NOT_CONFIRMED");
+    boolean designReadDenied = "design".equals(stageName)
+        && DESIGN_READ_DENIED.equals(stage.path("reasonCode").asText(""));
+    String pauseMessage;
+    if (quota) {
+      pauseMessage = "5h 限额但不满足单次切换条件，保留失败用量与编辑，等待人工";
+    } else if (designReadDenied && priorDesignReadDeniedRetries > 0) {
+      pauseMessage = "设计阶段自动纯文本续跑（1/1）仍因只读工具权限被拒未成功，已达自动续跑上限；保留各次尝试与真实用量，暂停等待人工核查";
+    } else if (designReadDenied) {
+      pauseMessage = "设计阶段未通过只读拒权自动续跑核验（证据不足、存在已执行工具/副作用或模型/终态不匹配）；保留原尝试与真实用量，暂停等待人工核查";
+    } else if (isDesignAgy && priorDesignReadDeniedRetries > 0) {
+      pauseMessage = "设计阶段在首次只读拒权后已执行一次自动纯文本续跑，但续跑仍未成功；保留全部尝试与真实用量，暂停等待人工核查";
+    } else {
+      pauseMessage = "阶段未成功、缺真实终态或回执未通过；不自动重试、不切换渠道";
+    }
+    pause(context, stageName, pauseMessage, quota ? QUOTA_5H : "STAGE_NOT_CONFIRMED");
   }
 
   private void start(Context context, Action action, JsonNode manifest) throws IOException {
@@ -1612,7 +1789,10 @@ public class ExternalAutonomyService {
     state.put("waitingOn", "hub");
     state.put("currentStage", action.stage);
     state.put("route", routeSummary(state));
-    if (!QUOTA_5H.equals(state.path("reasonCode").asText())) state.put("reasonCode", "");
+    String currentReasonCode = state.path("reasonCode").asText("");
+    if (!QUOTA_5H.equals(currentReasonCode) && !DESIGN_READ_DENIED.equals(currentReasonCode)) {
+      state.put("reasonCode", "");
+    }
     saveState(context); // 必须先于 ProcessBuilder.start，崩溃也只会暂停而不会盲目重发。
     boolean useSplitReview = splitReview
         && "review".equals(action.action)
@@ -1620,7 +1800,10 @@ public class ExternalAutonomyService {
         && ("agy".equals(action.client) || "claude".equals(action.client));
     event(context.projectId, context.runId, action.stage, "step", "调度交接：" + action.action,
         switch (action.action) {
-          case "design" -> "Agent=Antigravity · 调用方式=CLI 新会话只读 · 模型=" + action.model + " · 任务=形成完整设计交接";
+          case "design" -> action.designPlainRetry()
+              ? "Agent=Antigravity · 调用方式=CLI 全新纯文本只读续跑（1/1） · 模型=" + action.model
+                  + " · 任务=仅基于公开需求直接输出完整设计（禁止工具）"
+              : "Agent=Antigravity · 调用方式=CLI 新会话只读 · 模型=" + action.model + " · 任务=形成完整设计交接";
           case "develop" -> "Agent=" + ("agy".equals(action.client) ? "Antigravity" : "Claude Code")
               + " · 调用方式=CLI 新会话 · 模型=" + action.model + " · 任务=仅在隔离副本开发，禁止提交";
           case "review" -> "Agent=" + ("agy".equals(action.client) ? "Antigravity" : "Claude Code")
@@ -1643,6 +1826,7 @@ public class ExternalAutonomyService {
           "--timeout-ms", Long.toString(timeoutMs)));
       if (useSplitReview) command.add("--split-review");
       if (passConfirmRetry) command.add("--confirm-retry");
+      if (action.designPlainRetry()) command.add("--design-plain-retry");
     }
     Process process;
     try {
@@ -1768,13 +1952,21 @@ public class ExternalAutonomyService {
     }
   }
 
-  private record Action(String action, String stage, String client, String model, String attemptId) {}
+  private record Action(
+      String action, String stage, String client, String model, String attemptId, boolean designPlainRetry) {
+    Action(String action, String stage, String client, String model, String attemptId) {
+      this(action, stage, client, model, attemptId, false);
+    }
+  }
 
   private record ReviewTarget(String client, String model) {}
 
   private record ParsedReset(Instant resetAt, String rawText) {}
 
   private record QuotaEvidence(Instant failTime, Instant resetAt, String rawResetText) {}
+
+  private record ReadDeniedEvidence(
+      List<String> deniedTools, String terminalStatus, String model, String sessionId) {}
 
   private static final class Context {
     final String projectId;

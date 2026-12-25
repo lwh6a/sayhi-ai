@@ -677,10 +677,28 @@ function artifactText(projectId: string, runId: string, manifest: Manifest, kind
   return text;
 }
 
-export function autonomyPrompt(manifest: Manifest, stage: string, model = ''): string {
+export function autonomyPrompt(
+  manifest: Manifest,
+  stage: string,
+  model = '',
+  options?: { designPlainRetry?: boolean },
+): string {
   const base = `公开需求：\n${manifest.brief}`;
   if (stage === 'design') {
-    return `${base}\n\n你负责设计交接。只基于上述公开需求直接分析并输出，禁止读取文件、修改文件、调用任何工具、执行命令或访问网络。输出可供另一新会话直接实施的完整设计，包含范围、文件建议、步骤与验收；不要写代码补丁。`;
+    const retryPrefix = options?.designPlainRetry
+      ? '【纯文本续跑强约束】上一轮设计尝试因试图调用只读文件工具被权限拒绝而未通过。本轮为全新纯文本无工具会话，严禁发起任何工具调用（包括 read_file 等只读探测），请直接仅凭下方给定材料一次性输出完整设计。\n\n'
+      : '';
+    return [
+      `${retryPrefix}【阶段角色与硬约束：纯文本设计会话（零工具）】`,
+      '1. 职责边界：你只负责基于下方给定的公开需求直接完成设计交接，供后续独立开发会话在隔离 worktree 中自行定位源码并实施。',
+      '2. 严禁工具：本会话为纯文本无工具环境，没有任何文件、检索、命令或网络工具可用；严禁调用任何工具（包括 read_file、列目录、搜索等只读检查），否则本轮会立即失败。',
+      '3. 路径说明：需求中若提及文件路径、类名或模块名，仅供后续开发阶段定位参考，本设计阶段禁止尝试读取或核验本地源码；需在代码层面核实的细节，请写明为开发阶段的核验步骤，不要自行读文件。',
+      '4. 自足输出：下方给定材料已足够完成本阶段设计，请直接输出结构清晰、可供新会话直接实施的完整设计，包含目标与范围、核心方案、文件建议、实施步骤与验收要点；不要写代码补丁。',
+      '',
+      base,
+      '',
+      '再次确认：仅基于以上公开需求直接输出完整纯文本设计，不要调用任何工具。',
+    ].join('\n');
   }
   if (stage === 'develop') {
     const design = artifactText(manifest.projectId, manifest.runId, manifest, 'design');

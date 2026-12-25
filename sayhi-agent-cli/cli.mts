@@ -885,6 +885,10 @@ async function cmdRunStart(args: Args): Promise<void> {
   if (suppliedAttemptId && (!autonomous || !UUID_RE.test(suppliedAttemptId))) {
     fail('--attempt-id 仅自主调度使用且必须是 UUID');
   }
+  const designPlainRetry = args.flags.has('design-plain-retry');
+  if (designPlainRetry && (!autonomous || stage !== 'design' || !args.flags.has('confirm-retry'))) {
+    fail('--design-plain-retry 仅自主设计阶段受控续跑使用');
+  }
   if (!STAGE_NAMES.includes(stage)) fail(`--stage 必须是 ${STAGE_NAMES.join(' / ')}`);
   if (!CLIENT_NAMES.includes(clientRaw)) fail(`--client 必须是 ${CLIENT_NAMES.join(' / ')}`);
   if (opt(args, 'settings')) fail('复核严格配置固定内置，不接受 --settings 覆盖');
@@ -938,7 +942,7 @@ async function cmdRunStart(args: Args): Promise<void> {
     const requestedModel = opt(args, 'model');
     if (autonomous && !requestedModel) fail('自主调度必须显式使用本机配置模型');
     let prompt = autonomous
-      ? autonomyPrompt(manifest, stage, requestedModel)
+      ? autonomyPrompt(manifest, stage, requestedModel, { designPlainRetry })
       : (await readInput(promptSpec, MAX_PROMPT_BYTES, '任务简报')).trim();
     if (!prompt) fail('任务简报为空');
     if (utf8Bytes(prompt) > MAX_PROMPT_BYTES) fail('自主调度交接提示超过上限，未启动模型');
@@ -996,6 +1000,7 @@ async function cmdRunStart(args: Args): Promise<void> {
     const executionCwd = autonomous && stage === 'develop' && worktree ? worktree.cwd : project.root;
 
     const attemptId = suppliedAttemptId || crypto.randomUUID();
+    const previousStageSessionId = st.sessionId;
     const now = new Date().toISOString();
     manifest.attemptSeq += 1;
     manifest.activeAttemptId = attemptId;
@@ -1011,6 +1016,7 @@ async function cmdRunStart(args: Args): Promise<void> {
     st.endedAt = '';
     st.exitCode = null;
     delete st.patchSha256;
+    delete st.evidence;
     st.terminal = '';
     st.reason = '';
     st.reasonCode = '';
@@ -1087,6 +1093,12 @@ async function cmdRunStart(args: Args): Promise<void> {
       : false;
     const receiptRejected = nativeReviewSucceeded && !receiptOk;
     let stageSucceeded = outcome.status === 'succeeded' && !receiptRejected;
+    const designRetryReusedSession =
+      designPlainRetry &&
+      stageSucceeded &&
+      Boolean(previousStageSessionId) &&
+      outcome.sessionId === previousStageSessionId;
+    if (designRetryReusedSession) stageSucceeded = false;
     let autonomyArtifactRejected = false;
     if (autonomous && stageSucceeded && (stage === 'design' || stage === 'develop')) {
       if (!outcome.finalText.trim() || utf8Bytes(outcome.finalText) > MAX_ARTIFACT_BYTES || hasSecret(outcome.finalText)) {
@@ -1105,6 +1117,13 @@ async function cmdRunStart(args: Args): Promise<void> {
         registerArtifact(manifest, artifact);
       }
     }
+    const designReadDenied = !stageSucceeded && !outcome.quota5h && outcome.readOnlyToolDenied && outcome.permissionDenial !== undefined;
+    const terminalReasonCode = outcome.quota5h ? 'QUOTA_5H' : designReadDenied ? 'DESIGN_READ_DENIED' : undefined;
+    const terminalBody = designReadDenied
+      ? outcome.finalText.trim()
+        ? `${outcome.reason}\n\n${outcome.finalText}`
+        : outcome.reason
+      : outcome.finalText;
     appendEvent(
       newEvent({
         projectId,
@@ -1114,7 +1133,7 @@ async function cmdRunStart(args: Args): Promise<void> {
         stage,
         type: 'terminal',
         title: stageSucceeded ? `阶段完成：${stage}` : `阶段未成功：${stage}`,
-        body: outcome.finalText,
+        body: terminalBody,
         model: outcome.model,
         sessionId: outcome.sessionId,
         tokens: receiptOk ? unknownTokens('真实用量已由复核回执事件登记一次') : outcome.tokens,
@@ -1122,7 +1141,8 @@ async function cmdRunStart(args: Args): Promise<void> {
         source: `cli:${client}`,
         dedupKey: `live|${attemptId}|terminal`,
         nativeId: outcome.terminal,
-        reasonCode: outcome.quota5h ? 'QUOTA_5H' : undefined,
+        reasonCode: terminalReasonCode,
+        evidence: designReadDenied ? outcome.permissionDenial : undefined,
       }),
     );
 
@@ -1132,7 +1152,7 @@ async function cmdRunStart(args: Args): Promise<void> {
     }
     st.status = stageSucceeded
       ? 'done'
-      : outcome.status === 'failed' || receiptRejected || autonomyArtifactRejected
+      : outcome.status === 'failed' || receiptRejected || autonomyArtifactRejected || designRetryReusedSession
         ? 'failed'
         : 'interrupted';
     st.model = outcome.model;
@@ -1140,12 +1160,16 @@ async function cmdRunStart(args: Args): Promise<void> {
     st.endedAt = new Date().toISOString();
     st.exitCode = outcome.exitCode;
     st.terminal = outcome.terminal;
-    st.reason = autonomyArtifactRejected
-      ? '自主阶段真实输出为空或疑似含凭据，未登记交接产物'
-      : receiptRejected
-        ? '复核回执未通过校验，可重试'
-        : outcome.reason;
-    st.reasonCode = outcome.quota5h ? 'QUOTA_5H' : '';
+    st.reason = designRetryReusedSession
+      ? '设计纯文本续跑复用了上次失败会话（非全新会话），未登记设计产物'
+      : autonomyArtifactRejected
+        ? '自主阶段真实输出为空或疑似含凭据，未登记交接产物'
+        : receiptRejected
+          ? '复核回执未通过校验，可重试'
+          : outcome.reason;
+    st.reasonCode = terminalReasonCode ?? '';
+    if (designReadDenied && outcome.permissionDenial) st.evidence = outcome.permissionDenial;
+    else delete st.evidence;
     st.tokens = outcome.tokens;
     manifest.activeAttemptId = '';
     manifest.pid = 0;
@@ -1167,8 +1191,8 @@ async function cmdRunStart(args: Args): Promise<void> {
         `会话=${outcome.sessionId || '无原生会话'} 模型=${outcome.model || '未知'} ` +
         `用量=${outcome.tokens.known ? String(outcome.tokens.total) : '未知'}${outcome.reason ? ` 原因=${outcome.reason}` : ''}`,
     );
-    // 复核失败必须退出非零：包括真实进程退出 0 但回执校验未通过；失败用量照常可见。
-    if (outcome.status !== 'succeeded' || (nativeReview && !receiptOk)) proc.exitCode = 1;
+    // 复核或阶段校验失败必须退出非零：包括真实进程退出 0 但回执/会话/产物校验未通过；失败用量照常可见。
+    if (!stageSucceeded || outcome.status !== 'succeeded' || (nativeReview && !receiptOk)) proc.exitCode = 1;
   } finally {
     release();
   }

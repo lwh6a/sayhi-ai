@@ -51,6 +51,16 @@ export function knownTokens(p: {
 
 export type Provenance = 'live' | 'hook' | 'import';
 
+export type DenialEvidence = {
+  code: 'READ_ONLY_TOOL_DENIED';
+  deniedTools: string[];
+  executedTools: number;
+  hasSideEffects: boolean;
+  terminalStatus: string;
+  model: string;
+  sessionId: string;
+};
+
 export type EventRecord = {
   version: number;
   namespace: string;
@@ -73,6 +83,7 @@ export type EventRecord = {
   source: string;
   nativeId: string;
   reasonCode?: string;
+  evidence?: DenialEvidence;
   dedupKey: string;
 };
 
@@ -88,6 +99,7 @@ export type StageState = {
   terminal: string;
   reason: string;
   reasonCode?: string;
+  evidence?: DenialEvidence;
   patchSha256?: string;
   tokens: Tokens;
 };
@@ -499,6 +511,7 @@ export function newEvent(p: {
   source: string;
   nativeId?: string;
   reasonCode?: string;
+  evidence?: DenialEvidence;
   dedupKey: string;
 }): EventRecord {
   const now = new Date().toISOString();
@@ -524,6 +537,7 @@ export function newEvent(p: {
     source: p.source,
     nativeId: p.nativeId ?? '',
     ...(p.reasonCode ? { reasonCode: p.reasonCode } : {}),
+    ...(p.evidence ? { evidence: p.evidence } : {}),
     dedupKey: p.dedupKey,
   };
 }

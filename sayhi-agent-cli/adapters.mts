@@ -1,7 +1,7 @@
 // 三类客户端协议适配：只抽取公开文本、工具名、终态与用量。
 // 固定 argv、禁止 shell、任务简报经 stdin 传入；不落盘原始参数、环境与模型原始流。
 import { clearTimer, path, proc, setTimer, spawn, type Child } from './node.mts';
-import { digest, knownTokens, scrub, unknownTokens, UUID_RE, type Tokens } from './store.mts';
+import { digest, knownTokens, scrub, unknownTokens, UUID_RE, type DenialEvidence, type Tokens } from './store.mts';
 
 export type ClientName = 'claude' | 'mcode' | 'agy';
 export const CLIENT_NAMES: readonly string[] = ['claude', 'mcode', 'agy'];
@@ -19,11 +19,17 @@ export type Outcome = {
   reason: string;
   finalText: string;
   tools: number;
+  executedTools: number;
+  hasSideEffects: boolean;
   denied: number;
+  deniedTools: string[];
   turns: number;
   strict: boolean;
   /** 仅从 Claude 唯一可信失败终态或 Antigravity Opus 独立复核可信供应商 5h 限额失败终态识别；普通正文、工具与模糊 429 永远为 false。 */
   quota5h: boolean;
+  /** 仅从自主设计阶段 agy 唯一可信终态与结构化只读工具权限拒绝证据识别；零已执行工具、零副作用、已确认真实模型身份。 */
+  readOnlyToolDenied: boolean;
+  permissionDenial?: DenialEvidence;
 };
 
 export type Launch = {
@@ -122,6 +128,142 @@ const AGY_ERROR_OBJECT_KEYS: readonly string[] = [
   'rate_limit',
   'rateLimit',
 ];
+const READ_ONLY_TOOL_NAMES = new Set([
+  'read_file',
+  'view_file',
+  'view_file_outline',
+  'view_code_item',
+  'list_dir',
+  'list_directory',
+  'find_by_name',
+  'glob',
+  'grep',
+  'grep_search',
+  'search_files',
+  'read_directory',
+]);
+const TOOL_ID_RE = /^([A-Za-z][A-Za-z0-9_-]*)(?:\([\s\S]*\))?$/;
+const AGY_DENIED_STATUSES = new Set(['denied', 'permission_denied', 'cortex_step_status_denied']);
+const AGY_PRE_EXEC_STATUSES = new Set([
+  '',
+  'pending',
+  'waiting',
+  'waiting_for_permission',
+  'queued',
+  'created',
+  'cortex_step_status_pending',
+  'cortex_step_status_waiting',
+]);
+const AGY_EXECUTED_STATUSES = new Set([
+  'done',
+  'completed',
+  'success',
+  'succeeded',
+  'ok',
+  'executed',
+  'failed',
+  'error',
+  'cortex_step_status_done',
+  'cortex_step_status_completed',
+  'cortex_step_status_error',
+]);
+
+function isAgyDeniedStatus(status: string): boolean {
+  return AGY_DENIED_STATUSES.has(status.trim().toLowerCase());
+}
+
+function normalizeToolId(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const m = TOOL_ID_RE.exec(trimmed);
+  return m ? m[1]!.toLowerCase() : '';
+}
+
+function extractToolIdFromValue(val: unknown): string {
+  if (typeof val === 'string') return normalizeToolId(val);
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return '';
+  const nested = val as Json;
+  let found = '';
+  for (const nk of ['tool_name', 'toolName', 'name']) {
+    const nv = nested[nk];
+    if (typeof nv !== 'string' || !nv.trim()) continue;
+    const parsed = normalizeToolId(nv);
+    if (!parsed) return '';
+    if (found && found !== parsed) return '';
+    found = parsed;
+  }
+  return found;
+}
+
+function extractAgyStepToolName(step: Json, top: Json, stepType: string): { name: string; conflict: boolean } {
+  let found = '';
+  for (const src of [step, top]) {
+    for (const key of ['tool_name', 'toolName', 'tool', 'tool_call']) {
+      const val = src[key];
+      if (val === undefined || val === null) continue;
+      if (typeof val === 'string') {
+        if (!val.trim()) continue;
+        const parsed = normalizeToolId(val);
+        if (!parsed) return { name: '', conflict: true };
+        if (found && found !== parsed) return { name: '', conflict: true };
+        found = parsed;
+      } else if (typeof val === 'object' && !Array.isArray(val)) {
+        const nested = val as Json;
+        const hasNameField = ['tool_name', 'toolName', 'name'].some(
+          (nk) => typeof nested[nk] === 'string' && (nested[nk] as string).trim() !== '',
+        );
+        if (!hasNameField) continue;
+        const parsed = extractToolIdFromValue(nested);
+        if (!parsed) return { name: '', conflict: true };
+        if (found && found !== parsed) return { name: '', conflict: true };
+        found = parsed;
+      }
+    }
+  }
+  if (!found && stepType) {
+    const stripped = stepType.replace(/^cortex_step_type_/, '');
+    if (READ_ONLY_TOOL_NAMES.has(stripped)) found = stripped;
+  }
+  return { name: found, conflict: false };
+}
+
+function extractDeniedActionTool(item: unknown): string {
+  if (typeof item === 'string') return normalizeToolId(item);
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return '';
+  const o = item as Json;
+  const status = str(o.status).trim().toLowerCase();
+  if (status && !isAgyDeniedStatus(status)) return '';
+  let found = '';
+  for (const key of ['tool_name', 'toolName', 'tool', 'name']) {
+    const val = o[key];
+    if (val === undefined || val === null) continue;
+    if (typeof val === 'string') {
+      if (!val.trim()) continue;
+    } else if (typeof val === 'object' && !Array.isArray(val)) {
+      const nested = val as Json;
+      const hasNameField = ['tool_name', 'toolName', 'name'].some(
+        (nk) => typeof nested[nk] === 'string' && (nested[nk] as string).trim() !== '',
+      );
+      if (!hasNameField) continue;
+    }
+    const parsed = extractToolIdFromValue(val);
+    if (!parsed) return '';
+    if (found && found !== parsed) return '';
+    found = parsed;
+  }
+  if (found) return found;
+  let fallback = '';
+  for (const key of ['permission', 'rule', 'action']) {
+    const val = o[key];
+    if (val === undefined || val === null) continue;
+    if (typeof val === 'string' && !val.trim()) continue;
+    const parsed = extractToolIdFromValue(val);
+    if (!parsed) return '';
+    if (fallback && fallback !== parsed) return '';
+    fallback = parsed;
+  }
+  return fallback;
+}
 
 function isAgyErrorStepType(stepType: string): boolean {
   return stepType === 'error_message' || stepType === 'cortex_step_type_error_message';
@@ -354,6 +496,15 @@ function explicitProviderFiveHourQuota(o: Json): boolean {
   return failure && window && exhausted;
 }
 
+type AgyToolStep = {
+  toolName: string;
+  toolConflict: boolean;
+  executed: boolean;
+  enteredRunning: boolean;
+  denied: boolean;
+  finalStatus: string;
+};
+
 type State = {
   quota5hSignal: boolean;
   agyStepQuota5h: boolean;
@@ -388,6 +539,11 @@ type State = {
   stepDenied: number;
   deniedActionsOk: boolean;
   deniedActions: number;
+  agyToolSteps: Map<string, AgyToolStep>;
+  agyAnonToolSeq: number;
+  agyUnknownDeniedSteps: number;
+  agyDeniedActionTools: string[];
+  agyDeniedActionsAllReadOnly: boolean;
   turns: number;
 };
 
@@ -426,6 +582,11 @@ function newState(): State {
     stepDenied: 0,
     deniedActionsOk: false,
     deniedActions: 0,
+    agyToolSteps: new Map<string, AgyToolStep>(),
+    agyAnonToolSeq: 0,
+    agyUnknownDeniedSteps: 0,
+    agyDeniedActionTools: [],
+    agyDeniedActionsAllReadOnly: true,
     turns: 0, // 绝不默认 1：严格复核只认真实终态字段
   };
 }
@@ -717,39 +878,74 @@ function onAgy(o: Json, st: State, emit: Emit, l: Launch): void {
   if (event === 'step_update') {
     const step = obj(o.step_update);
     const stepType = (str(step.step_type) || str(o.step_type)).toLowerCase();
-    const tool = str(step.tool_name) || str(o.tool_name);
-    const state = str(step.status) || str(o.status);
-    if (state.toLowerCase() === 'denied') st.stepDenied += 1;
-    // step_type 含 tool，或 tool/tool_call/tool_name 非 null：一律视为工具，必须拦截。
+    const stateRaw = str(step.status) || str(o.status);
+    const lowState = stateRaw.trim().toLowerCase();
+    const id = str(step.id) || str(step.step_id) || str(o.step_id) || str(o.id);
+    const knownToolStep = Boolean(id && st.agyToolSteps.has(id));
+    const extractedTool = extractAgyStepToolName(step, o, stepType);
+    const tool = str(step.tool_name) || str(o.tool_name) || extractedTool.name;
+    if (isAgyDeniedStatus(lowState)) st.stepDenied += 1;
+    // step_type 含 tool，或 tool/tool_call/tool_name 非 null，或已知工具步骤更新，或只读工具步型：一律视为工具，必须拦截。
     const isTool =
+      knownToolStep ||
       stepType.includes('tool') ||
       present(step, 'tool') ||
       present(step, 'tool_call') ||
       present(step, 'tool_name') ||
       present(o, 'tool') ||
       present(o, 'tool_call') ||
-      present(o, 'tool_name');
+      present(o, 'tool_name') ||
+      Boolean(extractedTool.name);
     if (isTool) {
-      const id = str(step.id) || str(step.step_id) || str(o.step_id) || str(o.id);
+      const stepKey = id || `anon#${++st.agyAnonToolSeq}`;
+      let rec = st.agyToolSteps.get(stepKey);
+      if (!rec) {
+        rec = {
+          toolName: extractedTool.name,
+          toolConflict: extractedTool.conflict,
+          executed: false,
+          enteredRunning: false,
+          denied: false,
+          finalStatus: lowState,
+        };
+        st.agyToolSteps.set(stepKey, rec);
+      } else {
+        if (extractedTool.conflict) rec.toolConflict = true;
+        if (extractedTool.name) {
+          if (rec.toolName && rec.toolName !== extractedTool.name) rec.toolConflict = true;
+          else rec.toolName = extractedTool.name;
+        }
+        rec.finalStatus = lowState;
+      }
+      if (isAgyDeniedStatus(lowState)) {
+        rec.denied = true;
+      } else if (AGY_EXECUTED_STATUSES.has(lowState)) {
+        rec.executed = true;
+      } else if (!AGY_PRE_EXEC_STATUSES.has(lowState)) {
+        rec.enteredRunning = true;
+      }
       const key = id ? `${id}|${tool}|${stepType}` : '';
       if (!key || !st.toolSeen.has(key)) {
         if (key) st.toolSeen.add(key);
         st.tools += 1;
         emit({ type: 'tool', title: `工具 ${tool || '未知'}`, body: toolPath(step, l.cwd) || toolPath(o, l.cwd) });
       }
-    } else if (stepType) {
-      if (isAgyErrorStepType(stepType)) {
-        const stepMeta = inspectAgyErrorMetadata([step], true);
-        const topMeta = inspectAgyErrorMetadata([o], false);
-        if (stepMeta.quota5h || topMeta.quota5h) st.agyStepQuota5h = true;
-        const summary = stepMeta.quota5h
-          ? stepMeta.summary
-          : topMeta.quota5h
-            ? topMeta.summary
-            : stepMeta.summary || topMeta.summary;
-        if (summary) st.agyErrorText = summary;
+    } else {
+      if (isAgyDeniedStatus(lowState)) st.agyUnknownDeniedSteps += 1;
+      if (stepType) {
+        if (isAgyErrorStepType(stepType)) {
+          const stepMeta = inspectAgyErrorMetadata([step], true);
+          const topMeta = inspectAgyErrorMetadata([o], false);
+          if (stepMeta.quota5h || topMeta.quota5h) st.agyStepQuota5h = true;
+          const summary = stepMeta.quota5h
+            ? stepMeta.summary
+            : topMeta.quota5h
+              ? topMeta.summary
+              : stepMeta.summary || topMeta.summary;
+          if (summary) st.agyErrorText = summary;
+        }
+        emit({ type: 'step', title: `步骤 ${stepType}`, body: '' });
       }
-      emit({ type: 'step', title: `步骤 ${stepType}`, body: '' });
     }
     return;
   }
@@ -803,9 +999,18 @@ function onAgy(o: Json, st: State, emit: Emit, l: Launch): void {
   } else if (Array.isArray(deniedActions)) {
     st.deniedActionsOk = true;
     st.deniedActions = (deniedActions as unknown[]).length;
+    for (const item of deniedActions as unknown[]) {
+      const name = extractDeniedActionTool(item);
+      if (!name || !READ_ONLY_TOOL_NAMES.has(name)) {
+        st.agyDeniedActionsAllReadOnly = false;
+      } else {
+        st.agyDeniedActionTools.push(name);
+      }
+    }
   } else {
     st.deniedActionsOk = false; // 格式非法必须拦截
     st.deniedActions = 0;
+    st.agyDeniedActionsAllReadOnly = false;
   }
   st.denied = Math.max(st.stepDenied, st.deniedActions); // 保留步骤拒绝记录
   const usage = obj(r.usage);
@@ -926,6 +1131,117 @@ function agyAutonomousEditOk(st: State, l: Launch): boolean {
   return st.sessionId !== '' && st.denied === 0 && st.stepDenied === 0 && st.deniedActionsOk;
 }
 
+type AgyToolExecutionAudit = {
+  executedTools: number;
+  hasSideEffects: boolean;
+  deniedTools: string[];
+  allDeniedReadOnly: boolean;
+};
+
+function analyzeAgyToolExecution(st: State): AgyToolExecutionAudit {
+  let executedTools = 0;
+  let hasSideEffects = false;
+  let allDeniedReadOnly = st.agyDeniedActionsAllReadOnly && st.agyUnknownDeniedSteps === 0;
+  const deniedToolSet = new Set<string>();
+  for (const t of st.agyDeniedActionTools) deniedToolSet.add(t);
+  let pendingUnconfirmedCount = 0;
+  let unnamedDeniedStepCount = 0;
+  let totalDeniedOrPendingSteps = 0;
+  for (const rec of st.agyToolSteps.values()) {
+    if (rec.toolConflict) allDeniedReadOnly = false;
+    if (rec.executed) {
+      executedTools += 1;
+      hasSideEffects = true;
+      continue;
+    }
+    if (rec.denied && isAgyDeniedStatus(rec.finalStatus)) {
+      totalDeniedOrPendingSteps += 1;
+      if (rec.toolName) {
+        if (!READ_ONLY_TOOL_NAMES.has(rec.toolName)) allDeniedReadOnly = false;
+        else deniedToolSet.add(rec.toolName);
+      } else {
+        unnamedDeniedStepCount += 1;
+      }
+      continue;
+    }
+    if (!rec.enteredRunning && AGY_PRE_EXEC_STATUSES.has(rec.finalStatus)) {
+      totalDeniedOrPendingSteps += 1;
+      pendingUnconfirmedCount += 1;
+      if (rec.toolName) {
+        if (!READ_ONLY_TOOL_NAMES.has(rec.toolName)) allDeniedReadOnly = false;
+        else deniedToolSet.add(rec.toolName);
+      } else {
+        unnamedDeniedStepCount += 1;
+      }
+      continue;
+    }
+    executedTools += 1;
+    hasSideEffects = true;
+  }
+  if (pendingUnconfirmedCount > 0) {
+    if (
+      !st.deniedActionsOk ||
+      !st.agyDeniedActionsAllReadOnly ||
+      st.agyDeniedActionTools.length < totalDeniedOrPendingSteps
+    ) {
+      executedTools += pendingUnconfirmedCount;
+      hasSideEffects = true;
+      allDeniedReadOnly = false;
+    }
+  }
+  if (unnamedDeniedStepCount > 0) {
+    if (
+      !st.deniedActionsOk ||
+      !st.agyDeniedActionsAllReadOnly ||
+      st.agyDeniedActionTools.length < totalDeniedOrPendingSteps
+    ) {
+      allDeniedReadOnly = false;
+    }
+  }
+  const deniedTools = Array.from(deniedToolSet).sort();
+  if (deniedTools.length === 0) allDeniedReadOnly = false;
+  return { executedTools, hasSideEffects, deniedTools, allDeniedReadOnly };
+}
+
+// 仅在自主设计阶段且收到唯一可信终态与结构化只读工具权限拒绝证据（零已执行工具、零副作用、已确认模型与 UUID 会话）时识别。
+function agyTrustedDesignReadDenied(
+  st: State,
+  l: Launch,
+  status: Outcome['status'],
+  timedOut: boolean,
+  exitCode: number | null,
+  audit: AgyToolExecutionAudit,
+): DenialEvidence | undefined {
+  if (l.client !== 'agy' || l.autonomous !== true || l.stage !== 'design') return undefined;
+  if (timedOut || exitCode === null || status !== 'failed') return undefined;
+  if (st.quota5hSignal || st.agyStepQuota5h) return undefined;
+  if (st.inits !== 1 || st.terminals !== 1 || st.dupTerminal || st.terminal !== 'result') return undefined;
+  const terminalStatusAllowed =
+    (st.statusText === 'SUCCESS' && exitCode === 0) ||
+    st.statusText === 'ERROR' ||
+    st.statusText === 'DENIED' ||
+    st.statusText === 'PERMISSION_DENIED';
+  if (!terminalStatusAllowed) return undefined;
+  if (st.modelConflict || st.sessionConflict) return undefined;
+  if (!l.model || st.initModel !== l.model || st.model !== l.model) return undefined;
+  if (st.resultModel && st.resultModel !== l.model) return undefined;
+  if (!UUID_RE.test(st.sessionId)) return undefined;
+  if (st.initSessionId && st.initSessionId !== st.sessionId) return undefined;
+  if (!st.deniedActionsOk || st.denied <= 0) return undefined;
+  if (audit.executedTools !== 0 || audit.hasSideEffects || !audit.allDeniedReadOnly || audit.deniedTools.length === 0) {
+    return undefined;
+  }
+  return {
+    code: 'READ_ONLY_TOOL_DENIED',
+    deniedTools: audit.deniedTools,
+    executedTools: 0,
+    hasSideEffects: false,
+    terminalStatus: st.statusText,
+    model: st.model,
+    sessionId: st.sessionId,
+  };
+}
+
 // 客户端协议核实：重复成功终态一律失败；必须拿到真实会话、模型与唯一终态。
 function clientProtocolOk(st: State, l: Launch): boolean {
   if (st.dupTerminal) return false;
@@ -979,10 +1295,14 @@ export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
         reason: 'spawn_failed',
         finalText: '',
         tools: 0,
+        executedTools: 0,
+        hasSideEffects: false,
         denied: 0,
+        deniedTools: [],
         turns: 0,
         strict: false,
         quota5h: false,
+        readOnlyToolDenied: false,
       });
       return;
     }
@@ -1035,6 +1355,13 @@ export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
       }
       else if (exitCode !== 0) reason = `退出码 ${String(exitCode)}`;
       else if (!protocolOk) reason = '终态未通过协议核实（会话/模型/init/唯一终态/单轮/零工具/零拒绝）';
+      const agyAudit = l.client === 'agy' ? analyzeAgyToolExecution(st) : undefined;
+      const permissionDenial = agyAudit
+        ? agyTrustedDesignReadDenied(st, l, status, timedOut, exitCode, agyAudit)
+        : undefined;
+      if (permissionDenial) {
+        reason = `只读工具权限被拒（${permissionDenial.deniedTools.join(', ')}；零已执行工具、零副作用；终态=${permissionDenial.terminalStatus}）`;
+      }
       resolve({
         status,
         exitCode,
@@ -1046,7 +1373,10 @@ export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
         reason,
         finalText: st.finalText,
         tools: st.tools,
+        executedTools: agyAudit ? agyAudit.executedTools : st.tools,
+        hasSideEffects: agyAudit ? agyAudit.hasSideEffects : st.tools > 0,
         denied: st.denied,
+        deniedTools: agyAudit ? agyAudit.deniedTools : [],
         turns: st.turns,
         strict:
           l.client === 'agy' && (l.stage === 'review' || (l.autonomous === true && l.stage === 'design'))
@@ -1057,6 +1387,8 @@ export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
         quota5h:
           claudeTrustedQuota5h(st, l, status, timedOut, exitCode) ||
           agyTrustedQuota5h(st, l, status, timedOut, exitCode),
+        readOnlyToolDenied: permissionDenial !== undefined,
+        ...(permissionDenial ? { permissionDenial } : {}),
       });
     };
 
