@@ -72,6 +72,7 @@ export type EventRecord = {
   provenance: Provenance;
   source: string;
   nativeId: string;
+  reasonCode?: string;
   dedupKey: string;
 };
 
@@ -86,6 +87,8 @@ export type StageState = {
   exitCode: number | null;
   terminal: string;
   reason: string;
+  reasonCode?: string;
+  patchSha256?: string;
   tokens: Tokens;
 };
 
@@ -495,6 +498,7 @@ export function newEvent(p: {
   provenance: Provenance;
   source: string;
   nativeId?: string;
+  reasonCode?: string;
   dedupKey: string;
 }): EventRecord {
   const now = new Date().toISOString();
@@ -519,6 +523,7 @@ export function newEvent(p: {
     provenance: p.provenance,
     source: p.source,
     nativeId: p.nativeId ?? '',
+    ...(p.reasonCode ? { reasonCode: p.reasonCode } : {}),
     dedupKey: p.dedupKey,
   };
 }

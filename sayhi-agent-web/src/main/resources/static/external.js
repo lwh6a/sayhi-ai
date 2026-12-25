@@ -1,4 +1,4 @@
-/* 外部执行时间线页面：只读展示 + 本人审批。全部同源请求，不使用 innerHTML / inline JS。 */
+/* 外部执行工作台：可读执行经过 + 本人审批。全部同源请求，不使用 innerHTML / inline JS。 */
 (function () {
   'use strict';
 
@@ -8,12 +8,18 @@
     runKey: '',
     cursor: '',
     expanded: {},
+    openSections: {},
     sigs: {},
     nodes: {},
+    rawList: [],
+    rawLimit: 100,
+    rawSig: '',
     known: 0,
     detail: null,
     aggregate: null,
     frozen: null,
+    sortOrder: 'asc',
+    pendingHash: '',
     typeFilter: 'all',
     stageFilter: 'all',
     agentFilter: 'all',
@@ -51,7 +57,7 @@
 
   var STATUS_LABEL = {
     pending: '未开始',
-    waiting: '当前空闲 / 等待后续安排',
+    waiting: '等待后续安排',
     running: '进行中',
     in_progress: '进行中',
     'in-progress': '进行中',
@@ -64,7 +70,7 @@
     awaiting_review: '待复核',
     done: '已完成',
     completed: '已完成',
-    'discussion-complete': '讨论已结束',
+    'discussion-complete': '纯讨论已完成',
     'patch-unready': '补丁待复核',
     review_recorded: '复核已记录',
     awaiting_user: '待本人审批',
@@ -85,6 +91,7 @@
     needs_changes: '需修改',
     'awaiting-approval': '待本人审批',
     awaiting_approval: '待本人审批',
+    paused: '已暂停',
     created: '已创建'
   };
 
@@ -97,6 +104,8 @@
 
   var AGENT_KEY = {
     codex: 'codex',
+    hub: 'hub',
+    'hub-autonomy': 'hub',
     claude: 'claude',
     'claude code': 'claude',
     'claude-code': 'claude',
@@ -104,12 +113,36 @@
     'minimax code': 'mcode',
     'minimax-code': 'mcode',
     agy: 'antigravity',
-    antigravity: 'antigravity'
+    antigravity: 'antigravity',
+    kimi: 'kimi',
+    glm: 'glm'
   };
 
-  var AGENT_LABEL = { codex: 'Codex', claude: 'Claude Code', mcode: 'MiniMax Code', antigravity: 'Antigravity' };
+  var AGENT_LABEL = {
+    codex: 'Codex',
+    hub: 'Hub 调度',
+    claude: 'Claude Code',
+    mcode: 'MiniMax Code',
+    antigravity: 'Antigravity',
+    kimi: 'Kimi',
+    glm: 'GLM'
+  };
 
-  var AGENT_ORDER = ['codex', 'claude', 'mcode', 'antigravity'];
+  var AGENT_BADGE = {
+    codex: 'CX',
+    hub: 'HB',
+    claude: 'CC',
+    mcode: 'MC',
+    antigravity: 'AG',
+    kimi: 'KM',
+    glm: 'GL'
+  };
+
+  var AGENT_ORDER = ['codex', 'claude', 'mcode', 'antigravity', 'hub', 'kimi', 'glm'];
+
+  var MARK_REPORT = '@@' + 'REPORT';
+  var MARK_EDIT = '@@' + 'EDIT ';
+  var MARK_END = '@@' + 'END';
 
   function qs(id) {
     return document.getElementById(id);
@@ -147,6 +180,15 @@
     return isNaN(d.getTime()) ? iso : d.toLocaleString('zh-CN', { hour12: false });
   }
 
+  function shortTime(iso) {
+    if (!iso) return '';
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return String(iso);
+    var mm = String(d.getMonth() + 1).padStart(2, '0');
+    var dd = String(d.getDate()).padStart(2, '0');
+    return mm + '-' + dd + ' ' + d.toTimeString().slice(0, 8);
+  }
+
   function label(map, value) {
     if (value === null || value === undefined || value === '') return '未知';
     var key = String(value);
@@ -156,7 +198,7 @@
   function statusText(v) {
     if (v === null || v === undefined || v === '') return '未知';
     var key = String(v);
-    return STATUS_LABEL[key] || STATUS_LABEL[key.toLowerCase()] || '其他';
+    return STATUS_LABEL[key] || STATUS_LABEL[key.toLowerCase()] || key;
   }
 
   function num(v) {
@@ -178,28 +220,62 @@
     return AGENT_LABEL[k] || String(v);
   }
 
+  function agentBadge(v) {
+    var k = agentKeyOf(v);
+    if (!k) return 'AI';
+    if (AGENT_BADGE[k]) return AGENT_BADGE[k];
+    return String(v).trim().slice(0, 2).toUpperCase();
+  }
+
   function isCodex(v) {
     return agentKeyOf(v) === 'codex';
   }
 
+  function isFailState(status) {
+    var s = String(status === null || status === undefined ? '' : status).toLowerCase();
+    return s === 'failed' || s === 'error' || s === 'blocked' || s === 'rejected' ||
+      s === 'interrupted' || s === 'aborted' || s === 'canceled' || s === 'cancelled';
+  }
+
+  function isRunningState(status) {
+    var s = String(status === null || status === undefined ? '' : status).toLowerCase();
+    return s === 'running' || s === 'in_progress' || s === 'in-progress' ||
+      s === 'active' || s === 'started' || s === 'reviewing' || s === 'created';
+  }
+
+  function isDoneState(status) {
+    var s = String(status === null || status === undefined ? '' : status).toLowerCase();
+    return s === 'done' || s === 'completed' || s === 'discussion-complete' ||
+      s === 'success' || s === 'succeeded' || s === 'finished' || s === 'approved';
+  }
+
   function dotClass(status) {
     var s = String(status === null || status === undefined ? '' : status).toLowerCase();
-    if (s === 'done' || s === 'completed' || s === 'discussion-complete' || s === 'success' || s === 'succeeded' || s === 'finished' || s === 'approved') return 'dot ok';
-    if (s === 'failed' || s === 'error' || s === 'blocked' || s === 'rejected' || s === 'interrupted' || s === 'aborted' || s === 'canceled' || s === 'cancelled') return 'dot bad';
-    if (s === 'waiting' || s === 'pending' || s === 'queued' || s === 'patch-unready' || s === 'needs_review' || s === 'needs-review' || s === 'awaiting_review' || s === 'awaiting-approval' || s === 'awaiting_approval' || s === 'needs_changes' || s === 'changes_requested' || s === 'changes-requested') return 'dot warn';
-    if (s === 'running' || s === 'in_progress' || s === 'in-progress' || s === 'active' || s === 'started' || s === 'reviewing' || s === 'created') return 'dot run';
+    if (s === 'awaiting_user' || s === 'awaiting-approval' || s === 'awaiting_approval') return 'dot approval';
+    if (isDoneState(s)) return 'dot ok';
+    if (isFailState(s)) return 'dot bad';
+    if (s === 'waiting' || s === 'pending' || s === 'queued' || s === 'patch-unready' ||
+      s === 'needs_review' || s === 'needs-review' || s === 'awaiting_review' ||
+      s === 'needs_changes' || s === 'changes_requested' || s === 'changes-requested') return 'dot warn';
+    if (isRunningState(s)) return 'dot run';
     return 'dot';
   }
 
-  var PREVIEW_LIMIT = 180;
+  var PREVIEW_LIMIT = 220;
 
-  function previewOf(text) {
-    var s = String(text === null || text === undefined ? '' : text);
-    if (s.length <= PREVIEW_LIMIT) return { short: true, text: s };
-    var cut = s.slice(0, PREVIEW_LIMIT);
-    var nl = cut.lastIndexOf('\n');
-    if (nl > 60) cut = cut.slice(0, nl);
-    return { short: false, text: cut + ' …' };
+  function previewOf(text, limit) {
+    var max = limit || PREVIEW_LIMIT;
+    var s = String(text === null || text === undefined ? '' : text).trim();
+    if (!s) return { short: true, text: '' };
+    var lines = s.split(/\r?\n/);
+    if (s.length <= max && lines.length <= 5) return { short: true, text: s };
+    var clipped = lines.slice(0, 5).join('\n');
+    if (clipped.length > max) {
+      clipped = clipped.slice(0, max);
+      var nl = clipped.lastIndexOf('\n');
+      if (nl > 70) clipped = clipped.slice(0, nl);
+    }
+    return { short: false, text: clipped.trim() + ' …' };
   }
 
   function provenanceText(ev) {
@@ -210,11 +286,28 @@
       return 'Hook 实时 · codex-hook:PostModelRequest';
     }
     if (ev.type === 'usage') return ev.provenance === 'import' ? '导入' : '计量来源未知';
-    if (ev.type === 'review' && ev.source === 'native-review') return '本机原生 · native-review';
-    if (ev.type === 'review' && ev.source === 'scheduler-review') return '调度导入 · scheduler-review';
+    if (ev.type === 'review' && ev.source === 'native-review') return '本机原生复核';
+    if (ev.type === 'review' && ev.source === 'scheduler-review') return '调度导入复核';
+    if (String(ev.source || '').indexOf('review-part|') === 0) return '分片独立复核';
+    if (ev.source === 'codex-dispatch') return 'Codex 调度';
+    if (ev.source === 'hub-autonomy') return 'Hub 自动调度';
     if (ev.provenance === 'hook') return 'Hook 实时';
     if (ev.provenance === 'import') return '导入';
     return '实时';
+  }
+
+  function invocationText(ev) {
+    var src = String((ev && ev.source) || '');
+    if (src === 'cli:agy') return '通过 Antigravity CLI 调用';
+    if (src === 'cli:claude') return '通过 Claude Code CLI 调用';
+    if (src === 'cli:mcode') return '通过 MiniMax Code CLI 调用';
+    if (src === 'native-review') return '本机原生只读复核';
+    if (src === 'scheduler-review') return '调度导入复核结果';
+    if (src.indexOf('review-part|') === 0) return '分片独立复核';
+    if (src === 'codex-dispatch') return 'Codex 调度指令';
+    if (src === 'hub-autonomy') return '本机 Hub 自动调度';
+    if (src.indexOf('cli:') === 0) return '通过 ' + src.slice(4) + ' CLI 调用';
+    return src ? src : provenanceText(ev);
   }
 
   function copyLink(url) {
@@ -252,6 +345,11 @@
     return '合计 ' + num(t.total) + (t.cacheIncluded ? '（含缓存）' : '') + ' · ' + parts.join(' · ');
   }
 
+  function tokensShort(t) {
+    if (!t || !t.known) return '用量未上报';
+    return num(t.total) + ' Token';
+  }
+
   function kindOf(ev) {
     if (ev.type === 'usage') return 'usage';
     return GROUP[ev.type] || 'talk';
@@ -265,6 +363,425 @@
     return 'event k-' + kindOf(ev);
   }
 
+  var RAW_PAGE_SIZE = 100;
+  var INNER_PAGE_SIZE = 30;
+
+  function isQuota5h(code) {
+    return String(code || '').toUpperCase() === 'QUOTA_5H';
+  }
+
+  function normalizeCompare(text) {
+    return String(text === null || text === undefined ? '' : text).replace(/\s+/g, ' ').trim();
+  }
+
+  function hasNegativeSuccess(text) {
+    return /(未成功|不成功|没成功|没有成功|unsuccessful|not\s+succeed)/i.test(String(text || ''));
+  }
+
+  function hasBlockingFlag(text) {
+    var s = String(text || '');
+    if (!s) return false;
+    if (/\bBLOCK\b/i.test(s)) return true;
+    var cleaned = s.replace(/(?:无阻断|没有阻断|非阻断|不阻断|零阻断|0\s*[个项条]?\s*阻断|阻断\s*[:：=]?\s*0\b|no\s+block(?:er|ing)s?|block(?:er|ing)s?\s*[:=]\s*0\b)/gi, '');
+    return /(阻断|blocker|blocking)/i.test(cleaned);
+  }
+
+  function isReviewPartEvent(ev) {
+    if (!ev) return false;
+    if (ev.source === 'hub-autonomy' || ev.source === 'codex-dispatch') return false;
+    if (String(ev.source || '').indexOf('review-part|') === 0) return true;
+    var t = String(ev.title || '').trim();
+    return /^分片独立复核\s*\d+\s*\/\s*\d+/.test(t) || /分片独立复核[\s\S]*非审批回执/.test(t);
+  }
+
+  function isExplicitHandoffTitle(title) {
+    return /^(?:调度交接|交给|交由|派给|指派|交接[：:\s])/.test(String(title || '').trim());
+  }
+
+  function extractBlockLines(text) {
+    var out = [];
+    var lines = String(text || '').split(/\r?\n/);
+    for (var i = 0; i < lines.length; i += 1) {
+      var m = /^\s*(?:[-*•]\s*|\d+[.)、]\s*)?BLOCK\s*[:：]\s*(.+)$/i.exec(lines[i]);
+      if (m) {
+        var msg = m[1].trim();
+        if (msg) out.push(msg);
+      }
+    }
+    return out;
+  }
+
+  function leadingVerdictOf(text) {
+    var lines = String(text || '').split(/\r?\n/);
+    for (var i = 0; i < lines.length; i += 1) {
+      var tr = lines[i].trim();
+      if (!tr) continue;
+      if (/^[0-9a-f]{40,64}$/i.test(tr) || /^(?:[a-z0-9_.-]*(?:sha256|hash)\s*[:=]|(?:COVERED|FULL_PATCH)\s*[:=\s]\s*[0-9a-f]{32,64})/i.test(tr)) continue;
+      var m = /^(CHANGES_REQUESTED|BLOCK|FAIL|PASS)(?:\s+[0-9a-f]{32,64})?(?:$|\s*[:：\-—]|\s*$)/i.exec(tr);
+      return m ? m[1].toUpperCase() : '';
+    }
+    return '';
+  }
+
+  function parseReviewPart(ev) {
+    var title = String((ev && ev.title) || '').trim();
+    var source = String((ev && ev.source) || '').trim();
+    var body = String((ev && ev.body) || '');
+    var pm = /(\d+)\s*\/\s*(\d+)/.exec(title) || /(\d+)\s*\/\s*(\d+)/.exec(source);
+    var idx = pm ? Number(pm[1]) : 0;
+    var total = pm ? Number(pm[2]) : 0;
+    var partLabel = (idx > 0 && total > 0) ? (idx + '/' + total) : '';
+    var lead = leadingVerdictOf(body);
+    var blocks = extractBlockLines(body);
+    var verdict = lead;
+    if (!verdict && blocks.length) verdict = 'CHANGES_REQUESTED';
+    if (!verdict) {
+      if (/\bCHANGES_REQUESTED\b|需修改/i.test(title)) verdict = 'CHANGES_REQUESTED';
+      else if (/\bFAIL\b|未通过|不通过/i.test(title)) verdict = 'FAIL';
+      else if (/\bPASS\b/i.test(title)) verdict = 'PASS';
+    }
+    if (verdict === 'PASS' && blocks.length) verdict = 'CHANGES_REQUESTED';
+    var reply = extractReadableReply(body, true);
+    var needChanges = verdict === 'CHANGES_REQUESTED' || verdict === 'BLOCK' || blocks.length > 0;
+    var failed = needChanges || verdict === 'FAIL' || (!verdict && isEventFailLike(ev));
+    return {
+      ev: ev,
+      index: idx,
+      total: total,
+      label: partLabel,
+      verdict: verdict,
+      blocks: blocks,
+      reply: reply,
+      needChanges: needChanges,
+      failed: failed,
+      noConclusion: !failed && !verdict && !blocks.length && (!body.trim() || !reply.text),
+      passed: !failed && verdict === 'PASS'
+    };
+  }
+
+  function sumReviewPartTokens(parts) {
+    var seen = Object.create(null);
+    var out = { known: false, total: 0, input: 0, output: 0, cacheRead: 0, cacheCreation: 0, cacheIncluded: false };
+    for (var i = 0; i < parts.length; i += 1) {
+      var p = parts[i];
+      if (!p || !p.tokens || !p.tokens.known) continue;
+      var dk = p.sessionId || p.source || p.title || String(i);
+      if (seen[dk]) continue;
+      seen[dk] = true;
+      out.known = true;
+      out.total += Number(p.tokens.total || 0);
+      out.input += Number(p.tokens.input || 0);
+      out.output += Number(p.tokens.output || 0);
+      out.cacheRead += Number(p.tokens.cacheRead || 0);
+      out.cacheCreation += Number(p.tokens.cacheCreation || 0);
+      if (p.tokens.cacheIncluded) out.cacheIncluded = true;
+    }
+    return out.known ? out : null;
+  }
+
+  function isQuotaErrorText(text) {
+    var s = String(text || '').trim();
+    if (!s) return false;
+    var head = s.split(/\r?\n/).slice(0, 3).join(' ');
+    return /(?:exceeded\s+the\s+5[- ]?hour\s+(?:usage\s+)?quota|(?:API\s+Error\s*:|Request\s+rejected\s*\(429\))[\s\S]{0,160}(?:5[- ]?hour\s+(?:usage\s+)?quota|五小时限额))/i.test(head);
+  }
+
+  function extractQuotaResetTime(text) {
+    var s = String(text || '');
+    if (!s) return '';
+    var m = /(?:will\s+reset\s+at|reset\s+at|重置时间[：:]?)\s*([0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}(?::[0-9]{2})?(?:\s*[+-][0-9]{2}:?[0-9]{2}(?:\s+[A-Z]{2,5})?)?)/i.exec(s);
+    if (!m) return '';
+    var raw = m[1].trim();
+    var p = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)/.exec(raw);
+    return p ? (p[1] + ' ' + p[2]) : raw;
+  }
+
+  function humanizeInvocation(raw) {
+    var s = String(raw || '').trim();
+    if (!s) return '';
+    if (s === 'cli:agy') return '通过 Antigravity CLI 调用';
+    if (s === 'cli:claude') return '通过 Claude Code CLI 调用';
+    if (s === 'cli:mcode') return '通过 MiniMax Code CLI 调用';
+    if (s.indexOf('cli:') === 0) return '通过 ' + s.slice(4) + ' CLI 调用';
+    return s;
+  }
+
+  function parseHubDispatch(text) {
+    var s = String(text || '').trim();
+    if (!s) return null;
+    if (!/(?:^|[\s·|;；])(?:Agent|调用方式|模型|任务)\s*[=：:]/i.test(s)) return null;
+    var out = { agent: '', role: '', invocation: '', model: '', task: '', reason: '', extra: [] };
+    var norm = s.replace(/\s*[·|]\s*(?=(?:Agent|角色|调用方式|模型|任务|阶段|原因|说明)\s*[=：:])/gi, '\n');
+    var lines = norm.split(/\r?\n/);
+    var curKey = '';
+    for (var i = 0; i < lines.length; i += 1) {
+      var line = lines[i].trim();
+      if (!line) continue;
+      var m = /^(Agent|角色|调用方式|模型|任务|阶段|原因|说明)\s*[=：:]\s*(.*)$/i.exec(line);
+      if (m) {
+        var k = m[1].toLowerCase();
+        var v = m[2].trim();
+        curKey = k;
+        if (k === 'agent') out.agent = v;
+        else if (k === '角色') out.role = v;
+        else if (k === '调用方式') out.invocation = humanizeInvocation(v);
+        else if (k === '模型') out.model = v;
+        else if (k === '任务') out.task = v;
+        else if (k === '原因' || k === '说明') out.reason = out.reason ? (out.reason + '\n' + v) : v;
+      } else if (curKey === '任务') {
+        out.task = out.task ? (out.task + '\n' + line) : line;
+      } else if (curKey === '原因' || curKey === '说明') {
+        out.reason = out.reason ? (out.reason + '\n' + line) : line;
+      } else {
+        out.extra.push(line);
+      }
+    }
+    if (!out.agent && !out.invocation && !out.task && !out.model) return null;
+    return out;
+  }
+
+  function inferAgentKeyFromText(text) {
+    var s = String(text || '').toLowerCase();
+    if (!s) return '';
+    if (/antigravity|\bagy\b|\bneon\b/.test(s)) return 'antigravity';
+    if (/claude/.test(s)) return 'claude';
+    if (/minimax|\bmcode\b/.test(s)) return 'mcode';
+    if (/\bcodex\b/.test(s)) return 'codex';
+    if (/\bkimi\b/.test(s)) return 'kimi';
+    if (/\bglm\b/.test(s)) return 'glm';
+    return '';
+  }
+
+  function inferClientKeyFromText(text) {
+    var s = String(text || '').toLowerCase();
+    if (!s) return '';
+    if (/claude\s*code|\bcli:claude\b/.test(s)) return 'claude';
+    if (/antigravity|\bagy\b|\bcli:agy\b/.test(s)) return 'antigravity';
+    if (/minimax\s*code|\bmcode\b|\bcli:mcode\b/.test(s)) return 'mcode';
+    if (/\bcodex\b/.test(s)) return 'codex';
+    return '';
+  }
+
+  function extractModelFromLead(lead, title, targetAgent) {
+    var s = String(lead || '').trim();
+    if (s) {
+      var segs = s.split(/[，,；;·|]+/);
+      for (var i = 0; i < segs.length; i += 1) {
+        var seg = segs[i].trim();
+        if (!seg || /^(?:通过|使用|调用|隔离副本|只读)/.test(seg)) continue;
+        if (/\b(?:kimi|glm|opus|sonnet|haiku|neon|gemini|minimax|deepseek|qwen|gpt)\b/i.test(seg)) {
+          return seg.replace(/^模型\s*[=：:]?\s*/, '').trim();
+        }
+      }
+    }
+    var t = String(title || '');
+    if (!targetAgent || targetAgent === 'claude' || targetAgent === 'antigravity') {
+      var km = /\b(kimi(?:\s+k[\d.]+(?:\s+pro)?)?|glm[- ]?[\d.]+\w*|opus(?:\s*[\d.]+)?|sonnet(?:\s*[\d.]+)?|gemini[- ]?[\d.]+\S*|neon)\b/i.exec(t);
+      if (km) return km[1].trim();
+    }
+    return '';
+  }
+
+  function extractRoleFromTitle(title) {
+    var t = String(title || '').trim();
+    if (!t) return '';
+    var parts = t.split(/\s*[·|／/—–]\s*/);
+    if (parts.length >= 2) {
+      for (var i = parts.length - 1; i >= 0; i -= 1) {
+        var seg = parts[i].trim();
+        if (!seg || seg.length > 24) continue;
+        if (/^(?:交给|交由|派给|指派|调用|切换|改由|阶段开始|阶段未成功|阶段完成|接续|继续|实现|修复|开发|编写|排查|优化|重构|新增|修改|更新|完善|补齐|清理|合入|提交|处理|解决|支持|改造|升级|集成|(?:只|仅|重新|二次)?复核.+|(?:只|仅)?(?:审查|检查|核对|验证).+)/.test(seg)) continue;
+        if (/^(?:antigravity|agy|claude(?:\s*code)?|minimax(?:\s*code)?|mcode|codex|hub|kimi|glm|neon|design|develop|review|orchestrate)$/i.test(seg)) continue;
+        return seg;
+      }
+    }
+    return '';
+  }
+
+  function parseHandoffMeta(ev) {
+    var title = String((ev && ev.title) || '').trim();
+    var body = String((ev && ev.body) || '').trim();
+    var hub = parseHubDispatch(body) || parseHubDispatch(title);
+    var dispatcher = ev.source === 'hub-autonomy' ? 'Hub 调度' :
+      (agentName(ev.agent) || (ev.source === 'codex-dispatch' ? 'Codex' : '调度者'));
+    var role = (hub && hub.role) || extractRoleFromTitle(title);
+    var invocation = (hub && hub.invocation) || '';
+    var task = '';
+    if (hub) {
+      task = [hub.task, hub.reason, hub.extra.join('\n')].filter(Boolean).join('\n').trim();
+    } else if (body) {
+      var m = /^((?:通过|使用)[^。\n]{2,120}?(?:调用|CLI|Claude\s*Code|Antigravity|MiniMax\s*Code)[^。\n]{0,120})[。]\s*([\s\S]*)$/.exec(body);
+      if (m) {
+        invocation = m[1].trim();
+        task = m[2].trim() || body;
+      } else {
+        task = body;
+      }
+    }
+    var targetAgent = inferClientKeyFromText(invocation) ||
+      (hub && hub.agent ? (agentKeyOf(hub.agent) || inferAgentKeyFromText(hub.agent)) : '') ||
+      inferClientKeyFromText(title) ||
+      inferClientKeyFromText(body.slice(0, 160)) ||
+      inferAgentKeyFromText(title) ||
+      inferAgentKeyFromText(body.slice(0, 120));
+    var model = (hub && hub.model) || (ev && ev.model) || extractModelFromLead(invocation, title, targetAgent);
+    if (!model && hub && hub.agent && agentKeyOf(hub.agent) !== targetAgent) {
+      model = hub.agent;
+    }
+    if (!task && title) {
+      if (!/^交给\s*/.test(title)) {
+        task = title;
+      } else {
+        var tp = title.split(/\s*[·|／/—–]\s*/);
+        if (tp.length >= 2 && tp[tp.length - 1].trim() !== role) {
+          task = tp.slice(1).join(' · ').trim();
+        }
+      }
+    }
+    return {
+      dispatcher: dispatcher,
+      role: role,
+      targetAgent: targetAgent,
+      invocation: invocation,
+      model: model,
+      task: task,
+      title: title,
+      time: ev.time || '',
+      isHub: !!hub
+    };
+  }
+
+  function hasReviewablePatch(d) {
+    if (!d) return false;
+    if (d.diff && d.diff.length) return true;
+    if (d.gate && (d.gate.ready || d.gate.patchSha256)) return true;
+    if (d.review && d.review.present) return true;
+    return false;
+  }
+
+  function extractBriefGoal(brief) {
+    if (!brief) return '';
+    var lines = String(brief).split(/\r?\n/);
+    var kept = [];
+    for (var i = 0; i < lines.length; i += 1) {
+      var line = lines[i].trim().replace(/^#+\s*/, '');
+      if (!line) {
+        if (kept.length) break;
+        continue;
+      }
+      if (/^[-=*_]{3,}$/.test(line)) continue;
+      kept.push(line);
+      if (kept.join(' ').length >= 160 || kept.length >= 2) break;
+    }
+    var out = kept.join(' ').trim();
+    return out.length > 180 ? out.slice(0, 178) + ' …' : out;
+  }
+
+  function mkReply(text, raw, kind) {
+    return { text: text || '', hasRawExtra: !!raw, rawExtra: raw || '', rawKind: kind || '', editFiles: [], editCount: 0, hashes: [] };
+  }
+
+  function extractReadableReply(raw, isReview) {
+    var text = String(raw === null || raw === undefined ? '' : raw).trim();
+    if (!text) return mkReply();
+    var lines = text.split(/\r?\n/);
+    var hasMarker = false;
+    for (var i = 0; i < lines.length; i += 1) {
+      var tr = lines[i].trim();
+      if (tr === MARK_REPORT || tr.indexOf(MARK_EDIT) === 0) {
+        hasMarker = true;
+        break;
+      }
+    }
+    if (hasMarker) {
+      var mode = 'none';
+      var reportLines = [];
+      var editFiles = [];
+      var seenFiles = Object.create(null);
+      var editCount = 0;
+      for (var j = 0; j < lines.length; j += 1) {
+        var line = lines[j];
+        var trimmed = line.trim();
+        if (trimmed === MARK_REPORT) {
+          mode = 'report';
+          continue;
+        }
+        if (trimmed.indexOf(MARK_EDIT) === 0) {
+          mode = 'edit';
+          editCount += 1;
+          var fname = trimmed.slice(MARK_EDIT.length).trim().split(/\s+/)[0] || '';
+          if (fname && !seenFiles[fname]) {
+            seenFiles[fname] = true;
+            editFiles.push(fname);
+          }
+          continue;
+        }
+        if (trimmed === MARK_END) {
+          mode = 'none';
+          continue;
+        }
+        if (mode === 'report') reportLines.push(line);
+      }
+      var reportText = reportLines.join('\n').trim();
+      if (!reportText && editCount > 0) {
+        reportText = '提交了 ' + num(editCount) + ' 处代码变更块' +
+          (editFiles.length ? '（' + editFiles.join('、') + '）' : '') + '，具体代码已收入下方原始文稿。';
+      }
+      return {
+        text: reportText || text,
+        hasRawExtra: editCount > 0,
+        rawExtra: text,
+        editFiles: editFiles,
+        editCount: editCount,
+        hashes: []
+      };
+    }
+
+    var hashes = [];
+    var cleaned = [];
+    var strippedAny = false;
+    for (var k = 0; k < lines.length; k += 1) {
+      var ln = lines[k];
+      var tln = ln.trim();
+      if (!tln && cleaned.length === 0) continue;
+      if (/^[0-9a-f]{40,64}$/i.test(tln)) {
+        hashes.push(tln);
+        strippedAny = true;
+        continue;
+      }
+      var labeledHash = /^(?:[a-z0-9_.-]*(?:sha256|hash)|patch[_\s-]?sha256|review[_\s-]?sha256)\s*[:=]\s*([0-9a-f]{32,64})$/i.exec(tln) ||
+        (isReview && /^(?:COVERED|FULL_PATCH)\s*[:=\s]\s*(?:sha256[:=])?([0-9a-f]{32,64})(?:[\s,]+[0-9a-f]{32,64})*$/i.exec(tln));
+      if (labeledHash) {
+        hashes.push(labeledHash[1]);
+        strippedAny = true;
+        continue;
+      }
+      var verdictHash = /^(PASS|FAIL|BLOCK|CHANGES_REQUESTED)\s+([0-9a-f]{32,64})(.*)$/i.exec(tln);
+      if (verdictHash) {
+        hashes.push(verdictHash[2]);
+        strippedAny = true;
+        var rest = verdictHash[3].trim();
+        if (rest) cleaned.push(rest);
+        else if (!isReview) cleaned.push(verdictHash[1]);
+        continue;
+      }
+      if (isReview && /^(PASS|FAIL|BLOCK|CHANGES_REQUESTED)$/i.test(tln) && cleaned.length === 0 && lines.length > 1) {
+        strippedAny = true;
+        continue;
+      }
+      cleaned.push(ln);
+    }
+    var outText = cleaned.join('\n').trim();
+    if (!outText && !(isReview && strippedAny)) outText = text;
+    return {
+      text: outText,
+      hasRawExtra: strippedAny && outText !== text,
+      rawExtra: text,
+      editFiles: [],
+      editCount: 0,
+      hashes: hashes
+    };
+  }
   async function api(path, options) {
     var opts = options || {};
     opts.headers = Object.assign({ Accept: 'application/json' }, opts.headers || {});
@@ -312,9 +829,10 @@
     }
   }
 
-  function syncUrl() {
+  function syncUrl(keepHash) {
+    var hash = keepHash && location.hash ? location.hash : '';
     var url = '/external.html?project=' + encodeURIComponent(state.projectId) +
-      '&run=' + encodeURIComponent(state.runId);
+      '&run=' + encodeURIComponent(state.runId) + hash;
     try {
       history.replaceState(null, '', url);
     } catch (e) {
@@ -322,9 +840,10 @@
     }
   }
 
-  async function loadRuns() {
+  async function loadRuns(keepHash) {
     var projectId = state.projectId;
     var gen = state.gen;
+    var preserve = arguments.length === 0 ? true : !!keepHash;
     try {
       var runs = await api('/api/external/projects/' + encodeURIComponent(projectId) + '/runs');
       if (projectId !== state.projectId || gen !== state.gen) return;
@@ -337,7 +856,7 @@
         return (r.title || '未命名') + ' · ' + label(STATUS_LABEL, r.state) + ' · ' + short(r.runId);
       }, state.runId);
       state.runId = qs('run').value;
-      syncUrl();
+      syncUrl(preserve);
       await loadDetail(true);
     } catch (e) {
       if (projectId === state.projectId && gen === state.gen) {
@@ -346,11 +865,55 @@
     }
   }
 
-  // ---------- 详情 ----------
+  // ---------- 详情与锚点 ----------
 
   function detailUrl(after) {
     var base = '/api/external/projects/' + encodeURIComponent(state.projectId) + '/runs/' + encodeURIComponent(state.runId);
     return after ? base + '?after=' + encodeURIComponent(after) : base;
+  }
+
+  function revealSection(hash, smooth) {
+    if (!hash || hash.charAt(0) !== '#') return false;
+    var id = hash.slice(1);
+    if (!id) return false;
+    var target = qs(id);
+    if (!target || target.hidden) return false;
+    var details = null;
+    if (target.tagName === 'DETAILS') {
+      details = target;
+    } else if (target.firstElementChild && target.firstElementChild.tagName === 'DETAILS') {
+      details = target.firstElementChild;
+    } else if (target.closest) {
+      details = target.closest('details');
+    }
+    if (details && !details.open) {
+      details.open = true;
+      var sec = details.getAttribute('data-section');
+      if (sec) state.openSections[sec] = true;
+      if (details.id === 'rawEventsDrawer') {
+        state.expanded.__rawDrawer = true;
+        state.rawSig = '';
+        paintEvents();
+      }
+    }
+    requestAnimationFrame(function () {
+      try {
+        target.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'start' });
+      } catch (e) {
+        target.scrollIntoView();
+      }
+    });
+    return true;
+  }
+
+  function resetSectionDrawers() {
+    var list = document.querySelectorAll('details.section-details');
+    for (var i = 0; i < list.length; i += 1) {
+      var sec = list[i].getAttribute('data-section');
+      list[i].open = !!(sec && state.openSections[sec]);
+    }
+    var raw = qs('rawEventsDrawer');
+    if (raw) raw.open = !!state.expanded.__rawDrawer;
   }
 
   function resetRun(key) {
@@ -358,8 +921,12 @@
     state.runKey = key;
     state.cursor = '';
     state.expanded = {};
+    state.openSections = {};
     state.sigs = {};
     state.nodes = {};
+    state.rawList = [];
+    state.rawLimit = RAW_PAGE_SIZE;
+    state.rawSig = '';
     state.known = 0;
     state.detail = null;
     state.aggregate = null;
@@ -367,8 +934,11 @@
     state.queued = false;
     closeConfirm();
     clear(qs('events'));
+    clear(qs('flowSteps'));
     qs('aggregate').hidden = true;
     qs('aggregateJump').hidden = true;
+    qs('approval').classList.remove('needs-attention');
+    resetSectionDrawers();
   }
 
   function showLoading() {
@@ -381,13 +951,25 @@
     var diff = qs('diffBody');
     clear(diff);
     diff.appendChild(el('p', 'empty', '读取中…'));
+    var flow = qs('flowSteps');
+    clear(flow);
+    flow.appendChild(el('li', 'empty', '正在整理执行经过…'));
     qs('eventCount').textContent = '';
+    var metas = ['approvalMeta', 'diffMeta', 'reviewMeta', 'stagesMeta', 'filesMeta'];
+    for (var m = 0; m < metas.length; m += 1) {
+      var mn = qs(metas[m]);
+      if (mn) {
+        mn.textContent = '';
+        mn.className = 'drawer-meta';
+      }
+    }
   }
 
   function beginSwitch() {
+    state.pendingHash = '';
     resetRun('');
     showLoading();
-    setStatus('正在切换任务…', false);
+    setStatus('正在切换工单…', false);
   }
 
   async function loadDetail(full) {
@@ -421,6 +1003,11 @@
       if (d.cursor) state.cursor = d.cursor;
       render(d, aggregate);
       checkFrozen(d);
+      if (state.pendingHash) {
+        var h = state.pendingHash;
+        state.pendingHash = '';
+        revealSection(h, false);
+      }
       setStatus('已连接 · 更新于 ' + clock(), false);
     } catch (e) {
       if (gen === state.gen && key === state.runKey) {
@@ -448,12 +1035,29 @@
     node.scrollLeft = left;
   }
 
-  function syncRunOption(d) {
+  function syncRunOption(d, aggregate, evList) {
     var select = qs('run');
-    var opt = select.options[select.selectedIndex];
+    if (!select) return;
     var run = d.run || {};
-    if (opt && opt.value === run.runId) {
-      opt.textContent = (run.title || '未命名') + ' · ' + label(STATUS_LABEL, run.state) + ' · ' + short(run.runId);
+    var sit = computeSituation(d, aggregate, evList || []);
+    var aggById = Object.create(null);
+    if (aggregate && aggregate.runs) {
+      for (var i = 0; i < aggregate.runs.length; i += 1) {
+        var ar = aggregate.runs[i];
+        if (ar && ar.run && ar.run.runId) aggById[ar.run.runId] = ar;
+      }
+    }
+    for (var j = 0; j < select.options.length; j += 1) {
+      var opt = select.options[j];
+      if (!opt) continue;
+      if (opt.value === run.runId) {
+        opt.textContent = (run.title || '未命名') + ' · ' + sit.stateLabel + ' · ' + short(run.runId);
+      } else if (aggById[opt.value]) {
+        var sub = aggById[opt.value];
+        var subState = (sub.gate && sub.gate.ready && sub.run.state !== 'approved' && sub.run.state !== 'rejected')
+          ? '待本人审批' : statusText(sub.run.state);
+        opt.textContent = (sub.run.title || '未命名') + ' · ' + subState + ' · ' + short(sub.run.runId);
+      }
     }
   }
 
@@ -506,13 +1110,17 @@
       syncAggregateDetail(d, aggregate);
     }
     state.aggregate = aggregate;
-    syncRunOption(d);
-    renderSummary(d, aggregate);
+    var evList = aggregateEventList(d, aggregate);
+    syncRunOption(d, aggregate, evList);
+    renderSummary(d, aggregate, evList);
+    renderFlow(d, aggregate, evList);
     renderAggregate(aggregate);
     renderStages(d);
     renderApproval(d);
-    appendEvents(aggregateEventList(d, aggregate));
-    qs('timelineMode').textContent = hasAggregate(aggregate) ? '主/子任务 · 最近在前' : '最近在前';
+    appendEvents(evList);
+    qs('timelineMode').textContent = (hasAggregate(aggregate) ? '主/子工单合并 · ' : '') +
+      (state.sortOrder === 'asc' ? '从早到晚' : '最新在前');
+    qs('sortToggle').textContent = state.sortOrder === 'asc' ? '切换为最新在前' : '切换为从早到晚';
     renderDiff(d);
     renderReview(d);
     renderFiles(d);
@@ -525,23 +1133,6 @@
       box.appendChild(el('dd', null, pairs[i][1]));
     }
     return box;
-  }
-
-  function latestEvent(d) {
-    var list = d.events || [];
-    var best = null;
-    for (var i = 0; i < list.length; i += 1) {
-      var ev = list[i];
-      if (!best || String(ev.time || '') > String(best.time || '')) best = ev;
-    }
-    return best;
-  }
-
-  function latestSig(d) {
-    var ev = latestEvent(d);
-    if (!ev) return '';
-    var body = ev.body ? String(ev.body) : '';
-    return eventKey(ev) + '|' + (ev.title || '') + '|' + body.length + '|' + body.slice(0, 40);
   }
 
   function agentTotals(d, withAll) {
@@ -592,8 +1183,9 @@
       if (t.cacheIncluded) c.cacheIncluded = true;
     }
     if (withAll) {
-      for (var j = 0; j < AGENT_ORDER.length; j += 1) {
-        var k = AGENT_ORDER[j];
+      var baseOrder = ['codex', 'claude', 'mcode', 'antigravity'];
+      for (var j = 0; j < baseOrder.length; j += 1) {
+        var k = baseOrder[j];
         cell(k, AGENT_LABEL[k]);
       }
     }
@@ -621,6 +1213,22 @@
       total += list[i].total;
     }
     return measured ? num(total) + ' Token' : (used ? '未上报（非 0）' : '未调用');
+  }
+
+  function bucketTotalText(buckets, missing) {
+    var total = 0;
+    var rows = 0;
+    for (var i = 0; i < (buckets || []).length; i += 1) {
+      var b = buckets[i];
+      if (!b || !b.tokens || b.tokens.known !== true || !(b.rows > 0)) continue;
+      total += Number(b.tokens.total || 0);
+      rows += Number(b.rows || 0);
+    }
+    if (rows > 0) {
+      return num(total) + ' Token' + (missing > 0 ? '（另有 ' + num(missing) + ' 条未知）' : '');
+    }
+    if (missing > 0) return '未上报（' + num(missing) + ' 条未知，非 0）';
+    return '暂无记录';
   }
 
   function usageCell(c) {
@@ -666,104 +1274,563 @@
     return x && x.decision === 'approve' ? '已同意' : '已驳回';
   }
 
-  function renderSummary(d, aggregate) {
+  function mapWaitingLabel(raw) {
+    if (!raw) return '';
+    var s = String(raw).trim();
+    var low = s.toLowerCase();
+    var map = {
+      user: '等你人工审批',
+      human: '等你人工审批',
+      approval: '等你人工审批',
+      awaiting_user: '等你人工审批',
+      awaiting_approval: '等你人工审批',
+      'awaiting-approval': '等你人工审批',
+      none: '无需等待（当前已结束）',
+      done: '无需等待（当前已结束）',
+      completed: '无需等待（当前已结束）',
+      finished: '无需等待（当前已结束）',
+      codex: 'Codex 调度者',
+      hub: '本机 Hub 自动调度',
+      claude: 'Claude Code',
+      'claude-code': 'Claude Code',
+      antigravity: 'Antigravity',
+      agy: 'Antigravity',
+      mcode: 'MiniMax Code',
+      kimi: 'Kimi',
+      glm: 'GLM 独立复核',
+      review: '独立复核',
+      develop: '开发执行',
+      design: '设计阶段'
+    };
+    return map[low] || s;
+  }
+
+  function findActiveChildRun(d, aggregate, evList) {
+    if (!hasAggregate(aggregate)) return null;
+    var curRunId = (d && d.run && d.run.runId) || '';
+    var running = [];
+    for (var i = 0; i < (aggregate.runs || []).length; i += 1) {
+      var ar = aggregate.runs[i];
+      if (!ar || !ar.run || !ar.run.runId || ar.run.runId === curRunId) continue;
+      if (isRunningState(ar.run.state)) running.push(ar);
+    }
+    if (!running.length) return null;
+    running.sort(function (a, b) {
+      var ta = String((a.run && (a.run.updatedAt || a.run.createdAt)) || '');
+      var tb = String((b.run && (b.run.updatedAt || b.run.createdAt)) || '');
+      return ta === tb ? 0 : (ta < tb ? 1 : -1);
+    });
+    var chosen = running[0];
+    var cid = chosen.run.runId;
+    var childStage = chosen.run.currentStage || '';
+    var childAgent = '';
+    var childModel = '';
+    var childRole = '';
+
+    var cStages = chosen.stages || [];
+    for (var s = 0; s < cStages.length; s += 1) {
+      var st = cStages[s];
+      if (st && isRunningState(st.status)) {
+        if (st.client) childAgent = st.client;
+        if (st.model) childModel = st.model;
+        if (st.stage) childStage = st.stage;
+        break;
+      }
+    }
+
+    var childEvs = [];
+    for (var e = 0; e < (evList || []).length; e += 1) {
+      if (evList[e] && evList[e]._runId === cid && evList[e].type !== 'usage') {
+        childEvs.push(evList[e]);
+      }
+    }
+    if (childEvs.length) {
+      childEvs.sort(function (a, b) {
+        var ta = String(a.time || '');
+        var tb = String(b.time || '');
+        return ta === tb ? 0 : (ta < tb ? -1 : 1);
+      });
+      var finishedAtt = Object.create(null);
+      for (var f = 0; f < childEvs.length; f += 1) {
+        if (childEvs[f].attemptId && !isReviewPartEvent(childEvs[f]) && (childEvs[f].type === 'terminal' || childEvs[f].type === 'review')) {
+          finishedAtt[childEvs[f].attemptId] = true;
+        }
+      }
+      var activeAttId = '';
+      for (var k = childEvs.length - 1; k >= 0; k -= 1) {
+        var ev = childEvs[k];
+        if (ev.attemptId && !finishedAtt[ev.attemptId]) {
+          activeAttId = ev.attemptId;
+          if (!childAgent && ev.agent) childAgent = ev.agent;
+          if (!childModel && ev.model) childModel = ev.model;
+          if (ev.stage) childStage = ev.stage;
+          break;
+        }
+      }
+      if (!childAgent) {
+        for (var m = childEvs.length - 1; m >= 0; m -= 1) {
+          var mev = childEvs[m];
+          if (mev.type === 'handoff' || mev.source === 'codex-dispatch' || mev.source === 'hub-autonomy') {
+            var hm = parseHandoffMeta(mev);
+            if (hm.targetAgent) childAgent = hm.targetAgent;
+            if (!childModel && hm.model) childModel = hm.model;
+            if (!childRole && hm.role) childRole = hm.role;
+            if (!childStage && mev.stage && mev.stage !== 'orchestrate') childStage = mev.stage;
+            if (childAgent) break;
+          } else if (mev.agent) {
+            childAgent = mev.agent;
+            if (!childModel && mev.model) childModel = mev.model;
+            if (!childStage && mev.stage) childStage = mev.stage;
+            break;
+          }
+        }
+      } else if (activeAttId && !childRole) {
+        for (var h = childEvs.length - 1; h >= 0; h -= 1) {
+          var hev = childEvs[h];
+          if (hev.type === 'handoff' || hev.source === 'codex-dispatch' || hev.source === 'hub-autonomy') {
+            var meta = parseHandoffMeta(hev);
+            if (!meta.targetAgent || meta.targetAgent === agentKeyOf(childAgent)) {
+              if (meta.role) childRole = meta.role;
+              if (!childModel && meta.model) childModel = meta.model;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    return {
+      runId: cid,
+      title: chosen.run.title || '未命名任务',
+      url: chosen.url || '',
+      stage: childStage,
+      agent: childAgent,
+      model: childModel,
+      role: childRole,
+      count: running.length
+    };
+  }
+
+  function findActiveLocalAttempt(d, evList) {
+    var curId = (d && d.run && d.run.runId) || '';
+    var list = evList || [];
+    var finished = Object.create(null);
+    var lastPauseIdx = -1;
+    for (var i = 0; i < list.length; i += 1) {
+      var e = list[i];
+      if (!e || (e._runId && curId && e._runId !== curId)) continue;
+      if (e.attemptId && (e.type === 'terminal' || e.type === 'review')) {
+        finished[e.attemptId] = true;
+      }
+      if (e.source === 'hub-autonomy' && (isEventFailLike(e) || String(e.status || '').toLowerCase() === 'paused' || /暂停|paused|CHANGES_REQUESTED/i.test(String(e.title || '')))) {
+        lastPauseIdx = i;
+      }
+    }
+    var runRunning = isRunningState(d && d.run && d.run.state);
+    var autoPauseAt = (d && d.autonomy && d.autonomy.present && String(d.autonomy.status || '').toLowerCase() === 'paused')
+      ? String(d.autonomy.updatedAt || d.autonomy.pausedAt || '') : '';
+    for (var j = list.length - 1; j >= 0; j -= 1) {
+      var ev = list[j];
+      if (!ev || (ev._runId && curId && ev._runId !== curId)) continue;
+      if (!ev.attemptId || finished[ev.attemptId]) continue;
+      if (ev.source === 'hub-autonomy' || ev.source === 'codex-dispatch') continue;
+      if (!runRunning) {
+        if (String(ev.source || '').indexOf('cli:') !== 0) continue;
+        if (lastPauseIdx >= 0) {
+          if (j <= lastPauseIdx) continue;
+        } else if (autoPauseAt) {
+          if (!ev.time || String(ev.time) <= autoPauseAt) continue;
+        } else {
+          continue;
+        }
+      }
+      return {
+        attemptId: ev.attemptId,
+        agent: ev.agent || '',
+        model: ev.model || '',
+        stage: ev.stage || ''
+      };
+    }
+    return null;
+  }
+
+  function humanizeAutoReason(auto) {
+    if (!auto) return '';
+    var raw = String(auto.pauseReason || auto.detail || '').trim();
+    if (isQuota5h(auto.reasonCode) || /(?:QUOTA_5H|五小时限额|5[- ]?hour\s+quota)/i.test(raw)) {
+      return '遇到五小时限额，已暂停自动推进，可等待重置或切换模型继续';
+    }
+    if (/\bCHANGES_REQUESTED\b|需修改/i.test(raw)) {
+      return '独立复核提出需修改意见，请查看下方复核详情并修改后重审';
+    }
+    if (/\bBLOCK\b|阻断/i.test(raw) && !/无阻断|没有阻断|非阻断/.test(raw)) {
+      return '独立复核发现阻断意见，需处理后再继续';
+    }
+    if (!raw) return '';
+    var cleaned = raw.replace(/路线\s*[：:]\s*[^；;\n]+[；;]?\s*/g, '')
+      .replace(/动作\s*[：:]\s*[a-zA-Z0-9_.:-]+\s*[·；;]?\s*/g, '')
+      .replace(/\bCHANGES_REQUESTED\b/g, '需修改')
+      .replace(/\bQUOTA_5H\b/g, '五小时限额')
+      .trim();
+    return cleaned.length > 120 ? cleaned.slice(0, 118) + ' …' : cleaned;
+  }
+
+  function computeSituation(d, aggregate, evList) {
+    var run = d.run || {};
+    var auto = d.autonomy && d.autonomy.present ? d.autonomy : null;
+    var decided = currentDecision(d);
+    var gateReady = !!(d.gate && d.gate.ready && !decided);
+    var runState = decided ? (decided.decision === 'approve' ? 'approved' : 'rejected') : (run.state || '');
+    var runLow = String(runState || '').toLowerCase();
+    var autoLow = auto ? String(auto.status || '').toLowerCase() : '';
+    var hasQuota5h = !!(auto && isQuota5h(auto.reasonCode));
+    var stages = d.stages || [];
+    var activeStage = null, latestFailReason = '', reviewPending = false, stageFail = false;
+    for (var i = 0; i < stages.length; i += 1) {
+      var st = stages[i];
+      if (isQuota5h(st.reasonCode)) hasQuota5h = true;
+      if (isRunningState(st.status)) activeStage = st;
+      if (st.stage === 'review' && String(st.status || '').toLowerCase() === 'pending') reviewPending = true;
+      if (isFailState(st.status)) {
+        stageFail = true;
+        if (st.reason) latestFailReason = label(STAGE_LABEL, st.stage) + '：' + st.reason;
+      }
+    }
+    for (var j = 0; j < evList.length; j += 1) {
+      if (isQuotaFailEvent(evList[j]) || isQuotaSwitchEvent(evList[j])) {
+        hasQuota5h = true;
+        break;
+      }
+    }
+
+    var activeLocal = (!decided && !gateReady && !activeStage) ? findActiveLocalAttempt(d, evList) : null;
+    var activeChild = (!decided && !gateReady && !activeStage && !activeLocal)
+      ? findActiveChildRun(d, aggregate, evList) : null;
+    var mainRunning = isRunningState(runState) || (auto && isRunningState(auto.status)) || !!activeStage || !!activeLocal;
+    var pauseRaw = auto ? String(auto.pauseReason || auto.detail || '') : '';
+    var staleChanges = !stageFail && runLow === 'patch-unready' && reviewPending &&
+      !(d.review && d.review.present) && autoLow === 'paused' && !isQuota5h(auto.reasonCode) &&
+      !/QUOTA_5H|五小时限额|5[- ]?hour\s+quota/i.test(pauseRaw) && /\bCHANGES_REQUESTED\b|需修改/i.test(pauseRaw);
+    var isPaused = !mainRunning && !activeChild && !staleChanges && (runLow === 'paused' || autoLow === 'paused');
+    var mainFailed = !mainRunning && !activeChild && (isFailState(runState) || !!(auto && isFailState(auto.status)));
+    var mainAwaitingUser = gateReady || runLow === 'awaiting_user' || runLow === 'awaiting_approval' || runLow === 'awaiting-approval';
+
+    var stateLabel = statusText(runState);
+    var tone = 'handoff';
+    if (decided) {
+      tone = decided.decision === 'approve' ? 'done' : 'fail';
+    } else if (gateReady) {
+      tone = 'approval';
+      stateLabel = '待本人审批';
+    } else if (mainRunning) {
+      tone = 'run';
+      if (activeStage) stateLabel = label(STAGE_LABEL, activeStage.stage) + '进行中';
+      else if (activeLocal && activeLocal.stage) stateLabel = label(STAGE_LABEL, activeLocal.stage) + '进行中';
+      else if (!isRunningState(runState)) stateLabel = '进行中';
+    } else if (activeChild) {
+      tone = 'run';
+      stateLabel = '进行中';
+    } else if (mainAwaitingUser) {
+      tone = 'approval';
+      stateLabel = '待本人审批';
+    } else if (mainFailed) {
+      tone = 'fail';
+      if (auto && isFailState(auto.status) && !isFailState(runState)) stateLabel = statusText(auto.status);
+    } else if (isPaused) {
+      if (/\bCHANGES_REQUESTED\b|需修改/i.test(pauseRaw)) {
+        tone = 'quota';
+        stateLabel = '复核需修改';
+      } else if (auto && isQuota5h(auto.reasonCode)) {
+        tone = 'quota';
+        stateLabel = '因限额暂停';
+      } else {
+        tone = 'handoff';
+        stateLabel = '已暂停';
+      }
+    } else if (isDoneState(runState)) {
+      tone = 'done';
+    } else if (runLow === 'patch-unready' || runLow === 'changes_requested' || runLow === 'changes-requested' || runLow === 'needs_changes') {
+      tone = 'quota';
+      if (staleChanges) stateLabel = '等待独立复核';
+    } else if (runLow === 'waiting') {
+      stateLabel = '待后续安排';
+    }
+
+    var waitingRaw = d.waitingOn || (auto && auto.waitingOn) || '';
+    var statusLead = '';
+    var statusDesc = '';
+    if (decided) {
+      statusDesc = decided.decision === 'approve' ? '已同意当前补丁，记录已保存' : '已驳回当前补丁，需修改后重审';
+    } else if (gateReady) {
+      statusDesc = '补丁与独立复核已就绪，请核对后决定';
+    } else if (activeStage) {
+      statusLead = '正在执行：';
+      var actActor = activeStage.client ? agentName(activeStage.client) : label(STAGE_LABEL, activeStage.stage);
+      statusDesc = actActor + (activeStage.model ? '（' + activeStage.model + '）' : '') +
+        (activeStage.stage ? ' · ' + label(STAGE_LABEL, activeStage.stage) + '阶段' : '');
+    } else if (activeLocal) {
+      statusLead = '正在执行：';
+      var locActor = activeLocal.agent ? agentName(activeLocal.agent) : '外部 CLI';
+      statusDesc = locActor + (activeLocal.model ? '（' + activeLocal.model + '）' : '') +
+        (activeLocal.stage ? ' · ' + label(STAGE_LABEL, activeLocal.stage) + '阶段' : '');
+    } else if (mainRunning) {
+      statusLead = '正在执行：';
+      statusDesc = label(STAGE_LABEL, run.currentStage) + '阶段';
+    } else if (activeChild) {
+      statusLead = '正在执行：';
+      var cParts = [];
+      var cWho = activeChild.agent ? agentName(activeChild.agent) : '';
+      if (activeChild.role && cWho) cParts.push(activeChild.role + ' · ' + cWho);
+      else if (cWho) cParts.push(cWho);
+      else if (activeChild.role) cParts.push(activeChild.role);
+      if (activeChild.stage) cParts.push(label(STAGE_LABEL, activeChild.stage) + '阶段');
+      if (activeChild.title) cParts.push(activeChild.title);
+      if (activeChild.model) cParts.push(activeChild.model);
+      statusDesc = cParts.join(' · ') + (activeChild.count > 1 ? '（共 ' + num(activeChild.count) + ' 个运行中）' : '');
+    } else if (mainFailed) {
+      statusDesc = '执行已停下，需排查或重新发起';
+    } else if (isPaused) {
+      statusLead = '下一步：';
+      statusDesc = humanizeAutoReason(auto) || '自动调度已暂停，等待后续安排';
+    } else if (runLow === 'discussion-complete') {
+      statusDesc = '纯讨论已收尾，无代码补丁，无需审批';
+    } else if (runLow === 'patch-unready') {
+      if (staleChanges) statusLead = '下一步：';
+      statusDesc = staleChanges ? '等待独立复核当前补丁' : '需当前补丁的独立复核通过后方可审批';
+    } else if (isDoneState(runState)) {
+      statusDesc = '本工单已收尾';
+    } else if (waitingRaw) {
+      var mapped = mapWaitingLabel(waitingRaw).replace(/^(?:等待|等你|无需等待[（(]?)/, '').replace(/[）)]$/, '');
+      statusLead = '下一步：';
+      statusDesc = mapped || mapWaitingLabel(waitingRaw);
+    } else {
+      statusLead = '下一步：';
+      statusDesc = '交由调度者安排';
+    }
+
+    var otherReadyRun = null;
+    if (!gateReady && hasAggregate(aggregate)) {
+      for (var r = 0; r < (aggregate.runs || []).length; r += 1) {
+        var ar = aggregate.runs[r];
+        if (!ar || !ar.run || ar.run.runId === run.runId) continue;
+        if (ar.gate && ar.gate.ready && ar.run.state !== 'approved' && ar.run.state !== 'rejected') {
+          otherReadyRun = ar;
+          break;
+        }
+      }
+    }
+
+    var activeFailNote = '';
+    if (tone === 'fail') {
+      var autoHuman = humanizeAutoReason(auto);
+      if (autoHuman) activeFailNote = autoHuman;
+      else if (latestFailReason) activeFailNote = latestFailReason;
+      else if (d.gate && d.gate.problems && d.gate.problems.length) activeFailNote = d.gate.problems[0];
+    }
+
+    return {
+      runState: runState,
+      stateLabel: stateLabel,
+      tone: tone,
+      statusLead: statusLead,
+      statusDesc: statusDesc,
+      waiting: statusLead + statusDesc,
+      activeLocal: activeLocal,
+      activeChild: activeChild,
+      gateReady: gateReady,
+      decided: decided,
+      auto: auto,
+      hasQuota5h: hasQuota5h,
+      activeFailNote: activeFailNote,
+      otherReadyRun: otherReadyRun
+    };
+  }
+
+  function renderSummary(d, aggregate, evList) {
     var body = qs('summary').querySelector('.body');
+    var sit = computeSituation(d, aggregate, evList);
     var sig = JSON.stringify([
-      d.project, d.run, d.brief, d.url, d.eventsTotal,
-      d.gate, d.review, d.decisions, d.usage && d.usage.agents, latestSig(d),
-      hasAggregate(aggregate), aggregate === null
+      d.project, d.run, d.brief, d.url, d.eventsTotal, d.waitingOn, d.autonomy,
+      d.stages, d.gate, d.review, d.decisions, d.usage && d.usage.agents,
+      aggregate && aggregate.usage, hasAggregate(aggregate), aggregate === null,
+      sit.tone, sit.stateLabel, sit.waiting, sit.hasQuota5h, sit.activeFailNote,
+      sit.activeLocal ? [sit.activeLocal.attemptId, sit.activeLocal.agent, sit.activeLocal.stage] : null,
+      sit.activeChild ? [sit.activeChild.runId, sit.activeChild.agent, sit.activeChild.stage, sit.activeChild.title, sit.activeChild.count] : null,
+      sit.otherReadyRun && sit.otherReadyRun.run.runId
     ]);
     renderIfChanged('summary', sig, body, function (node) {
       var run = d.run || {};
       var project = d.project || {};
-      var decided = currentDecision(d);
-      var runState = decided ? (decided.decision === 'approve' ? 'approved' : 'rejected') : run.state;
-      node.appendChild(el('p', 'title', run.title || '未命名任务'));
+
+      var eyebrow = el('div', 'hero-eyebrow');
+      eyebrow.appendChild(el('span', null, (project.name || project.projectId || '未命名项目')));
+      eyebrow.appendChild(el('span', null, '·'));
+      eyebrow.appendChild(el('span', null, '阶段 ' + label(STAGE_LABEL, run.currentStage)));
       if (run.parentRunId) {
-        var parentNav = el('div', 'inline-actions');
-        var parentLink = el('a', 'jump', '← 返回主任务与汇总');
+        var parentLink = el('a', 'jump', '← 返回主工单与汇总');
         parentLink.href = '/external.html?project=' + encodeURIComponent(state.projectId) +
           '&run=' + encodeURIComponent(run.parentRunId) + '#aggregate';
-        parentNav.appendChild(parentLink);
-        node.appendChild(parentNav);
+        eyebrow.appendChild(parentLink);
       }
+      if (hasAggregate(aggregate)) {
+        var aggLink = el('a', 'jump', '关联 ' + num(aggregate.runs.length) + ' 个工单');
+        aggLink.href = '#aggregate';
+        eyebrow.appendChild(aggLink);
+      }
+      node.appendChild(eyebrow);
+
+      node.appendChild(el('p', 'title', run.title || '未命名任务'));
+
+      var goal = extractBriefGoal(d.brief);
+      if (goal) {
+        node.appendChild(el('p', 'hero-goal', goal));
+      }
+
       if (aggregate === null) {
-        node.appendChild(el('p', 'warn', '暂时只能看到当前工单：关联汇总读取失败，将随页面自动刷新重试。当前时间线、差异、复核、用量和审批均只针对本工单。'));
-      } else if (hasAggregate(aggregate)) {
-        node.appendChild(el('p', 'summary', '已显示主/子任务只读汇总；下方时间线包含所有关联工单，差异、复核、用量和审批仍属于当前原工单。'));
+        node.appendChild(el('p', 'warn', '关联汇总暂时读取失败，当前仅显示本工单数据，页面会自动重试。'));
       }
 
-      var row = el('div', 'row');
-      var st = el('span', 'chip');
-      st.appendChild(el('span', dotClass(runState)));
-      st.appendChild(el('span', null, statusText(runState)));
-      row.appendChild(st);
-      row.appendChild(el('span', 'chip', '阶段 · ' + label(STAGE_LABEL, run.currentStage)));
-      row.appendChild(el('span', 'chip', '事件 ' + num(d.eventsTotal || 0) + ' 条'));
-      if (d.gate && d.gate.patchSha256) {
-        var currentReceipt = !!(d.review && d.review.present && d.review.patchSha256 === d.gate.patchSha256
-          && d.gate.reviewSha256 && d.review.sha256 === d.gate.reviewSha256);
-        var verdict = currentReceipt ? String(d.review.verdict || '').trim().toUpperCase() : '';
-        var receiptText = !currentReceipt ? '暂无回执'
-          : (d.gate.ready ? '已通过' : (verdict === 'CHANGES_REQUESTED' ? '需修改' : '未通过核验'));
-        row.appendChild(el('span', 'chip', '本轮复核 · ' + receiptText));
+      var bar = el('div', 'hero-status-bar tone-' + sit.tone);
+      var mainBox = el('div', 'hero-status-main');
+      var topRow = el('div', 'hero-status-top');
+      var stPill = el('span', 'pill tone-' + sit.tone);
+      stPill.appendChild(el('span', dotClass(sit.gateReady ? 'awaiting_user' : (sit.tone === 'run' ? 'running' : (sit.tone === 'fail' ? 'failed' : (sit.tone === 'quota' ? 'changes_requested' : sit.runState))))));
+      stPill.appendChild(el('span', null, sit.stateLabel));
+      topRow.appendChild(stPill);
+
+      var waitEl = el('span', 'hero-waiting');
+      if (sit.statusLead) waitEl.appendChild(el('span', null, sit.statusLead));
+      waitEl.appendChild(el('strong', null, sit.statusDesc));
+      topRow.appendChild(waitEl);
+
+      if (sit.hasQuota5h) {
+        topRow.appendChild(el('span', 'pill tone-quota', '含五小时限额'));
       }
-      row.appendChild(el('span', 'chip', decided ? '决定已记录' : (d.gate && d.gate.ready ? '可审批' : '暂不可审批')));
-      var jump = el('a', 'jump', decided ? '查看决定' : (d.gate && d.gate.ready ? '去审批' : '查看审批状态'));
-      jump.href = '#approval';
-      row.appendChild(jump);
-      node.appendChild(row);
-      if (runState === 'discussion-complete') {
-        node.appendChild(el('p', 'empty', '本轮为纯讨论，设计、开发、复核均已完成，无补丁改动，无需审批。'));
-      } else if (runState === 'patch-unready') {
-        node.appendChild(el('p', 'warn', '已登记补丁，等待当前补丁的有效复核通过后才可审批。'));
+      mainBox.appendChild(topRow);
+
+      var routeText = '';
+      if (sit.tone !== 'run' && !sit.decided) {
+        if (sit.runState === 'patch-unready') routeText = '已有补丁改动，需独立复核通过后方可审批';
+        else if (hasReviewablePatch(d) && d.gate && d.gate.summary && !/补丁\s*无.*文件\s*0/.test(d.gate.summary)) routeText = d.gate.summary;
+      }
+      if (routeText) mainBox.appendChild(el('div', 'hero-route', routeText));
+      bar.appendChild(mainBox);
+
+      var cta = el('div', 'hero-cta');
+      if (sit.gateReady) {
+        var goApprove = el('button', 'btn-approval', '前往人工审批');
+        goApprove.type = 'button';
+        goApprove.addEventListener('click', function () { revealSection('#approval', true); });
+        cta.appendChild(goApprove);
+      } else if (sit.otherReadyRun) {
+        var subApprove = el('a', 'btn-approval', '去原工单审批');
+        subApprove.href = (sit.otherReadyRun.url || '#') + '#approval';
+        subApprove.style.textDecoration = 'none';
+        cta.appendChild(subApprove);
+      } else if (sit.decided) {
+        var viewApprove = el('a', 'jump', '查看审批决定');
+        viewApprove.href = '#approval';
+        cta.appendChild(viewApprove);
+      }
+      if (sit.activeChild && sit.activeChild.url) {
+        var childLink = el('a', 'jump', '查看子工单 →');
+        childLink.href = sit.activeChild.url + '#timeline';
+        cta.appendChild(childLink);
+      }
+      if (d.diff && d.diff.length) {
+        var viewDiff = el('a', 'jump', '看代码改动');
+        viewDiff.href = '#diff';
+        cta.appendChild(viewDiff);
+      }
+      if (cta.childNodes.length) bar.appendChild(cta);
+      node.appendChild(bar);
+
+      if (sit.activeFailNote) {
+        node.appendChild(el('div', 'hero-alert', '停下原因：' + sit.activeFailNote));
       }
 
-      var cells = agentTotals(d, false);
-      if (cells.length) {
-        var grid = el('div', 'usage-grid');
-        for (var i = 0; i < cells.length; i += 1) grid.appendChild(usageCell(cells[i]));
-        node.appendChild(grid);
+      if (d.stages && d.stages.length) {
+        var track = el('div', 'stage-track');
+        for (var i = 0; i < d.stages.length; i += 1) {
+          var st = d.stages[i];
+          var cls = 'stage-pill';
+          if (isQuota5h(st.reasonCode)) cls += ' is-quota';
+          else if (isFailState(st.status)) cls += ' is-fail';
+          else if (isRunningState(st.status)) cls += ' is-run';
+          else if (isDoneState(st.status)) cls += ' is-done';
+          var sp = el('span', cls);
+          sp.appendChild(el('span', dotClass(st.status)));
+          sp.appendChild(el('span', 'st-name', label(STAGE_LABEL, st.stage)));
+          var subParts = [statusText(st.status)];
+          if (st.client) subParts.push(agentName(st.client));
+          if (st.model) subParts.push(st.model);
+          sp.appendChild(el('span', 'st-sub', subParts.join(' · ')));
+          track.appendChild(sp);
+        }
+        node.appendChild(track);
+      }
+
+      var strip = el('div', 'usage-strip');
+      if (hasAggregate(aggregate) && aggregate.usage) {
+        var au = aggregate.usage;
+        var pExec = el('span', 'usage-pill');
+        pExec.appendChild(el('span', 'u-k', '关联执行'));
+        pExec.appendChild(el('span', 'u-v', bucketTotalText(au.execution, au.executionMissing || 0)));
+        strip.appendChild(pExec);
+        var pSched = el('span', 'usage-pill');
+        pSched.appendChild(el('span', 'u-k', 'Codex 调度'));
+        pSched.appendChild(el('span', 'u-v', bucketTotalText(au.scheduling, au.schedulingMissing || 0)));
+        strip.appendChild(pSched);
       } else {
-        node.appendChild(el('p', 'empty', '暂无用量数据（无数据不等于 0）'));
+        var cells = agentTotals(d, false);
+        var codexList = [];
+        var execList = [];
+        for (var c = 0; c < cells.length; c += 1) {
+          if (cells[c].key === 'codex') codexList.push(cells[c]);
+          else execList.push(cells[c]);
+        }
+        var p1 = el('span', 'usage-pill');
+        p1.appendChild(el('span', 'u-k', '执行用量'));
+        p1.appendChild(el('span', 'u-v', sumCells(execList)));
+        strip.appendChild(p1);
+        var p2 = el('span', 'usage-pill');
+        p2.appendChild(el('span', 'u-k', 'Codex 调度'));
+        p2.appendChild(el('span', 'u-v', sumCells(codexList)));
+        strip.appendChild(p2);
       }
-
-      var line = el('p', 'latest');
-      line.appendChild(el('span', 'label', '最近活动'));
-      var latest = latestEvent(d);
-      if (latest) {
-        line.appendChild(el('span', chipClass(latest), TYPE_LABEL[latest.type] || latest.type));
-        line.appendChild(el('span', 'event-title', latest.title || ''));
-        var bits = [timeOf(latest.time)];
-        if (latest.agent) bits.push(agentName(latest.agent));
-        if (latest.stage) bits.push(label(STAGE_LABEL, latest.stage));
-        line.appendChild(el('span', 'event-meta', bits.filter(Boolean).join(' · ')));
-        var pv = previewOf(latest.body);
-        if (pv.text) line.appendChild(el('span', 'event-meta', pv.text.replace(/\s+/g, ' ')));
-      } else {
-        line.appendChild(el('span', 'event-meta', '暂无'));
-      }
-      node.appendChild(line);
+      var uLink = el('a', 'jump', '用量明细 →');
+      uLink.href = '#stages';
+      strip.appendChild(uLink);
+      node.appendChild(strip);
 
       var fold = el('details', 'fold');
       fold.open = !!state.expanded.__detail;
-      fold.appendChild(el('summary', null, '详情与链接（ID、时间、任务简报）'));
+      fold.appendChild(el('summary', null, '任务简报与技术信息（ID、时间、链接）'));
       fold.addEventListener('toggle', function () { state.expanded.__detail = fold.open; });
       var inner = el('div', 'body');
-      inner.appendChild(dl([
+      var techRows = [
         ['项目', project.projectId + (project.externalId ? '（外部标识 ' + project.externalId + '）' : '')],
         ['运行 ID', run.runId || '-'],
         ['创建时间', timeOf(run.createdAt)],
         ['更新时间', timeOf(run.updatedAt)]
-      ]));
+      ];
+      if (sit.auto) {
+        if (sit.auto.status) techRows.push(['调度状态', String(sit.auto.status)]);
+        if (sit.auto.route) techRows.push(['调度路线', String(sit.auto.route)]);
+        if (sit.auto.action) techRows.push(['调度动作', String(sit.auto.action)]);
+        if (sit.auto.reasonCode) techRows.push(['原因代码', String(sit.auto.reasonCode)]);
+        if (sit.auto.pauseReason) techRows.push(['暂停原因', String(sit.auto.pauseReason)]);
+        if (sit.auto.detail) techRows.push(['调度详情', String(sit.auto.detail)]);
+      }
+      inner.appendChild(dl(techRows));
       inner.appendChild(el('p', 'url', '详情链接：' + location.origin + d.url));
       var act = el('div', 'inline-actions');
-      var btn = el('button', null, '复制链接');
+      var btn = el('button', 'btn-ghost', '复制链接');
       btn.type = 'button';
       btn.addEventListener('click', function () { copyLink(location.origin + d.url); });
       act.appendChild(btn);
       inner.appendChild(act);
-      inner.appendChild(el('h3', null, '公开任务简报'));
+      inner.appendChild(el('h3', null, '完整任务简报'));
       var open = !!state.expanded.__brief;
       var toggle = el('button', 'event-toggle', open ? '收起简报' : '展开简报');
       toggle.type = 'button';
@@ -781,6 +1848,1274 @@
       node.appendChild(fold);
     });
   }
+
+  // ---------- 可读执行经过 ----------
+
+  function isExplicitFailTerminal(ev) {
+    if (!ev || ev.type !== 'terminal' || ev.provenance === 'import') return false;
+    if (ev.ok === true) return false;
+    if (ev.exitCode !== null && ev.exitCode !== undefined && Number(ev.exitCode) === 0) return false;
+    if (ev.status && isDoneState(ev.status)) return false;
+    var title = String(ev.title || '').trim();
+    if (/^阶段(?:完成|结束)[：:\s]/.test(title)) return false;
+    if (ev.ok === false) return true;
+    if (ev.exitCode !== null && ev.exitCode !== undefined && Number(ev.exitCode) !== 0) return true;
+    if (ev.status && isFailState(ev.status)) return true;
+    var code = String(ev.reasonCode || '').toLowerCase();
+    if (isQuota5h(code) || (code && /(fail|err|block|abort|timeout|reject|interrupt|cancel)/.test(code))) return true;
+    if (/^阶段(?:未成功|失败|中断|中止|超时)[：:\s]/.test(title)) return true;
+    var firstLine = String(ev.body || '').trim().split(/\r?\n/)[0] || '';
+    if (/^API Error:/i.test(firstLine)) return true;
+    return false;
+  }
+
+  function isEventFailLike(ev) {
+    if (!ev) return false;
+    var title = String(ev.title || '').trim();
+    var code = String(ev.reasonCode || '').toLowerCase();
+    var body = String(ev.body || '');
+    if (ev.ok === false) return true;
+    if (ev.exitCode !== null && ev.exitCode !== undefined && Number(ev.exitCode) !== 0) return true;
+    if (ev.status && isFailState(ev.status)) return true;
+    if (isQuota5h(code)) return false;
+    if (code && /(fail|err|block|abort|timeout|reject|interrupt|cancel)/.test(code)) return true;
+    if (ev.ok === true) return false;
+    if (ev.exitCode !== null && ev.exitCode !== undefined && Number(ev.exitCode) === 0) return false;
+    if (ev.status && isDoneState(ev.status)) return false;
+    var isDisp = ev.source === 'codex-dispatch' || ev.source === 'hub-autonomy' || ev.type === 'handoff';
+    if (isDisp) {
+      if (/^(?:交给|交由|派给|指派)/.test(title)) return false;
+      if (/^(?:调度|自动调度|自主调度|Hub(?:\s*调度)?|阶段)(?:失败|异常|中断|中止|超时|未成功|出错|报错)/i.test(title)) return true;
+      return ev.type === 'terminal' && /^\s*API Error:/i.test(body);
+    }
+    if (ev.type === 'review') {
+      var head = title + '\n' + body.slice(0, 300);
+      if (/\b(FAIL|BLOCK)\b/i.test(head)) return true;
+      if (/\bCHANGES_REQUESTED\b|需修改/i.test(head) && hasBlockingFlag(head)) return true;
+      if (hasNegativeSuccess(title) || /(?:^|[\s·|：:])(?:复核)?(?:未通过|不通过|复核失败|复核异常|被拒)(?:$|[\s·|：:])/.test(title)) return true;
+      return false;
+    }
+    if (ev.type === 'terminal') {
+      if (/^阶段(?:完成|结束)[：:\s]/.test(title)) return false;
+      if (hasNegativeSuccess(title)) return true;
+      if (/^\s*API Error:/i.test(body)) return true;
+      var cleanTitle = title.replace(/(?:非审批回执|无阻断|没有阻断|非阻断|不阻断|零阻断|0\s*[个项条]?\s*阻断|阻断\s*[:：=]?\s*0\b|no\s+block(?:er|ing)s?|block(?:er|ing)s?\s*[:=]\s*0\b)/gi, '');
+      if (/^(?:阶段)?(?:未成功|失败|中断|中止|阻断|报错|出错|超时|异常)|(?:阶段|执行|任务|运行|复核|调用|分片[^：:·|\s]*)\s*(?:失败|中断|中止|阻断|报错|出错|超时|异常|未通过|不通过|被拒)|\b(?:failed|failure|error|interrupted|aborted|blocked|timeout|timed\s*out|rejected)\b/i.test(cleanTitle)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isQuotaFailEvent(ev) {
+    if (!ev || ev.provenance === 'import') return false;
+    var isExec = ev.source !== 'codex-dispatch' && ev.source !== 'hub-autonomy' && ev.type !== 'handoff';
+    if (!isExec) return false;
+    if (ev.type === 'tool' || ev.type === 'step' || ev.type === 'message' || ev.type === 'file' || ev.type === 'usage') return false;
+    if (ev.ok === true || (ev.status && isDoneState(ev.status))) return false;
+    if (ev.exitCode !== null && ev.exitCode !== undefined && Number(ev.exitCode) === 0) return false;
+    if (isQuota5h(ev.reasonCode)) return true;
+    if (!isExplicitFailTerminal(ev)) return false;
+    return isQuotaErrorText(ev.body);
+  }
+
+  function isQuotaSwitchEvent(ev) {
+    if (!ev || ev.provenance === 'import') return false;
+    var isDisp = ev.source === 'codex-dispatch' || ev.source === 'hub-autonomy' || ev.type === 'handoff';
+    if (!isDisp) return false;
+    var title = String(ev.title || '').trim();
+    var quotaRe = /(?:五小时|5\s*小时|5h)\s*限额|QUOTA_5H/i;
+    var switchRe = /(?:改由|改派|切换|切到|降级(?:为|至|到)|接续|fallback)/i;
+    var titleIsSwitch = quotaRe.test(title) && switchRe.test(title);
+    if (isExplicitHandoffTitle(title)) return false;
+    if (ev.type === 'handoff' && !titleIsSwitch) return false;
+    if (ev.source === 'hub-autonomy' && parseHubDispatch(ev.body || ev.title) && !titleIsSwitch) return false;
+    if (isQuota5h(ev.reasonCode)) return true;
+    if (titleIsSwitch && !/(?:讨论|介绍|方案|规划|说明|文档|需求|设计|评审|建议)/.test(title)) {
+      return true;
+    }
+    if (ev.source === 'hub-autonomy' && ev.type !== 'message') {
+      var head = String(ev.body || '').trim().split(/\r?\n/).slice(0, 3).join(' ');
+      if (quotaRe.test(head) && switchRe.test(head) && !/(?:讨论|介绍|方案|规划|文档|建议)/.test(head)) return true;
+    }
+    return false;
+  }
+
+  function isPairableHandoff(ev) {
+    if (!ev || ev.attemptId) return false;
+    if (isQuotaSwitchEvent(ev) || isEventFailLike(ev)) return false;
+    if (ev.type === 'handoff') return true;
+    if (ev.source === 'codex-dispatch' && isExplicitHandoffTitle(ev.title)) return true;
+    if (ev.source === 'hub-autonomy' && (ev.type === 'meta' || ev.type === 'message')) {
+      return isExplicitHandoffTitle(ev.title) || !!parseHubDispatch(ev.body || ev.title);
+    }
+    return false;
+  }
+
+  function isMachineStageTitle(title) {
+    return /^阶段(?:开始|完成|结束|未成功|失败)[：:\s]/.test(String(title || '').trim());
+  }
+
+  function formatErrorForCard(ev, stMeta) {
+    var body = String((ev && ev.body) || '').trim();
+    var title = String((ev && ev.title) || '').trim();
+    var reason = (stMeta && stMeta.reason) ? String(stMeta.reason).trim() : '';
+    var hasRaw = !!(body && (/API Error|Request\s*id|request_id|trace_id|status\s*code|\b4\d\d\b|\b5\d\d\b/i.test(body) || body.length > 160 || body.indexOf('\n') >= 0));
+    var summary = '';
+    if (body) {
+      var first = body.split(/\r?\n/)[0].trim();
+      first = first.replace(/\s*[·|,]?\s*(?:Request\s*id|request_id|trace_id)\s*[:=]\s*\S+/gi, '').trim();
+      if (first.length > 140) first = first.slice(0, 138) + ' …';
+      summary = first;
+    }
+    if (!summary) summary = reason || title || '未返回具体错误正文';
+    return {
+      summary: summary,
+      rawExtra: hasRaw ? body : ''
+    };
+  }
+
+  function detectVerdict(ev, d, runId) {
+    var body = String((ev && ev.body) || '');
+    var lead = leadingVerdictOf(body);
+    var blocks = extractBlockLines(body);
+    if (lead === 'CHANGES_REQUESTED' || blocks.length) return 'CHANGES_REQUESTED';
+    if (lead) return lead;
+    var title = String((ev && ev.title) || '');
+    if (/\bCHANGES_REQUESTED\b|需修改/i.test(title)) return 'CHANGES_REQUESTED';
+    if (/\bBLOCK\b/i.test(title)) return 'BLOCK';
+    if (/\bFAIL\b|未通过|不通过/i.test(title) || hasNegativeSuccess(title)) return 'FAIL';
+    if (/\bPASS\b|通过/i.test(title) && !/非审批回执/.test(title)) return 'PASS';
+    if (d && d.run && d.run.runId === runId && d.review && d.review.present && d.review.sessionId && ev && ev.sessionId === d.review.sessionId) {
+      return String(d.review.verdict || '').toUpperCase();
+    }
+    var head = body.slice(0, 160);
+    if (/\bCHANGES_REQUESTED\b|需修改/i.test(head)) return 'CHANGES_REQUESTED';
+    if (/\bFAIL\b|未通过|不通过/i.test(head) || hasNegativeSuccess(head)) return 'FAIL';
+    if (/\bPASS\b/i.test(head)) return 'PASS';
+    return '';
+  }
+
+  function reviewPartBadge(parts) {
+    var total = 0;
+    var seen = Object.create(null);
+    var count = 0;
+    for (var i = 0; i < parts.length; i += 1) {
+      var m = /(\d+)\s*\/\s*(\d+)/.exec(String(parts[i].title || '')) || /(\d+)\s*\/\s*(\d+)/.exec(String(parts[i].source || ''));
+      if (m && Number(m[2]) > total) total = Number(m[2]);
+      var dk = m ? (m[1] + '/' + m[2]) : (parts[i].sessionId || String(i));
+      if (!seen[dk]) {
+        seen[dk] = true;
+        count += 1;
+      }
+    }
+    if (total > 0) {
+      return count >= total
+        ? ('分片复核汇总中（' + count + '/' + total + '）')
+        : ('分片复核中（' + count + '/' + total + '）');
+    }
+    return '分片复核中（已回传 ' + count + ' 片）';
+  }
+
+  function reviewPartSummaryText(partInfos, active) {
+    var lines = [active ? '分片复核进行中（以整单原生复核为准）：' : '分片中间回执（非最终复核与审批回执）：'];
+    for (var i = 0; i < partInfos.length; i += 1) {
+      var p = partInfos[i];
+      var pe = p.ev;
+      var labelTxt = p.label ? ('第 ' + p.label + ' 片') : String(pe.title || ('分片 ' + (i + 1))).trim();
+      var vTxt = p.needChanges ? '需修改' : (p.verdict ? (VERDICT_LABEL[p.verdict] || p.verdict) : (p.noConclusion ? '未取得复核结论' : (p.failed ? '异常' : '已回传')));
+      var tTxt = (pe.tokens && pe.tokens.known) ? (' · ' + tokensShort(pe.tokens)) : '';
+      lines.push('· ' + labelTxt + '：' + vTxt + tTxt);
+    }
+    return lines.join('\n');
+  }
+
+  function isAttemptRunning(it, idx, items, curRunId, d, runInfo, stageByAttempt, stageLatestAttempt) {
+    var stMeta = (it.runId === curRunId && it.attemptId) ? stageByAttempt[it.attemptId] : null;
+    if (stMeta) return isRunningState(stMeta.status);
+    if (it.runId === curRunId && it._stage && it.attemptId && stageLatestAttempt[it._stage] && stageLatestAttempt[it._stage] !== it.attemptId) {
+      return false;
+    }
+    for (var n = idx + 1; n < items.length; n += 1) {
+      var later = items[n];
+      if (!later || later.runId !== it.runId) continue;
+      if (later.kind === 'dispatch' && (isQuotaSwitchEvent(later.ev) || isEventFailLike(later.ev))) return false;
+      if (later.kind === 'attempt') {
+        if (later._stage && it._stage && later._stage !== it._stage) return false;
+        if (it._stage === 'review' && later._stage === 'review' && later.id !== it.id) return false;
+      }
+    }
+    if (it.runId === curRunId) {
+      var rState = (d && d.run && d.run.state) || '';
+      var aObj = d && d.autonomy && d.autonomy.present ? d.autonomy : null;
+      var stageRun = false;
+      for (var k = 0; k < ((d && d.stages) || []).length; k += 1) {
+        var sObj = d.stages[k];
+        if (sObj && isRunningState(sObj.status) && (!it._stage || sObj.stage === it._stage)) {
+          stageRun = true;
+          break;
+        }
+      }
+      return isRunningState(rState) || !!(aObj && isRunningState(aObj.status)) || stageRun;
+    }
+    return !!(runInfo[it.runId] && isRunningState(runInfo[it.runId].state));
+  }
+
+  function buildFlowItems(evList, d, aggregate) {
+    var curRunId = (d && d.run && d.run.runId) || '';
+    var multiRun = hasAggregate(aggregate);
+    var runInfo = Object.create(null);
+    if (multiRun) {
+      for (var r = 0; r < (aggregate.runs || []).length; r += 1) {
+        var ar = aggregate.runs[r];
+        if (ar && ar.run && ar.run.runId) {
+          runInfo[ar.run.runId] = { title: ar.run.title || '未命名工单', url: ar.url || '', state: ar.run.state || '' };
+        }
+      }
+    }
+
+    var stageByAttempt = Object.create(null);
+    var stageLatestAttempt = Object.create(null);
+    for (var s = 0; s < ((d && d.stages) || []).length; s += 1) {
+      var st = d.stages[s];
+      if (st && st.attemptId) {
+        stageByAttempt[st.attemptId] = st;
+        if (st.stage) stageLatestAttempt[st.stage] = st.attemptId;
+      }
+    }
+
+    var dedup = [];
+    var seen = Object.create(null);
+    for (var i = 0; i < evList.length; i += 1) {
+      var ev = evList[i];
+      var k = eventKey(ev);
+      if (seen[k]) continue;
+      seen[k] = true;
+      dedup.push({ ev: ev, key: k, seq: i });
+    }
+    dedup.sort(function (a, b) {
+      var ta = String(a.ev.time || '');
+      var tb = String(b.ev.time || '');
+      if (ta !== tb) return ta < tb ? -1 : 1;
+      return a.seq - b.seq;
+    });
+
+    var reviews = reviewUsageIndex(evList);
+    var items = [];
+    var attemptMap = Object.create(null);
+    var sessionMap = Object.create(null);
+    var pendingInternal = null;
+
+    function flushInternal() {
+      if (pendingInternal) {
+        items.push(pendingInternal);
+        pendingInternal = null;
+      }
+    }
+
+    function pushInternal(ev, runId) {
+      if (pendingInternal && pendingInternal.runId === runId && agentKeyOf(pendingInternal.agent) === agentKeyOf(ev.agent)) {
+        pendingInternal.events.push(ev);
+        return;
+      }
+      flushInternal();
+      pendingInternal = {
+        kind: 'internal-group',
+        id: 'grp:' + eventKey(ev),
+        runId: runId,
+        runTitle: ev._runTitle || (runInfo[runId] && runInfo[runId].title) || '',
+        agent: ev.agent || '',
+        startTime: ev.time || '',
+        events: [ev]
+      };
+    }
+
+    for (var idx = 0; idx < dedup.length; idx += 1) {
+      var evItem = dedup[idx].ev;
+      if (evItem.type === 'usage') continue; // 用量计量归入用量区与原始事件
+      var runId = evItem._runId || curRunId;
+      var isDispatch = evItem.source === 'codex-dispatch' || evItem.source === 'hub-autonomy';
+
+      if (isDispatch) {
+        var keepSwitchOrFail = isQuotaSwitchEvent(evItem) || isEventFailLike(evItem);
+        if (evItem.type === 'step' && !keepSwitchOrFail) {
+          pushInternal(evItem, runId);
+          continue;
+        }
+        if (evItem.source === 'hub-autonomy' && evItem.type === 'meta' && !keepSwitchOrFail &&
+            !isExplicitHandoffTitle(evItem.title) && !parseHubDispatch(evItem.body || evItem.title)) {
+          pushInternal(evItem, runId);
+          continue;
+        }
+        flushInternal();
+        var prev = items.length ? items[items.length - 1] : null;
+        if (prev && prev.kind === 'dispatch' && prev.runId === runId &&
+            agentKeyOf(prev.agent) === agentKeyOf(evItem.agent) &&
+            prev.ev.title === evItem.title && prev.ev.body === evItem.body) {
+          continue;
+        }
+        items.push({
+          kind: 'dispatch',
+          id: 'ev:' + dedup[idx].key,
+          runId: runId,
+          runTitle: evItem._runTitle || (runInfo[runId] && runInfo[runId].title) || '',
+          agent: evItem.agent || (evItem.source === 'hub-autonomy' ? 'Hub' : 'Codex'),
+          startTime: evItem.time || '',
+          ev: evItem
+        });
+        continue;
+      }
+
+      if (evItem.attemptId) {
+        flushInternal();
+        var attKey = runId + '::' + evItem.attemptId;
+        var att = attemptMap[attKey];
+        if (!att) {
+          att = {
+            kind: 'attempt',
+            id: 'att:' + attKey,
+            runId: runId,
+            runTitle: evItem._runTitle || (runInfo[runId] && runInfo[runId].title) || '',
+            attemptId: evItem.attemptId,
+            startTime: evItem.time || '',
+            events: []
+          };
+          attemptMap[attKey] = att;
+          items.push(att);
+        }
+        att.events.push(evItem);
+        if (evItem.sessionId) {
+          sessionMap[runId + '::' + (evItem.stage || '') + '::' + evItem.sessionId] = att;
+          sessionMap[runId + '::' + evItem.sessionId] = att;
+        }
+        continue;
+      }
+
+      if (evItem.type === 'review' || isReviewPartEvent(evItem)) {
+        flushInternal();
+        var sKey = evItem.sessionId ? (runId + '::' + (evItem.stage || 'review') + '::' + evItem.sessionId) : '';
+        var sKeyAny = evItem.sessionId ? (runId + '::' + evItem.sessionId) : '';
+        var targetAtt = (sKey && sessionMap[sKey]) || (sKeyAny && sessionMap[sKeyAny]) || null;
+        if (targetAtt) {
+          targetAtt.events.push(evItem);
+          continue;
+        }
+        var revAtt = {
+          kind: 'attempt',
+          id: 'rev:' + dedup[idx].key,
+          runId: runId,
+          runTitle: evItem._runTitle || (runInfo[runId] && runInfo[runId].title) || '',
+          attemptId: '',
+          startTime: evItem.time || '',
+          events: [evItem]
+        };
+        if (sKey) sessionMap[sKey] = revAtt;
+        if (sKeyAny) sessionMap[sKeyAny] = revAtt;
+        items.push(revAtt);
+        continue;
+      }
+
+      if (evItem.type === 'handoff' || evItem.type === 'message' || evItem.type === 'terminal') {
+        flushInternal();
+        items.push({
+          kind: 'dispatch',
+          id: 'ev:' + dedup[idx].key,
+          runId: runId,
+          runTitle: evItem._runTitle || (runInfo[runId] && runInfo[runId].title) || '',
+          agent: evItem.agent || '',
+          startTime: evItem.time || '',
+          ev: evItem
+        });
+        continue;
+      }
+
+      pushInternal(evItem, runId);
+    }
+    flushInternal();
+
+    // 预提取每个 attempt 的真实 agent 与 stage，再将最近未配对的交接与紧随调用精确关联
+    for (var p = 0; p < items.length; p += 1) {
+      var pit = items[p];
+      if (pit.kind !== 'attempt') continue;
+      var pAgent = '';
+      var pStage = '';
+      var pModel = '';
+      for (var pe = 0; pe < pit.events.length; pe += 1) {
+        if (!pAgent && pit.events[pe].agent) pAgent = pit.events[pe].agent;
+        if (!pStage && pit.events[pe].stage) pStage = pit.events[pe].stage;
+        if (pit.events[pe].model) pModel = pit.events[pe].model;
+      }
+      var pMeta = (pit.runId === curRunId && pit.attemptId) ? stageByAttempt[pit.attemptId] : null;
+      if (!pAgent && pMeta && pMeta.client) pAgent = pMeta.client;
+      if (!pStage && pMeta && pMeta.stage) pStage = pMeta.stage;
+      if (!pModel && pMeta && pMeta.model) pModel = pMeta.model;
+      pit._agentKey = agentKeyOf(pAgent);
+      pit._stage = pStage;
+      pit._model = pModel;
+    }
+
+    var pendingHandoffs = [];
+    for (var q = 0; q < items.length; q += 1) {
+      var qit = items[q];
+      if (qit.kind === 'dispatch') {
+        if (isQuotaSwitchEvent(qit.ev) || isEventFailLike(qit.ev)) {
+          for (var ex = 0; ex < pendingHandoffs.length; ex += 1) {
+            if (pendingHandoffs[ex].runId === qit.runId) pendingHandoffs[ex].expired = true;
+          }
+        } else if (isPairableHandoff(qit.ev)) {
+          var hm = parseHandoffMeta(qit.ev);
+          var hStage = qit.ev.stage || '';
+          if (/调度交接[：:\s]*review\b|(?:^|[·|／/—–\s])(?:只|仅|独立|重新|二次)?复核/i.test(hm.title || '')) {
+            hStage = 'review';
+          }
+          pendingHandoffs.push({
+            item: qit,
+            meta: hm,
+            runId: qit.runId,
+            stage: hStage,
+            targetAgent: hm.targetAgent,
+            used: false,
+            expired: false
+          });
+        }
+      } else if (qit.kind === 'attempt') {
+        var matchedH = null;
+        for (var h = pendingHandoffs.length - 1; h >= 0; h -= 1) {
+          var cand = pendingHandoffs[h];
+          if (cand.used || cand.expired) continue;
+          if (cand.runId !== qit.runId) continue;
+          if (cand.stage && qit._stage && cand.stage !== qit._stage && cand.stage !== 'orchestrate') continue;
+          if (cand.targetAgent && qit._agentKey && cand.targetAgent !== qit._agentKey) {
+            var candIsClaudeCli = cand.meta && /claude\s*code|\bcli:claude\b/i.test(cand.meta.invocation || '');
+            var modelAliasMatch =
+              (qit._agentKey === 'claude' && (cand.targetAgent === 'kimi' || cand.targetAgent === 'glm') &&
+                qit._model && qit._model.toLowerCase().indexOf(cand.targetAgent) >= 0) ||
+              (qit._agentKey === 'antigravity' && cand.targetAgent === 'claude' && !candIsClaudeCli &&
+                ((qit._model && /opus|claude|sonnet/i.test(qit._model)) ||
+                 (cand.meta && ((cand.meta.model && /opus|claude|sonnet/i.test(cand.meta.model)) ||
+                   /\b(?:opus|sonnet)\b/i.test(cand.meta.title || '')))));
+            if (!modelAliasMatch) continue;
+          }
+          matchedH = cand;
+          break;
+        }
+        if (matchedH) {
+          matchedH.used = true;
+          matchedH.item._paired = true;
+          qit._handoff = matchedH.meta;
+          qit._handoffEv = matchedH.item.ev;
+          for (var oh = 0; oh < pendingHandoffs.length; oh += 1) {
+            var oldH = pendingHandoffs[oh];
+            if (!oldH.used && !oldH.expired && oldH.runId === qit.runId &&
+                oldH.stage === matchedH.stage && oldH.targetAgent === matchedH.targetAgent) {
+              oldH.expired = true;
+            }
+          }
+        }
+      }
+    }
+
+    var briefNorm = normalizeCompare(d && d.brief);
+    var goalNorm = normalizeCompare(extractBriefGoal(d && d.brief));
+    var cards = [];
+    var stepNo = 0;
+
+    function lastAttemptCardForRun(targetRunId) {
+      for (var lc = cards.length - 1; lc >= 0; lc -= 1) {
+        if (cards[lc].kind === 'internal-group') continue;
+        if (cards[lc].runId === targetRunId) {
+          return cards[lc]._isAttempt ? cards[lc] : null;
+        }
+      }
+      return null;
+    }
+
+    for (var c = 0; c < items.length; c += 1) {
+      var it = items[c];
+      if (it._paired) continue;
+      if (it.kind === 'internal-group') {
+        cards.push(it);
+        continue;
+      }
+
+      if (it.kind === 'dispatch') {
+        var dev = it.ev;
+        var dQuota = isQuotaSwitchEvent(dev);
+        var dFail = !dQuota && isEventFailLike(dev);
+        var dReply = extractReadableReply(dev.body, false);
+
+        if (!dQuota && !dFail && it.runId === curRunId && briefNorm && dev.body) {
+          var devNorm = normalizeCompare(dev.body);
+          if (devNorm === briefNorm || (/(?:本次目标|任务目标|任务简报)/.test(dev.title || '') && (devNorm === goalNorm || briefNorm.indexOf(devNorm) === 0))) {
+            continue;
+          }
+        }
+
+        if (!dQuota && !dFail && dev.type === 'message' && dReply.text) {
+          var prevAtt = lastAttemptCardForRun(it.runId);
+          if (prevAtt && prevAtt.reply && prevAtt.reply.text &&
+              normalizeCompare(dReply.text) === normalizeCompare(prevAtt.reply.text)) {
+            var rLabel = (dev.title || ((agentName(it.agent) || '调度者') + ' 已收到交付说明')) +
+              (dev.time ? ' · ' + shortTime(dev.time) : '');
+            prevAtt.receipts.push(rLabel);
+            continue;
+          }
+        }
+
+        var dTone = 'handoff';
+        var dBadge = dev.type === 'handoff' ? '交接' : (dev.source === 'hub-autonomy' ? 'Hub 调度' : '调度说明');
+        if (dQuota) {
+          dTone = 'quota';
+          dBadge = '限额切换';
+        } else if (dFail) {
+          dTone = 'fail';
+          dBadge = '调度异常';
+        }
+
+        var dHub = parseHubDispatch(dev.body || dev.title);
+        var dActor = agentName(it.agent) || (dev.source === 'hub-autonomy' ? 'Hub 调度' : '调度者');
+        var dInv = '';
+        if (dHub && dHub.invocation) dInv = dHub.invocation;
+        else if (dev.source !== 'codex-dispatch' && dev.source !== 'hub-autonomy') dInv = invocationText(dev);
+
+        var dTask = '';
+        var dTaskLead = '';
+        var dHeadline = dev.title || '';
+        if (dHub) {
+          var targetWho = dHub.agent ? (agentName(dHub.agent) || dHub.agent) : '';
+          if (dHub.role && targetWho) dHeadline = '安排 ' + dHub.role + ' · ' + targetWho;
+          else if (targetWho) dHeadline = '安排 ' + targetWho;
+          dTask = [dHub.task, dHub.reason, dHub.extra.join('\n')].filter(Boolean).join('\n').trim();
+          dTaskLead = dActor + ' 安排';
+          dReply = mkReply();
+        }
+
+        var dFailure = '';
+        if (dFail && dReply.text && /API Error|Request\s*id/i.test(dReply.text)) {
+          var dErr = formatErrorForCard(dev, null);
+          dFailure = dErr.summary;
+          dReply = mkReply('', dErr.rawExtra, 'error');
+        }
+
+        stepNo += 1;
+        cards.push({
+          kind: 'step',
+          _isAttempt: false,
+          stepNo: stepNo,
+          compact: !dQuota && !dFail && dev.type !== 'handoff',
+          id: it.id,
+          runId: it.runId,
+          runTitle: (multiRun && it.runId && it.runId !== curRunId) ? it.runTitle : '',
+          tone: dTone,
+          badge: dBadge,
+          actor: dActor,
+          avatar: agentBadge(it.agent),
+          stage: dev.stage || '',
+          model: (dHub && dHub.model) || dev.model || '',
+          invocation: dInv,
+          headline: dHeadline,
+          taskLead: dTaskLead,
+          task: dTask,
+          reply: dReply,
+          failureReason: dFailure,
+          receipts: [],
+          tokenShort: isMetered(dev) ? tokensShort(dev.tokens) : '',
+          tokenDetail: isMetered(dev) ? tokensText(dev.tokens, dev.agent) : '',
+          startTime: dev.time || '',
+          endTime: '',
+          internal: []
+        });
+        continue;
+      }
+
+      // 合并后的单次执行步骤卡
+      var evs = it.events;
+      var metaEv = null;
+      var termEv = null;
+      var revEv = null;
+      var reviewPartEvs = [];
+      var msgEvs = [];
+      var agent = '';
+      var stage = '';
+      var model = '';
+      var source = '';
+      var quotaFailEv = null, stepErrEv = null;
+      for (var k = 0; k < evs.length; k += 1) {
+        var e = evs[k];
+        if (!agent && e.agent) agent = e.agent;
+        if (!stage && e.stage) stage = e.stage;
+        if (e.model) model = e.model;
+        if ((!source || source.indexOf('review-part|') === 0) && e.source) {
+          if (!source || e.source.indexOf('review-part|') !== 0) source = e.source;
+        }
+        if (!quotaFailEv && isQuotaFailEvent(e)) quotaFailEv = e;
+        if (e.type === 'meta' && !metaEv) metaEv = e;
+        if (e.type === 'terminal') {
+          if (isReviewPartEvent(e)) reviewPartEvs.push(e);
+          else termEv = e;
+        }
+        if (e.type === 'review') {
+          if (isReviewPartEvent(e)) reviewPartEvs.push(e);
+          else revEv = e;
+        }
+        if (e.type === 'message' && e.body) msgEvs.push(e);
+        if (e.type === 'step' && (/error_message/i.test(String(e.title || '')) || isEventFailLike(e))) stepErrEv = e;
+      }
+
+      var stMeta = (it.runId === curRunId && it.attemptId) ? stageByAttempt[it.attemptId] : null;
+      if (stMeta) {
+        if (!model && stMeta.model) model = stMeta.model;
+        if (!agent && stMeta.client) agent = stMeta.client;
+      }
+
+      var hInfo = it._handoff || null;
+      if (hInfo && !model && hInfo.model) model = hInfo.model;
+
+      var hasQuotaFail = !!quotaFailEv || !!(stMeta && isQuota5h(stMeta.reasonCode));
+      var tone = 'run';
+      var badge = '执行中';
+      var failureReason = '';
+      var extraReceipts = [];
+      var reply = mkReply();
+      var primaryEv = null;
+
+      if (hasQuotaFail) {
+        tone = 'quota';
+        badge = '遇到五小时限额';
+        var qSrc = quotaFailEv || termEv;
+        var qRaw = String((qSrc && qSrc.body) || (stMeta && stMeta.reason) || '').trim();
+        var resetAt = extractQuotaResetTime(qRaw);
+        failureReason = '遇到五小时限额' + (resetAt ? ' · 预计重置时间：' + resetAt : '');
+        if (qRaw) reply = mkReply('', qRaw, 'error');
+        primaryEv = qSrc;
+      } else if (revEv) {
+        var v = detectVerdict(revEv, d, it.runId);
+        var revBlocking = hasBlockingFlag((revEv.title || '') + '\n' + String(revEv.body || '').slice(0, 600)) || extractBlockLines(revEv.body).length > 0;
+        if (v === 'PASS') { tone = 'done'; badge = '复核通过'; }
+        else if (v === 'CHANGES_REQUESTED' && revBlocking) { tone = 'fail'; badge = '复核阻断（需修改）'; }
+        else if (v === 'CHANGES_REQUESTED') { tone = 'quota'; badge = '复核需修改'; }
+        else if (v === 'FAIL' || v === 'BLOCK') { tone = 'fail'; badge = '复核' + (VERDICT_LABEL[v] || '未通过'); }
+        else if (isEventFailLike(revEv)) { tone = 'fail'; badge = '复核异常'; }
+        else { tone = 'done'; badge = '复核已记录'; }
+        primaryEv = revEv.body ? revEv : (msgEvs.length ? msgEvs[msgEvs.length - 1] : null);
+        if (primaryEv) reply = extractReadableReply(primaryEv.body, primaryEv === revEv);
+        if (reviewPartEvs.length) {
+          extraReceipts.push('含 ' + num(reviewPartEvs.length) + ' 份分片回执，以最终整份补丁原生复核为准');
+        }
+      } else if (reviewPartEvs.length) {
+        var partInfos = [];
+        var partSeen = Object.create(null);
+        var distinctParts = 0;
+        var maxTotal = 0;
+        var firstChanges = null, firstFail = null, firstEmpty = null;
+        for (var pi = 0; pi < reviewPartEvs.length; pi += 1) {
+          var pInfo = parseReviewPart(reviewPartEvs[pi]);
+          partInfos.push(pInfo);
+          if (pInfo.total > maxTotal) maxTotal = pInfo.total;
+          var pKey = pInfo.label || pInfo.ev.sessionId || String(pi);
+          if (!partSeen[pKey]) {
+            partSeen[pKey] = true;
+            distinctParts += 1;
+          }
+          if (!firstChanges && pInfo.needChanges) firstChanges = pInfo;
+          if (!firstFail && pInfo.failed) firstFail = pInfo;
+          if (!firstEmpty && pInfo.noConclusion) firstEmpty = pInfo;
+        }
+        var activePartRun = !termEv && isAttemptRunning(it, c, items, curRunId, d, runInfo, stageByAttempt, stageLatestAttempt);
+        if (firstChanges) {
+          tone = 'fail';
+          badge = firstChanges.label ? ('复核需修改 · 第 ' + firstChanges.label + ' 片') : '复核需修改';
+          primaryEv = firstChanges.ev;
+          if (firstChanges.blocks.length) {
+            var blk0 = firstChanges.blocks[0];
+            failureReason = '阻断意见：' + (blk0.length > 160 ? blk0.slice(0, 158) + ' …' : blk0);
+            reply = mkReply(
+              firstChanges.blocks.length > 1 ? ('其余阻断：' + firstChanges.blocks.slice(1).join('；')) : '',
+              String(firstChanges.reply.rawExtra || firstChanges.ev.body || '').trim()
+            );
+          } else {
+            failureReason = firstChanges.label ? ('第 ' + firstChanges.label + ' 片要求修改') : '分片复核要求修改';
+            reply = Object.assign({}, firstChanges.reply, { hashes: [] });
+          }
+          if (distinctParts > 1) {
+            extraReceipts.push('共收到 ' + num(distinctParts) + (maxTotal ? '/' + num(maxTotal) : '') + ' 片回执');
+          }
+        } else if (firstFail) {
+          tone = 'fail';
+          badge = firstFail.label ? ('复核未通过 · 第 ' + firstFail.label + ' 片') : '分片复核未通过';
+          var fpErr = formatErrorForCard(firstFail.ev, stMeta);
+          failureReason = fpErr.summary;
+          primaryEv = firstFail.ev;
+          reply = Object.assign({}, firstFail.reply, { hashes: [] });
+        } else if (firstEmpty) {
+          tone = 'fail';
+          badge = '未取得复核结论' + (firstEmpty.label ? (' · 第 ' + firstEmpty.label + ' 片') : '');
+          var ncSrc = stepErrEv || (termEv && isEventFailLike(termEv) ? termEv : null);
+          var ncErr = ncSrc ? formatErrorForCard(ncSrc, stMeta) : null;
+          var ncMsg = (ncErr && !/^error_message$/i.test(ncErr.summary)) ? ncErr.summary : (stMeta && stMeta.reason || '');
+          failureReason = ncMsg ? ('未取得复核结论：' + ncMsg) : '终态为空，未取得复核结论';
+          primaryEv = firstEmpty.ev;
+          reply = mkReply(partInfos.length > 1 ? reviewPartSummaryText(partInfos, false) : '', ncErr && ncErr.rawExtra, 'error');
+        } else if (termEv && isEventFailLike(termEv)) {
+          tone = 'fail';
+          badge = maxTotal > 0 ? ('分片未完成（' + distinctParts + '/' + maxTotal + '）') : '分片未完成';
+          var tpErr = formatErrorForCard(termEv, stMeta);
+          failureReason = tpErr.summary;
+          primaryEv = termEv;
+          reply = mkReply(reviewPartSummaryText(partInfos, false), tpErr.rawExtra, 'error');
+        } else if (stMeta && isFailState(stMeta.status)) {
+          tone = 'fail';
+          badge = maxTotal > 0 ? ('分片未完成（' + distinctParts + '/' + maxTotal + '）') : statusText(stMeta.status);
+          failureReason = stMeta.reason || '分片复核阶段未完成';
+          reply = mkReply(reviewPartSummaryText(partInfos, false));
+        } else if (activePartRun) {
+          tone = 'run';
+          badge = reviewPartBadge(reviewPartEvs);
+          reply = mkReply(reviewPartSummaryText(partInfos, true));
+        } else {
+          tone = 'handoff';
+          if (partInfos.length === 1 && partInfos[0].label) {
+            badge = '部分回执 · 第 ' + partInfos[0].label + ' 片';
+            primaryEv = partInfos[0].ev;
+            var singleNote = '第 ' + partInfos[0].label + ' 片回执' +
+              (partInfos[0].passed ? '为通过' : '已记录') +
+              '（仅分片中间回执，非最终复核与审批回执）。';
+            reply = mkReply(
+              partInfos[0].reply.text ? (singleNote + '\n' + partInfos[0].reply.text) : singleNote,
+              partInfos[0].reply.hasRawExtra ? partInfos[0].reply.rawExtra : ''
+            );
+          } else {
+            badge = maxTotal > 0
+              ? (distinctParts >= maxTotal
+                ? ('分片已回传（' + distinctParts + '/' + maxTotal + '，待原生终判）')
+                : ('分片部分回执（' + distinctParts + '/' + maxTotal + '）'))
+              : ('分片部分回执（' + distinctParts + ' 片）');
+            reply = mkReply(reviewPartSummaryText(partInfos, false));
+          }
+        }
+      } else if (termEv) {
+        var termFail = isEventFailLike(termEv) ||
+          (stMeta && (isFailState(stMeta.status) || (stMeta.exitCode !== null && stMeta.exitCode !== undefined && stMeta.exitCode !== 0)));
+        if (termFail) {
+          tone = 'fail';
+          var fTxt = String(termEv.title || '') + ' ' + String(stMeta ? stMeta.status : '');
+          if (/中断|interrupted/i.test(fTxt)) badge = '已中断';
+          else if (/超时|timeout/i.test(fTxt)) badge = '已超时';
+          else if (hasNegativeSuccess(fTxt)) badge = '未成功';
+          else badge = '执行失败';
+          var errInfo = formatErrorForCard(termEv, stMeta);
+          failureReason = errInfo.summary;
+          if (errInfo.rawExtra) reply = mkReply('', errInfo.rawExtra, 'error');
+          primaryEv = termEv;
+        } else {
+          tone = 'done';
+          badge = '已完成';
+          primaryEv = termEv.body ? termEv : (msgEvs.length ? msgEvs[msgEvs.length - 1] : null);
+          if (primaryEv) reply = extractReadableReply(primaryEv.body, false);
+        }
+      } else {
+        if (stMeta) {
+          if (isFailState(stMeta.status)) { tone = 'fail'; badge = statusText(stMeta.status); }
+          else if (isDoneState(stMeta.status)) { tone = 'done'; badge = '已完成'; }
+          else if (!isRunningState(stMeta.status)) { tone = 'handoff'; badge = statusText(stMeta.status); }
+        } else if (it.runId !== curRunId && runInfo[it.runId] && !isRunningState(runInfo[it.runId].state)) {
+          tone = isFailState(runInfo[it.runId].state) ? 'fail' : 'done';
+          badge = statusText(runInfo[it.runId].state);
+        } else if (!isAttemptRunning(it, c, items, curRunId, d, runInfo, stageByAttempt, stageLatestAttempt)) {
+          tone = 'handoff';
+          badge = '未返回终态';
+        }
+        primaryEv = msgEvs.length ? msgEvs[msgEvs.length - 1] : null;
+        if (primaryEv) reply = extractReadableReply(primaryEv.body, false);
+        if (tone === 'fail' && !reply.text) {
+          failureReason = (stMeta && stMeta.reason) || '未返回具体错误正文';
+        }
+      }
+
+      var meteredEv = null;
+      var partTokens = null;
+      if (revEv && revEv.tokens && revEv.tokens.known) meteredEv = revEv;
+      else if (termEv && termEv.tokens && termEv.tokens.known) meteredEv = termEv;
+      else if (reviewPartEvs.length) partTokens = sumReviewPartTokens(reviewPartEvs);
+      if (!meteredEv && !partTokens) {
+        if (revEv) meteredEv = revEv;
+        else if (termEv && !coveredByReview(termEv, reviews)) meteredEv = termEv;
+        else if (reviewPartEvs.length) meteredEv = reviewPartEvs[0];
+      }
+
+      var metaHub = metaEv ? parseHubDispatch(metaEv.body || metaEv.title) : null;
+      var role = (hInfo && hInfo.role) || (metaHub && metaHub.role) || (stage === 'review' ? '独立复核' : '');
+      var agentLabel = agentName(agent) || '外部 Agent';
+      var actor = role ? (role + ' · ' + agentLabel) : agentLabel;
+
+      var invocation = (hInfo && hInfo.invocation) || (metaHub && metaHub.invocation) ||
+        invocationText({ source: source, provenance: metaEv ? metaEv.provenance : '' });
+
+      var taskLead = '';
+      var taskText = '';
+      var headline = '';
+      if (hInfo && hInfo.task) {
+        taskLead = hInfo.dispatcher + ' 安排';
+        taskText = hInfo.task;
+      } else if (metaHub && (metaHub.task || metaHub.reason)) {
+        taskLead = '调度任务';
+        taskText = [metaHub.task, metaHub.reason].filter(Boolean).join('\n');
+      } else if (metaEv && metaEv.body) {
+        taskLead = '任务说明';
+        taskText = String(metaEv.body).trim();
+      } else if (revEv && revEv.title && !isMachineStageTitle(revEv.title)) {
+        headline = revEv.title;
+      } else if (metaEv && metaEv.title && !isMachineStageTitle(metaEv.title)) {
+        headline = metaEv.title;
+      }
+
+      var internal = [];
+      for (var m = 0; m < evs.length; m += 1) {
+        var ie = evs[m];
+        if (ie === primaryEv && (ie.type === 'message' || ie.type === 'review' || ie.type === 'terminal')) continue;
+        internal.push(ie);
+      }
+
+      stepNo += 1;
+      cards.push({
+        kind: 'step',
+        _isAttempt: true,
+        stepNo: stepNo,
+        compact: false,
+        id: it.id,
+        runId: it.runId,
+        runTitle: (multiRun && it.runId && it.runId !== curRunId) ? it.runTitle : '',
+        tone: tone,
+        badge: badge,
+        actor: actor,
+        agentKey: agentKeyOf(agent),
+        avatar: agentBadge(agent),
+        stage: stage,
+        model: model,
+        invocation: invocation,
+        headline: headline,
+        taskLead: taskLead,
+        task: taskText,
+        reply: reply,
+        failureReason: failureReason,
+        receipts: extraReceipts,
+        tokenShort: partTokens ? tokensShort(partTokens) : (meteredEv ? tokensShort(meteredEv.tokens) : ''),
+        tokenDetail: partTokens ? tokensText(partTokens, agent) : (meteredEv ? tokensText(meteredEv.tokens, meteredEv.agent) : ''),
+        startTime: evs[0] ? (evs[0].time || '') : '',
+        endTime: evs.length > 1 ? (evs[evs.length - 1].time || '') : '',
+        internal: internal
+      });
+    }
+
+    // 审批状态里程碑节点
+    var sit = computeSituation(d, aggregate, evList);
+    if (sit.gateReady) {
+      cards.push({
+        kind: 'approval-node',
+        id: 'gate:' + curRunId,
+        tone: 'approval',
+        badge: '待本人审批',
+        actor: '人工审批',
+        avatar: '审',
+        headline: '当前补丁与独立复核已就绪，请核对后确认',
+        detail: (d.gate && d.gate.summary && !/补丁\s*无.*文件\s*0/.test(d.gate.summary))
+          ? d.gate.summary : '请查看代码改动与独立复核结论后做出决定。',
+        targetUrl: '',
+        time: ''
+      });
+    } else if (sit.decided) {
+      cards.push({
+        kind: 'approval-node',
+        id: 'decided:' + curRunId + ':' + sit.decided.decisionId,
+        tone: sit.decided.decision === 'approve' ? 'done' : 'fail',
+        badge: decisionText(sit.decided),
+        actor: '人工审批',
+        avatar: '审',
+        headline: '你已' + decisionText(sit.decided) + '当前补丁',
+        detail: sit.decided.note ? '审批意见：' + sit.decided.note : '已记录针对当前补丁摘要的外部决定。',
+        targetUrl: '',
+        time: sit.decided.createdAt || ''
+      });
+    } else if (sit.otherReadyRun) {
+      cards.push({
+        kind: 'approval-node',
+        id: 'gate-other:' + sit.otherReadyRun.run.runId,
+        tone: 'approval',
+        badge: '关联工单待批',
+        actor: '原工单审批',
+        avatar: '审',
+        headline: '关联工单「' + (sit.otherReadyRun.run.title || '未命名') + '」等待人工审批',
+        detail: '审批需在对应原工单独立提交，不会合并补丁或权限。',
+        targetUrl: (sit.otherReadyRun.url || '#') + '#approval',
+        time: ''
+      });
+    }
+
+    return cards;
+  }
+
+  function internalSummaryText(list) {
+    var tools = 0;
+    var steps = 0;
+    var metas = 0;
+    var others = 0;
+    for (var i = 0; i < list.length; i += 1) {
+      var t = list[i].type;
+      if (t === 'tool') tools += 1;
+      else if (t === 'step') steps += 1;
+      else if (t === 'meta') metas += 1;
+      else others += 1;
+    }
+    var parts = [];
+    if (tools) parts.push('工具 ' + num(tools));
+    if (steps) parts.push('步骤 ' + num(steps));
+    if (metas) parts.push('元信息 ' + num(metas));
+    if (others) parts.push('其他 ' + num(others));
+    return '内部执行过程（共 ' + num(list.length) + ' 项' + (parts.length ? '：' + parts.join(' · ') : '') + '）';
+  }
+
+  function setSelectIfPresent(sel, val) {
+    if (!sel) return 'all';
+    for (var i = 0; i < sel.options.length; i += 1) {
+      if (sel.options[i].value === val) {
+        sel.value = val;
+        return val;
+      }
+    }
+    sel.value = 'all';
+    return 'all';
+  }
+
+  function openRawEventsDrawer(opts) {
+    var drawer = qs('rawEventsDrawer');
+    if (!drawer) return;
+    if (opts) {
+      if (opts.type !== undefined) state.typeFilter = setSelectIfPresent(qs('typeFilter'), opts.type);
+      if (opts.stage !== undefined) state.stageFilter = setSelectIfPresent(qs('stageFilter'), opts.stage);
+      if (opts.agent !== undefined) state.agentFilter = setSelectIfPresent(qs('agentFilter'), opts.agent);
+      state.rawLimit = RAW_PAGE_SIZE;
+      state.rawSig = '';
+    }
+    drawer.open = true;
+    state.expanded.__rawDrawer = true;
+    paintEvents();
+    requestAnimationFrame(function () {
+      try {
+        drawer.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } catch (e) {
+        drawer.scrollIntoView();
+      }
+    });
+  }
+
+  function renderInternalDrawer(drawerKey, list, labelText, filterHint) {
+    var det = el('details', 'inner-steps');
+    det.open = !!state.expanded[drawerKey];
+    det.appendChild(el('summary', null, labelText || internalSummaryText(list)));
+    var ul = null;
+    var renderedCount = 0;
+
+    function buildRow(ev) {
+      var li = el('li', 'inner-row' + (ev.type === 'tool' ? ' is-tool' : ''));
+      var head = el('div', 'inner-row-head');
+      head.appendChild(el('span', chipClass(ev), TYPE_LABEL[ev.type] || ev.type));
+      head.appendChild(el('span', 'inner-row-title', ev.title || '(无标题)'));
+      head.appendChild(el('span', 'event-meta', shortTime(ev.time)));
+      li.appendChild(head);
+      if (ev.body) {
+        var pv = previewOf(ev.body, 160);
+        if (pv.short) {
+          li.appendChild(el('div', 'inner-row-body', pv.text));
+        } else {
+          var ek = 'inner-ev:' + eventKey(ev);
+          var isOpen = !!state.expanded[ek];
+          var bodyNode = el('div', 'inner-row-body', isOpen ? ev.body : pv.text);
+          var btn = el('button', 'event-toggle', isOpen ? '收起' : '展开详情');
+          btn.type = 'button';
+          (function (keyRef, fullText, shortText, boxRef, btnRef) {
+            btnRef.addEventListener('click', function () {
+              var next = !state.expanded[keyRef];
+              state.expanded[keyRef] = next;
+              boxRef.textContent = next ? fullText : shortText;
+              btnRef.textContent = next ? '收起' : '展开详情';
+            });
+          })(ek, ev.body, pv.text, bodyNode, btn);
+          li.appendChild(bodyNode);
+          li.appendChild(btn);
+        }
+      }
+      return li;
+    }
+
+    function paintInner() {
+      if (!ul) {
+        ul = el('ul', 'inner-list');
+        det.appendChild(ul);
+      }
+      var limitKey = drawerKey + ':limit';
+      var target = Math.min(list.length, state.expanded[limitKey] || INNER_PAGE_SIZE);
+      clear(ul);
+      var frag = document.createDocumentFragment();
+      for (var i = 0; i < target; i += 1) {
+        frag.appendChild(buildRow(list[i]));
+      }
+      renderedCount = target;
+      if (renderedCount < list.length) {
+        var remain = list.length - renderedCount;
+        var more = el('li', 'list-more');
+        more.appendChild(el('span', 'event-meta', '已显示 ' + num(renderedCount) + ' / 共 ' + num(list.length) + ' 项'));
+        var step = Math.min(50, remain);
+        var btnMore = el('button', 'btn-ghost', '加载更多（+' + num(step) + '）');
+        btnMore.type = 'button';
+        btnMore.addEventListener('click', function () {
+          state.expanded[limitKey] = renderedCount + 50;
+          paintInner();
+        });
+        more.appendChild(btnMore);
+        var btnRaw = el('button', 'btn-ghost', '直达原始事件全表');
+        btnRaw.type = 'button';
+        btnRaw.addEventListener('click', function () {
+          openRawEventsDrawer(filterHint || { type: 'all', stage: 'all', agent: 'all' });
+        });
+        more.appendChild(btnRaw);
+        frag.appendChild(more);
+      }
+      ul.appendChild(frag);
+    }
+
+    if (det.open) paintInner();
+    det.addEventListener('toggle', function () {
+      state.expanded[drawerKey] = det.open;
+      if (det.open) {
+        paintInner();
+      } else if (ul) {
+        det.removeChild(ul);
+        ul = null;
+        renderedCount = 0;
+      }
+    });
+    return det;
+  }
+
+  function flowCardNode(card) {
+    if (card.kind === 'internal-group') {
+      var gli = el('li', 'flow-item is-internal-group');
+      var grail = el('div', 'flow-rail');
+      grail.appendChild(el('span', 'avatar is-small'));
+      gli.appendChild(grail);
+      var gbox = el('div', 'flow-box');
+      var prefix = card.agent ? agentName(card.agent) + ' · ' : '';
+      gbox.appendChild(renderInternalDrawer(
+        'inner:' + card.id,
+        card.events,
+        prefix + internalSummaryText(card.events),
+        { type: 'tool', stage: 'all', agent: agentKeyOf(card.agent) || 'all' }
+      ));
+      gli.appendChild(gbox);
+      return gli;
+    }
+
+    if (card.kind === 'approval-node') {
+      var ali = el('li', 'flow-item');
+      var arail = el('div', 'flow-rail');
+      arail.appendChild(el('span', 'avatar tone-' + card.tone, card.avatar));
+      ali.appendChild(arail);
+      var abox = el('div', 'flow-box tone-' + card.tone);
+      var ahead = el('div', 'flow-head');
+      ahead.appendChild(el('span', 'flow-actor', card.actor));
+      ahead.appendChild(el('span', 'pill tone-' + card.tone, card.badge));
+      if (card.time) ahead.appendChild(el('span', 'flow-time', shortTime(card.time)));
+      abox.appendChild(ahead);
+      abox.appendChild(el('div', 'flow-reply', card.headline + (card.detail ? '\n' + card.detail : '')));
+      var aact = el('div', 'flow-actions');
+      if (card.targetUrl) {
+        var olink = el('a', 'btn-approval', '打开原工单审批');
+        olink.href = card.targetUrl;
+        olink.style.textDecoration = 'none';
+        aact.appendChild(olink);
+      } else {
+        var abtn = el('button', card.tone === 'approval' ? 'btn-approval' : 'btn-ghost', card.tone === 'approval' ? '展开审批并确认' : '查看审批记录');
+        abtn.type = 'button';
+        abtn.addEventListener('click', function () { revealSection('#approval', true); });
+        aact.appendChild(abtn);
+      }
+      abox.appendChild(aact);
+      ali.appendChild(abox);
+      return ali;
+    }
+
+    var li = el('li', 'flow-item' + (card.compact ? ' is-note' : ''));
+    var rail = el('div', 'flow-rail');
+    rail.appendChild(el('span', 'avatar tone-' + card.tone, card.avatar));
+    li.appendChild(rail);
+
+    var box = el('div', 'flow-box tone-' + card.tone);
+    var head = el('div', 'flow-head');
+    if (card.stepNo > 0) head.appendChild(el('span', 'step-no', '#' + card.stepNo));
+    head.appendChild(el('span', 'flow-actor', card.actor));
+    head.appendChild(el('span', 'pill tone-' + card.tone, card.badge));
+    if (card.stage) head.appendChild(el('span', 'pill', label(STAGE_LABEL, card.stage)));
+    if (card.startTime) head.appendChild(el('span', 'flow-time', shortTime(card.startTime)));
+    box.appendChild(head);
+
+    var metaRow = el('div', 'flow-meta-row');
+    if (card.invocation) metaRow.appendChild(el('span', null, card.invocation));
+    if (card.model) metaRow.appendChild(el('span', null, '模型 ' + card.model));
+    if (card.tokenShort) {
+      var tk = el('span', null, card.tokenShort);
+      if (card.tokenDetail) tk.title = card.tokenDetail;
+      metaRow.appendChild(tk);
+    }
+    if (card.runTitle && card.runId) {
+      var rlink = el('a', 'jump', '子任务 · ' + card.runTitle);
+      rlink.href = '/external.html?project=' + encodeURIComponent(state.projectId) +
+        '&run=' + encodeURIComponent(card.runId) + '#timeline';
+      rlink.title = card.runTitle + ' · ' + card.runId;
+      metaRow.appendChild(rlink);
+    }
+    if (card.reply && card.reply.hashes && card.reply.hashes.length) {
+      metaRow.appendChild(el('span', null, '校验 ' + short(card.reply.hashes[0]) + '…'));
+    }
+    if (metaRow.childNodes.length) box.appendChild(metaRow);
+
+    if (card.headline || card.task) {
+      var tbox = el('div', 'flow-task');
+      if (card.headline) tbox.appendChild(el('strong', null, card.headline));
+      if (card.task) {
+        if (card.headline) tbox.appendChild(el('span', null, ' · '));
+        if (card.taskLead) tbox.appendChild(el('strong', null, card.taskLead + '：'));
+        var tpv = previewOf(card.task, 160);
+        if (tpv.short) {
+          tbox.appendChild(el('span', null, tpv.text));
+        } else {
+          var tkey = 'task:' + card.id;
+          var topen = !!state.expanded[tkey];
+          var tspan = el('span', null, topen ? card.task : tpv.text);
+          var tbtn = el('button', 'event-toggle', topen ? '收起任务' : '展开任务');
+          tbtn.type = 'button';
+          tbtn.style.marginLeft = '6px';
+          (function (keyRef, fullText, shortText, spanRef, btnRef) {
+            btnRef.addEventListener('click', function () {
+              var next = !state.expanded[keyRef];
+              state.expanded[keyRef] = next;
+              spanRef.textContent = next ? fullText : shortText;
+              btnRef.textContent = next ? '收起任务' : '展开任务';
+            });
+          })(tkey, card.task, tpv.text, tspan, tbtn);
+          tbox.appendChild(tspan);
+          tbox.appendChild(tbtn);
+        }
+      }
+      box.appendChild(tbox);
+    }
+
+    if (card.failureReason) {
+      box.appendChild(el('div', 'flow-alert' + (card.tone === 'quota' ? ' is-quota' : ''), card.failureReason));
+    }
+
+    if (card.reply && card.reply.text) {
+      var rpv = previewOf(card.reply.text, card.compact ? 180 : 280);
+      if (rpv.short) {
+        box.appendChild(el('div', 'flow-reply-box', rpv.text));
+      } else {
+        var rkey = 'reply:' + card.id;
+        var ropen = !!state.expanded[rkey];
+        var rdiv = el('div', 'flow-reply-box', ropen ? card.reply.text : rpv.text);
+        var rbtn = el('button', 'event-toggle', ropen ? '收起全文' : '展开全文');
+        rbtn.type = 'button';
+        rbtn.setAttribute('aria-expanded', ropen ? 'true' : 'false');
+        (function (keyRef, fullText, shortText, divRef, btnRef) {
+          btnRef.addEventListener('click', function () {
+            var next = !state.expanded[keyRef];
+            state.expanded[keyRef] = next;
+            divRef.textContent = next ? fullText : shortText;
+            btnRef.textContent = next ? '收起全文' : '展开全文';
+            btnRef.setAttribute('aria-expanded', next ? 'true' : 'false');
+          });
+        })(rkey, card.reply.text, rpv.text, rdiv, rbtn);
+        box.appendChild(rdiv);
+        box.appendChild(rbtn);
+      }
+    }
+
+    if (card.receipts && card.receipts.length) {
+      box.appendChild(el('div', 'flow-receipt', card.receipts.join(' · ')));
+    }
+
+    if (card.reply && card.reply.hasRawExtra) {
+      var rawKey = 'raw:' + card.id;
+      var rawDet = el('details', 'inner-steps');
+      rawDet.open = !!state.expanded[rawKey];
+      var rawLabel = card.reply.rawKind === 'error'
+        ? '查看原始报错与请求 ID'
+        : (card.reply.editCount > 0
+          ? '查看原始交付文稿（含 ' + num(card.reply.editCount) + ' 处代码变更块' +
+            (card.reply.editFiles.length ? '：' + card.reply.editFiles.join('、') : '') + '）'
+          : '查看完整原始回复（含校验哈希）');
+      rawDet.appendChild(el('summary', null, rawLabel));
+      var rawPre = null;
+      function fillRaw() {
+        if (rawPre) return;
+        rawPre = el('pre', 'text', card.reply.rawExtra);
+        rawDet.appendChild(rawPre);
+      }
+      if (rawDet.open) fillRaw();
+      rawDet.addEventListener('toggle', function () {
+        state.expanded[rawKey] = rawDet.open;
+        if (rawDet.open) {
+          fillRaw();
+        } else if (rawPre) {
+          rawDet.removeChild(rawPre);
+          rawPre = null;
+        }
+      });
+      box.appendChild(rawDet);
+    }
+
+    if (card.internal && card.internal.length) {
+      box.appendChild(renderInternalDrawer(
+        'inner:' + card.id,
+        card.internal,
+        '',
+        { type: 'tool', stage: card.stage || 'all', agent: card.agentKey || 'all' }
+      ));
+    }
+
+    li.appendChild(box);
+    return li;
+  }
+
+  function renderFlow(d, aggregate, evList) {
+    var listNode = qs('flowSteps');
+    var cards = buildFlowItems(evList, d, aggregate);
+    var ordered = state.sortOrder === 'desc' ? cards.slice().reverse() : cards;
+    var sigParts = [state.sortOrder, ordered.length];
+    for (var i = 0; i < ordered.length; i += 1) {
+      var c = ordered[i];
+      sigParts.push([
+        c.id, c.stepNo || 0, c.actor || '', c.tone, c.badge, c.model || '',
+        c.tokenShort || '', c.failureReason || '',
+        c.task ? c.task.length : 0,
+        c.receipts ? c.receipts.length : 0,
+        c.reply ? (c.reply.text.length + ':' + (c.reply.hasRawExtra ? c.reply.rawExtra.length : 0)) : 0,
+        c.internal ? c.internal.length : (c.events ? c.events.length : 0)
+      ]);
+    }
+    var sig = JSON.stringify(sigParts);
+    renderIfChanged('flow', sig, listNode, function (node) {
+      if (!ordered.length) {
+        node.appendChild(el('li', 'empty', '暂无执行记录'));
+        return;
+      }
+      var frag = document.createDocumentFragment();
+      for (var j = 0; j < ordered.length; j += 1) {
+        frag.appendChild(flowCardNode(ordered[j]));
+      }
+      node.appendChild(frag);
+    });
+  }
+
+  // ---------- 关联工单汇总 ----------
 
   function aggregateRunLink(item, hash, text) {
     var link = el('a', 'jump', text);
@@ -823,28 +3158,29 @@
     qs('aggregate').hidden = !visible;
     qs('aggregateJump').hidden = !visible;
     if (!visible) return;
+    var meta = qs('aggregateMeta');
+    if (meta) meta.textContent = '共 ' + num((a.runs || []).length) + ' 个工单 · 只读 · 审批在原工单提交';
     var body = qs('aggregate').querySelector('.body');
     var sig = JSON.stringify([a.runs, a.usage, a.warnings]);
     renderIfChanged('aggregate', sig, body, function (node) {
       node.appendChild(el('p', 'summary', '共 ' + num(a.runs.length) + ' 个关联工单。点击入口会打开对应原工单；不会合并补丁、决定、回执或权限。'));
-      node.appendChild(el('p', 'summary', '各卡片可直达原工单的按会话用量与对话；下方为关联汇总用量，原工单“用量”区只统计本工单。'));
       var grid = el('div', 'usage-grid aggregate-runs');
       for (var i = 0; i < a.runs.length; i += 1) {
         var item = a.runs[i];
         var run = item.run || {};
         var box = el('div', 'usage-cell aggregate-run');
-        box.appendChild(el('div', 'who', (run.title || '未命名任务') + (run.runId === a.run.runId ? ' · 主任务' : ' · 子任务')));
+        box.appendChild(el('div', 'who', (run.title || '未命名任务') + (run.runId === a.run.runId ? ' · 主工单' : ' · 子工单')));
         box.appendChild(el('div', 'summary', statusText(run.state) + ' · 阶段 ' + label(STAGE_LABEL, run.currentStage)));
-        box.appendChild(el('div', 'note', 'run ' + (run.runId || '-') + ' · 事件 ' + num(item.eventsTotal || 0) + ' 条'));
+        box.appendChild(el('div', 'note', 'ID ' + short(run.runId) + ' · 事件 ' + num(item.eventsTotal || 0) + ' 条'));
         var decided = run.state === 'approved' || run.state === 'rejected';
         box.appendChild(el('div', 'note', decided ? '已记录该原工单的独立决定' :
-          (item.gate && item.gate.ready ? '当前补丁可独立审批' : '审批与补丁状态以原工单为准')));
+          (item.gate && item.gate.ready ? '当前补丁可去原工单审批' : '审批与补丁状态以原工单为准')));
         var actions = el('div', 'inline-actions');
-        actions.appendChild(aggregateRunLink(item, '#stages', '会话用量'));
-        actions.appendChild(aggregateRunLink(item, '#timeline', '对话记录'));
-        actions.appendChild(aggregateRunLink(item, '#diff', '原补丁差异'));
+        actions.appendChild(aggregateRunLink(item, '#timeline', '执行经过'));
+        actions.appendChild(aggregateRunLink(item, '#diff', '代码改动'));
         actions.appendChild(aggregateRunLink(item, '#review', '独立复核'));
         actions.appendChild(aggregateRunLink(item, '#approval', '原工单审批'));
+        actions.appendChild(aggregateRunLink(item, '#stages', '会话用量'));
         box.appendChild(actions);
         grid.appendChild(box);
       }
@@ -913,7 +3249,7 @@
     var imported = hasCodexImport(d);
     var hooked = hasCodexHook(d);
     if (hooked && imported) {
-      return 'Codex：有 Hook 实时记录（codex-hook:PostModelRequest）；另有本机 codex-meter 计量区间导入，按请求或区间的事件编号去重后计入。';
+      return 'Codex：有 Hook 实时记录（codex-hook:PostModelRequest）；另有本机 codex-meter 计量区间导入，去重后计入。';
     }
     if (hooked) {
       return 'Codex：有 Hook 实时记录（type=usage · codex-hook:PostModelRequest）。';
@@ -929,7 +3265,7 @@
     var sessionId = String(ev.sessionId);
     var agent = agentKeyOf(ev.agent);
     if (!sessionId.trim() || !agent) return '';
-    return JSON.stringify([agent, sessionId]);
+    return JSON.stringify([ev._runId || '', agent, sessionId]);
   }
 
   function reviewUsageIndex(list) {
@@ -963,6 +3299,14 @@
   }
 
   function renderStages(d) {
+    var meta = qs('stagesMeta');
+    if (meta) {
+      var usage = d.usage;
+      var mText = usage && usage.total && usage.total.known === true
+        ? '已统计 ' + num(usage.total.total) + ' Token · ' + num((d.stages || []).length) + ' 个阶段'
+        : num((d.stages || []).length) + ' 个阶段 · 暂无已知总用量';
+      meta.textContent = mText;
+    }
     var body = qs('stages').querySelector('.body');
     var unknownNote = unknownUsageNote(d);
     var sig = JSON.stringify([d.stages, d.usage, d.eventsTotal, codexSourceText(d), unknownNote]);
@@ -972,7 +3316,7 @@
         var totalText = usage.total && usage.total.known === true
           ? num(usage.total.total) + ' Token（计入 ' + num(usage.terminals) + ' 条）'
           : (usage.terminals > 0 ? '未上报（非 0）' : '暂无数据（非 0）');
-        node.appendChild(el('p', 'total', '已统计用量 ' + totalText));
+        node.appendChild(el('p', 'total', '本工单已统计用量 ' + totalText));
         var notes = [
           '仅按真实终态统计（同会话同阶段不重复计），合计已含缓存（Codex 输入已含缓存读）；无数据或未上报均不按 0 计，不估算费用，模型也不代表套餐或计费归属。'
         ];
@@ -997,10 +3341,10 @@
         return;
       }
       node.appendChild(el('h3', null, '阶段进展'));
-      node.appendChild(table(['阶段', '状态', 'Agent', '模型', '来源', '退出码', '阶段累计（含此前尝试）'], d.stages.map(function (s) {
+      node.appendChild(table(['阶段', '状态', '参与方', '模型', '来源', '退出码', '阶段累计（含此前尝试）'], d.stages.map(function (s) {
         return [
           label(STAGE_LABEL, s.stage),
-          statusText(s.status),
+          statusText(s.status) + (isQuota5h(s.reasonCode) ? '（5h 限额）' : ''),
           s.client ? agentName(s.client) : '-',
           s.model || '-',
           s.source === 'import' ? '导入' : s.source === 'live' ? '实时' : '-',
@@ -1017,7 +3361,7 @@
         fold.open = !!state.expanded.__rows;
         fold.appendChild(el('summary', null, '按会话明细（' + num(usage.rows.length) + ' 条）'));
         fold.addEventListener('toggle', function () { state.expanded.__rows = fold.open; });
-        fold.appendChild(table(['Agent', '阶段', '会话', '模型', '来源', '时间', '用量'], usage.rows.map(function (r) {
+        fold.appendChild(table(['参与方', '阶段', '会话', '模型', '来源', '时间', '用量'], usage.rows.map(function (r) {
           return [
             r.agent ? agentName(r.agent) : '-',
             label(STAGE_LABEL, r.stage),
@@ -1033,6 +3377,8 @@
     });
   }
 
+  // ---------- 原始事件筛选 ----------
+
   function eventKey(ev) {
     var prefix = ev._runId ? 'run:' + ev._runId + '|' : '';
     if (ev.eventId) return prefix + ev.eventId;
@@ -1040,43 +3386,25 @@
   }
 
   function appendEvents(list) {
-    var added = 0;
-    var removed = 0;
     var seen = Object.create(null);
     var reviews = reviewUsageIndex(list);
-    var ol = qs('events');
-    var top = ol.scrollTop;
-    var left = ol.scrollLeft;
+    var next = [];
     for (var i = 0; i < list.length; i += 1) {
       var ev = list[i];
       var k = eventKey(ev);
+      if (seen[k]) continue;
       seen[k] = true;
-      var covered = coveredByReview(ev, reviews);
-      var old = state.nodes[k];
-      if (old) {
-        if ((old._covered === true) === covered) continue;
-        var replacement = eventNode(ev, covered);
-        state.nodes[k] = replacement;
-        if (old.parentNode) old.parentNode.replaceChild(replacement, old);
-        continue;
-      }
-      state.nodes[k] = eventNode(ev, covered);
-      state.known += 1;
-      added += 1;
+      next.push({ key: k, ev: ev, covered: coveredByReview(ev, reviews) });
     }
-    // 关联解除或汇总暂时不可用时也移除旧节点，不把其他 run 的事件留在当前视图。
-    var oldKeys = Object.keys(state.nodes);
-    for (var j = 0; j < oldKeys.length; j += 1) {
-      if (seen[oldKeys[j]]) continue;
-      delete state.nodes[oldKeys[j]];
-      state.known -= 1;
-      removed += 1;
-    }
-    if (added || removed || !ol.firstChild) {
-      paintEvents();
-      ol.scrollTop = top;
-      ol.scrollLeft = left;
-    }
+    next.sort(function (a, b) {
+      var ta = String(a.ev.time || '');
+      var tb = String(b.ev.time || '');
+      if (ta !== tb) return ta < tb ? 1 : -1;
+      return a.key < b.key ? 1 : -1;
+    });
+    state.rawList = next;
+    state.known = next.length;
+    paintEvents();
   }
 
   function matchType(ev, f) {
@@ -1092,29 +3420,86 @@
     return agentKeyOf(ev.agent) === f;
   }
 
-  function paintEvents() {
-    var ol = qs('events');
-    var ids = Object.keys(state.nodes);
+  function filteredRawEvents() {
+    var src = state.rawList || [];
     var rows = [];
-    for (var i = 0; i < ids.length; i += 1) {
-      var node = state.nodes[ids[i]];
-      var ev = node._ev;
+    for (var i = 0; i < src.length; i += 1) {
+      var item = src[i];
+      var ev = item.ev;
       if (!matchType(ev, state.typeFilter)) continue;
       if (state.stageFilter !== 'all' && ev.stage !== state.stageFilter) continue;
       if (!matchAgent(ev, state.agentFilter)) continue;
-      rows.push(node);
+      rows.push(item);
     }
-    rows.sort(function (a, b) {
-      if (a._ev.time !== b._ev.time) return a._ev.time < b._ev.time ? 1 : -1;
-      return eventKey(a._ev) < eventKey(b._ev) ? 1 : -1;
-    });
-    clear(ol);
-    qs('eventCount').textContent = '显示 ' + num(rows.length) + ' / 共 ' + num(state.known) + ' 条';
-    if (!rows.length) {
-      ol.appendChild(el('li', 'empty', '暂无事件'));
+    return rows;
+  }
+
+  function paintEvents() {
+    var drawer = qs('rawEventsDrawer');
+    var ol = qs('events');
+    var rows = filteredRawEvents();
+    var isOpen = !!(drawer && drawer.open);
+    if (!isOpen) {
+      if (ol.firstChild) clear(ol);
+      state.rawSig = '';
+      var hasFilter = state.typeFilter !== 'all' || state.stageFilter !== 'all' || state.agentFilter !== 'all';
+      qs('eventCount').textContent = hasFilter
+        ? '匹配 ' + num(rows.length) + ' / 共 ' + num(state.known) + ' 条（展开后加载）'
+        : '共 ' + num(state.known) + ' 条（展开后加载）';
       return;
     }
-    for (var j = 0; j < rows.length; j += 1) ol.appendChild(rows[j]);
+
+    var limit = Math.max(RAW_PAGE_SIZE, state.rawLimit || RAW_PAGE_SIZE);
+    var shown = Math.min(rows.length, limit);
+    var sigParts = [state.typeFilter, state.stageFilter, state.agentFilter, state.known, rows.length, shown];
+    for (var s = 0; s < shown; s += 1) {
+      sigParts.push(rows[s].key + (rows[s].covered ? ':1' : ':0'));
+    }
+    var sig = JSON.stringify(sigParts);
+    qs('eventCount').textContent = shown < rows.length
+      ? '已加载 ' + num(shown) + ' / 匹配 ' + num(rows.length) + ' · 共 ' + num(state.known) + ' 条'
+      : '显示 ' + num(rows.length) + ' / 共 ' + num(state.known) + ' 条';
+    if (state.rawSig === sig && ol.firstChild) return;
+    state.rawSig = sig;
+
+    var top = ol.scrollTop;
+    var left = ol.scrollLeft;
+    clear(ol);
+    if (!rows.length) {
+      ol.appendChild(el('li', 'empty', '暂无匹配事件'));
+      return;
+    }
+    var frag = document.createDocumentFragment();
+    for (var j = 0; j < shown; j += 1) {
+      frag.appendChild(eventNode(rows[j].ev, rows[j].covered));
+    }
+    if (shown < rows.length) {
+      var remain = rows.length - shown;
+      var moreLi = el('li', 'list-more');
+      moreLi.appendChild(el('span', 'event-meta', '还有 ' + num(remain) + ' 条未加载（共 ' + num(rows.length) + ' 条匹配）'));
+      var btnMore = el('button', 'btn-ghost', '加载更多（+' + num(Math.min(RAW_PAGE_SIZE, remain)) + '）');
+      btnMore.type = 'button';
+      btnMore.addEventListener('click', function () {
+        state.rawLimit = shown + RAW_PAGE_SIZE;
+        state.rawSig = '';
+        paintEvents();
+      });
+      moreLi.appendChild(btnMore);
+      if (remain > RAW_PAGE_SIZE) {
+        var btnAll = el('button', 'btn-ghost', '全部加载（共 ' + num(rows.length) + ' 条）');
+        btnAll.type = 'button';
+        btnAll.addEventListener('click', function () {
+          state.rawLimit = rows.length;
+          state.rawSig = '';
+          paintEvents();
+        });
+        moreLi.appendChild(btnAll);
+      }
+      frag.appendChild(moreLi);
+    }
+    ol.appendChild(frag);
+    ol.scrollTop = top;
+    ol.scrollLeft = left;
   }
 
   function eventNode(ev, covered) {
@@ -1127,6 +3512,9 @@
     head.appendChild(el('span', 'event-title', ev.title || ''));
     if (ev.agent) head.appendChild(el('span', 'chip', agentName(ev.agent)));
     if (ev.stage) head.appendChild(el('span', 'chip', label(STAGE_LABEL, ev.stage)));
+    if (isQuotaFailEvent(ev)) head.appendChild(el('span', 'pill tone-quota', '遇到五小时限额'));
+    else if (isQuotaSwitchEvent(ev)) head.appendChild(el('span', 'pill tone-quota', '限额切换'));
+    else if (isEventFailLike(ev)) head.appendChild(el('span', 'pill tone-fail', '未成功'));
     if (ev._runId) {
       var runTitle = ev._runTitle || '未命名任务';
       var runLink = el('a', 'jump', runTitle + ' · ' + short(ev._runId));
@@ -1137,47 +3525,55 @@
     }
     head.appendChild(el('span', 'event-meta', provenanceText(ev) + (ev.model ? ' · 模型 ' + ev.model : '')));
     head.appendChild(el('span', 'event-meta', timeOf(ev.time)));
-    if (isMetered(ev)) head.appendChild(el('span', 'event-meta', covered ? '同源终态不重复计量；用量见复核回执' : tokensText(ev.tokens, ev.agent))); // 只有终态与计量才显示用量
+    if (isMetered(ev)) head.appendChild(el('span', 'event-meta', covered ? '同源终态不重复计量；用量见复核回执' : tokensText(ev.tokens, ev.agent)));
     li.appendChild(head);
 
     if (ev.body) {
-      var pv = previewOf(ev.body);
+      var pv = previewOf(ev.body, 180);
       if (pv.short) {
         li.appendChild(el('div', 'event-body', pv.text));
       } else {
         var open = !!state.expanded[k];
-        li.appendChild(el('div', 'event-body preview', pv.text));
+        var previewNode = el('div', 'event-body preview', pv.text);
+        previewNode.hidden = open;
+        var full = el('div', 'event-body', ev.body);
+        full.hidden = !open;
         var btn = el('button', 'event-toggle', open ? '收起内容' : '展开全文');
         btn.type = 'button';
         btn.setAttribute('aria-expanded', open ? 'true' : 'false');
-        var full = el('div', 'event-body', ev.body);
-        full.hidden = !open;
         btn.addEventListener('click', function () {
           var now = !full.hidden;
           full.hidden = now;
+          previewNode.hidden = !now;
           state.expanded[k] = !now;
           btn.textContent = now ? '展开全文' : '收起内容';
           btn.setAttribute('aria-expanded', now ? 'false' : 'true');
         });
-        li.appendChild(btn);
+        li.appendChild(previewNode);
         li.appendChild(full);
+        li.appendChild(btn);
       }
     }
     return li;
   }
 
+  // ---------- 文件、差异、复核、审批 ----------
+
   function renderFiles(d) {
+    var meta = qs('filesMeta');
+    var count = (d.artifacts || []).length;
+    if (meta) meta.textContent = count ? num(count) + ' 个产物文件' : '暂无产物文件';
     var body = qs('files').querySelector('.body');
     var sig = JSON.stringify(d.artifacts);
     renderIfChanged('files', sig, body, function (node) {
-      if (!d.artifacts.length) {
-        node.appendChild(el('p', 'empty', '暂无产物'));
+      if (!count) {
+        node.appendChild(el('p', 'empty', '暂无交付产物'));
         return;
       }
       var rows = d.artifacts.map(function (a) {
-        return [a.kind, a.label || '-', short(a.sha256), a.stage || '-', String(a.bytes), timeOf(a.createdAt)];
+        return [a.kind, a.label || '-', short(a.sha256), a.stage ? label(STAGE_LABEL, a.stage) : '-', num(a.bytes) + ' B', timeOf(a.createdAt)];
       });
-      node.appendChild(table(['类别', '标签', 'sha256', '阶段', '字节', '时间'], rows));
+      node.appendChild(table(['类别', '标签', '校验摘要', '阶段', '大小', '时间'], rows));
     });
   }
 
@@ -1211,18 +3607,22 @@
 
   function renderDiff(d) {
     var body = qs('diffBody');
+    var meta = qs('diffMeta');
     var lines = d.diff || [];
-    var sig = JSON.stringify([d.gate.patchSha256, lines.length]);
+    var sig = JSON.stringify([d.gate && d.gate.patchSha256, lines.length]);
     if (state.sigs.diff === sig) return; // 补丁未变则不重绘，保留阅读位置
     state.sigs.diff = sig;
     var top = body.scrollTop;
     clear(body);
     if (!lines.length) {
-      body.appendChild(el('p', 'empty', '暂无差异'));
+      if (meta) meta.textContent = '暂无代码改动';
+      body.appendChild(el('p', 'empty', '本工单当前暂无代码差异'));
       return;
     }
     var files = [];
     var cur = null;
+    var totalAdds = 0;
+    var totalDels = 0;
     for (var i = 0; i < lines.length; i += 1) {
       var l = lines[i];
       if (l.kind === 'meta' && String(l.text).indexOf('diff --git ') === 0) {
@@ -1235,19 +3635,33 @@
         files.push(cur);
       }
       cur.lines.push(l);
-      if (l.kind === 'add') cur.adds += 1;
-      else if (l.kind === 'del') cur.dels += 1;
+      if (l.kind === 'add') { cur.adds += 1; totalAdds += 1; }
+      else if (l.kind === 'del') { cur.dels += 1; totalDels += 1; }
     }
+    if (meta) meta.textContent = num(files.length) + ' 个文件 · +' + num(totalAdds) + ' −' + num(totalDels);
     for (var f = 0; f < files.length; f += 1) body.appendChild(fileBlock(files[f]));
     body.scrollTop = top;
   }
 
   function renderReview(d) {
-    var body = qs('review').querySelector('.body');
+    var meta = qs('reviewMeta');
+    var r = d.review;
     var hasPatch = !!(d.gate && d.gate.patchSha256);
+    if (meta) {
+      meta.className = 'drawer-meta';
+      if (!r || !r.present) {
+        meta.textContent = hasPatch ? '等待有效复核回执' : '无补丁，无需复核回执';
+      } else {
+        var v = String(r.verdict || '').toUpperCase();
+        meta.textContent = label(VERDICT_LABEL, r.verdict) + (r.model ? ' · ' + r.model : '');
+        if (v === 'PASS') meta.className = 'drawer-meta tone-done';
+        else if (v === 'CHANGES_REQUESTED') meta.className = 'drawer-meta tone-quota';
+        else if (v === 'FAIL' || v === 'BLOCK') meta.className = 'drawer-meta tone-fail';
+      }
+    }
+    var body = qs('review').querySelector('.body');
     var sig = JSON.stringify([d.review, hasPatch]);
     renderIfChanged('review', sig, body, function (node) {
-      var r = d.review;
       if (!r || !r.present) {
         node.appendChild(
           el(
@@ -1262,8 +3676,17 @@
       }
       var source = r.source === 'native-review' ? '本机原生（native-review）' :
         (r.source === 'scheduler-review' ? '调度导入（scheduler-review）' : '未知来源');
-      node.appendChild(el('p', null, '来源：' + source + '；仅作外部独立复核，不等于内部完成。'));
-      node.appendChild(
+      node.appendChild(el('p', 'summary', '结论：' + label(VERDICT_LABEL, r.verdict) + ' · 来源：' + source + '（仅作外部独立复核，不等于内部完成）'));
+      if (r.body) {
+        var cleaned = extractReadableReply(r.body, true);
+        node.appendChild(el('h3', null, '复核说明'));
+        node.appendChild(el('div', 'flow-reply-box', cleaned.text));
+      }
+      var tech = el('details', 'fold');
+      tech.open = !!state.expanded.__reviewTech;
+      tech.appendChild(el('summary', null, '核验参数与原始回执正文'));
+      tech.addEventListener('toggle', function () { state.expanded.__reviewTech = tech.open; });
+      tech.appendChild(
         dl([
           ['结论', label(VERDICT_LABEL, r.verdict)],
           ['来源', source],
@@ -1278,20 +3701,40 @@
           ['登记时间', timeOf(r.receivedAt)]
         ])
       );
-      if (r.body) {
-        node.appendChild(el('h3', null, '复核正文'));
-        node.appendChild(el('pre', 'text', r.body));
-      }
+      if (r.body) tech.appendChild(el('pre', 'text', r.body));
+      node.appendChild(tech);
     });
   }
 
   function renderApproval(d) {
     var body = qs('approval').querySelector('.body');
+    var meta = qs('approvalMeta');
+    var card = qs('approval');
     if (!detailFresh(d)) {
+      card.classList.remove('needs-attention');
+      if (meta) { meta.textContent = '读取中…'; meta.className = 'drawer-meta'; }
       renderIfChanged('approval', 'stale', body, function (node) {
         node.appendChild(el('p', 'empty', '正在读取该任务的审批状态…'));
       });
       return;
+    }
+    var decided = currentDecision(d);
+    var ready = !!(d.gate && d.gate.ready && !decided);
+    card.classList.toggle('needs-attention', ready);
+    if (meta) {
+      if (ready) {
+        meta.textContent = '等待你审批 · 点击展开确认';
+        meta.className = 'drawer-meta tone-approval';
+      } else if (decided) {
+        meta.textContent = decisionText(decided) + '（当前摘要）';
+        meta.className = 'drawer-meta ' + (decided.decision === 'approve' ? 'tone-done' : 'tone-fail');
+      } else if (d.run && d.run.state === 'discussion-complete') {
+        meta.textContent = '纯讨论，无需审批';
+        meta.className = 'drawer-meta';
+      } else {
+        meta.textContent = '暂不可审批';
+        meta.className = 'drawer-meta';
+      }
     }
     var sig = JSON.stringify([d.gate, d.decisions]);
     renderIfChanged('approval', sig, body, function (node) {
@@ -1306,13 +3749,12 @@
         node.appendChild(ul);
       }
 
-      var decided = currentDecision(d);
       if (decided) {
         node.appendChild(el('p', 'summary', decisionText(decided) + '（当前摘要），不可重复提交。'));
       }
       if (gate.ready && !decided) {
         var actions = el('div', 'actions');
-        var approve = el('button', null, '同意');
+        var approve = el('button', 'btn-primary', '同意');
         approve.type = 'button';
         approve.addEventListener('click', function () { openConfirm('approve'); });
         var reject = el('button', null, '驳回');
@@ -1342,7 +3784,6 @@
       })));
     });
   }
-
   // ---------- 审批 ----------
 
   function showDialog() {
@@ -1455,28 +3896,84 @@
       state.projectId = qs('project').value;
       state.runId = '';
       beginSwitch(); // 切换任务立即清空旧详情并作废确认，避免误批
-      loadRuns();
+      loadRuns(false);
     });
     qs('run').addEventListener('change', function () {
       state.runId = qs('run').value;
       beginSwitch();
-      syncUrl();
+      syncUrl(false);
       loadDetail(true);
     });
     qs('refresh').addEventListener('click', function () {
       loadDetail(true);
     });
+    qs('sortToggle').addEventListener('click', function () {
+      state.sortOrder = state.sortOrder === 'asc' ? 'desc' : 'asc';
+      if (state.detail) render(state.detail, state.aggregate);
+    });
+    qs('jumpLatest').addEventListener('click', function () {
+      var list = qs('flowSteps');
+      var target = state.sortOrder === 'asc' ? list.lastElementChild : list.firstElementChild;
+      if (!target) return;
+      try {
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      } catch (e) {
+        target.scrollIntoView();
+      }
+      target.classList.add('is-flash');
+      setTimeout(function () { target.classList.remove('is-flash'); }, 1200);
+    });
     qs('typeFilter').addEventListener('change', function () {
       state.typeFilter = qs('typeFilter').value;
+      state.rawLimit = RAW_PAGE_SIZE;
+      state.rawSig = '';
       paintEvents();
     });
     qs('stageFilter').addEventListener('change', function () {
       state.stageFilter = qs('stageFilter').value;
+      state.rawLimit = RAW_PAGE_SIZE;
+      state.rawSig = '';
       paintEvents();
     });
     qs('agentFilter').addEventListener('change', function () {
       state.agentFilter = qs('agentFilter').value;
+      state.rawLimit = RAW_PAGE_SIZE;
+      state.rawSig = '';
       paintEvents();
+    });
+    var drawers = document.querySelectorAll('details.section-details');
+    for (var i = 0; i < drawers.length; i += 1) {
+      (function (det) {
+        det.addEventListener('toggle', function () {
+          var sec = det.getAttribute('data-section');
+          if (sec) state.openSections[sec] = det.open;
+        });
+      })(drawers[i]);
+    }
+    var rawDrawer = qs('rawEventsDrawer');
+    if (rawDrawer) {
+      rawDrawer.addEventListener('toggle', function () {
+        state.expanded.__rawDrawer = rawDrawer.open;
+        state.rawSig = '';
+        paintEvents();
+      });
+    }
+    document.addEventListener('click', function (e) {
+      var a = e.target && e.target.closest ? e.target.closest('a[href^="#"]') : null;
+      if (!a) return;
+      var href = a.getAttribute('href');
+      if (!href || href.length < 2) return;
+      if (revealSection(href, true)) {
+        e.preventDefault();
+        try {
+          history.replaceState(null, '', location.pathname + location.search + href);
+        } catch (err) {
+          /* 忽略 */
+        }
+      }
+    });
+    window.addEventListener('hashchange', function () {
+      revealSection(location.hash, true);
     });
     qs('confirm').addEventListener('close', function () {
       state.frozen = null;
@@ -1492,6 +3989,7 @@
     var params = new URLSearchParams(location.search);
     state.projectId = params.get('project') || '';
     state.runId = params.get('run') || '';
+    state.pendingHash = location.hash || '';
     bind();
     showLoading();
     try {

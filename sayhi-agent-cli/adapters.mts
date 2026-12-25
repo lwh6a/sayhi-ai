@@ -1,6 +1,6 @@
 // 三类客户端协议适配：只抽取公开文本、工具名、终态与用量。
 // 固定 argv、禁止 shell、任务简报经 stdin 传入；不落盘原始参数、环境与模型原始流。
-import { clearTimer, path, setTimer, spawn, type Child } from './node.mts';
+import { clearTimer, path, proc, setTimer, spawn, type Child } from './node.mts';
 import { digest, knownTokens, scrub, unknownTokens, UUID_RE, type Tokens } from './store.mts';
 
 export type ClientName = 'claude' | 'mcode' | 'agy';
@@ -22,6 +22,8 @@ export type Outcome = {
   denied: number;
   turns: number;
   strict: boolean;
+  /** 仅从 Claude 唯一可信失败终态的固定 5h 限额格式或显式供应商失败字段识别；普通正文与模糊 429 永远为 false。 */
+  quota5h: boolean;
 };
 
 export type Launch = {
@@ -33,6 +35,8 @@ export type Launch = {
   model: string;
   /** 仅 CLI 核实“当前补丁 + 显式模型”后才启用 Claude 原生严格复核。 */
   strictReview?: boolean;
+  /** Hub 固定状态机使用：设计只读，开发允许在隔离 cwd 内编辑。 */
+  autonomous?: boolean;
   timeoutMs: number;
   cwd: string;
 };
@@ -74,6 +78,38 @@ function countServerTools(raw: unknown): number {
 // Antigravity 复核严格配置：toolPermission=strict，禁 shell/网络/读写/mcp；不可被任意 settings 替换。
 export const REVIEW_SETTINGS =
   '{"permissions":{"toolPermission":"strict","deny":["command(*)","read_url(*)","execute_url(*)","read_file(*)","write_file(*)","mcp(*)"]},"agentMode":"accept-edits"}';
+// Antigravity 自主开发严格配置：配合 --sandbox 与 --mode accept-edits，禁 shell/网络/mcp，仅保留工作区只读与源码编辑。
+export const AUTONOMOUS_DEVELOP_SETTINGS =
+  '{"permissions":{"toolPermission":"strict","deny":["command(*)","read_url(*)","execute_url(*)","mcp(*)"]},"agentMode":"accept-edits"}';
+
+const KIMI_DEVELOP_MODEL = 'kimi-k3-1-pro-261024';
+const KIMI_DEVELOP_ASSISTANT_ALIAS = 'kimi-k3.1-pro';
+const GLM_REVIEW_MODEL = 'glm-5-4-261123';
+const CLAUDE_QUOTA_5H_RESULT_RE =
+  /^API Error: Request rejected \(429\) \u00b7 You have exceeded the 5-hour usage quota\. It will reset at (\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?)(?: ?(Z|[+-]\d{2}:?\d{2}))(?: [A-Za-z0-9_+.-]{1,16})?\.(?: [^\r\n]*)?$/;
+
+function matchesClaudeQuota5hResult(text: string): boolean {
+  const m = CLAUDE_QUOTA_5H_RESULT_RE.exec(text.replace(/[\r\n]+$/, ''));
+  if (!m) return false;
+  const [y, mo, d] = m[1]!.split('-').map(Number);
+  const [hh, mm, ssRaw] = m[2]!.split(':');
+  const ss = Number(ssRaw!.split('.')[0]);
+  if (Number(hh!) > 23 || Number(mm!) > 59 || ss > 59) return false;
+  const checkDate = new Date(Date.UTC(y!, mo! - 1, d!));
+  if (checkDate.getUTCFullYear() !== y || checkDate.getUTCMonth() !== mo! - 1 || checkDate.getUTCDate() !== d) {
+    return false;
+  }
+  const timeForIso = m[2]!.replace(/(\.\d{3})\d+$/, '$1');
+  const rawOff = m[3]!;
+  if (rawOff === 'Z') {
+    return Number.isFinite(Date.parse(`${m[1]!}T${timeForIso}Z`));
+  }
+  const normOff = rawOff.length === 5 ? `${rawOff.slice(0, 3)}:${rawOff.slice(3)}` : rawOff;
+  const offH = Number(normOff.slice(1, 3));
+  const offM = Number(normOff.slice(4, 6));
+  if (offH > 18 || offM > 59 || (offH === 18 && offM > 0)) return false;
+  return Number.isFinite(Date.parse(`${m[1]!}T${timeForIso}${normOff}`));
+}
 
 // 只提取工作区内的文件名/相对路径；不保存输入明细与文件内容。
 function toolPath(src: Json, cwd: string): string {
@@ -96,6 +132,8 @@ export function buildArgv(l: Launch): string[] {
         ? [
             '-p',
             '--restricted',
+            '--setting-sources',
+            'user',
             '--strict-mcp-config',
             '--no-session-persistence',
             '--disable-slash-commands',
@@ -109,9 +147,29 @@ export function buildArgv(l: Launch): string[] {
             '--output-format',
             'stream-json',
           ]
-        : ['-p', '--output-format', 'stream-json', '--verbose'];
+        : l.autonomous && l.stage === 'develop'
+          ? [
+              '-p',
+              '--restricted',
+              '--setting-sources',
+              'user',
+              '--strict-mcp-config',
+              '--no-session-persistence',
+              '--disable-slash-commands',
+              '--permission-mode',
+              'acceptEdits',
+              '--tools',
+              'Read,Edit,Write,Glob,Grep',
+              '--verbose',
+              '--output-format',
+              'stream-json',
+            ]
+          : ['-p', '--output-format', 'stream-json', '--verbose'];
     // 仅显式传入时透传；未传时不添加默认模型，也不改变原有参数。
     if (l.model) args.push('--model', l.model);
+    if (l.autonomous === true && l.stage === 'review' && l.strictReview === true && l.model === GLM_REVIEW_MODEL) {
+      args.push('--effort', 'low');
+    }
     return args;
   }
   if (l.client === 'mcode') {
@@ -130,6 +188,8 @@ export function buildArgv(l: Launch): string[] {
       '--no-ptc',
     ];
   }
+  const designReadOnly = l.autonomous === true && l.stage === 'design';
+  const developRestricted = l.autonomous === true && l.stage === 'develop';
   const args = [
     '--no-server',
     '--sandbox',
@@ -142,8 +202,9 @@ export function buildArgv(l: Launch): string[] {
     'stream-json',
   ];
   if (l.model) args.push('--model', l.model);
-  // 复核固定使用内置严格配置，忽略任何外部传入的 settings。
-  if (l.stage === 'review') args.push('--settings', REVIEW_SETTINGS);
+  // 复核与自主设计固定使用内置禁工具配置，自主开发固定使用内置禁命令/网络/mcp配置，均忽略任何外部传入的 settings。
+  if (l.stage === 'review' || designReadOnly) args.push('--settings', REVIEW_SETTINGS);
+  else if (developRestricted) args.push('--settings', AUTONOMOUS_DEVELOP_SETTINGS);
   return args;
 }
 
@@ -154,7 +215,61 @@ export function buildStdin(l: Launch): string {
   return l.prompt;
 }
 
+// 仅对自主 Kimi 开发精确放行已知的 assistant 模型别名；任何复核与其他模型矛盾一律不放宽。
+function claudeAssistantModelMatches(expected: string, assistantModel: string, l: Launch): boolean {
+  if (assistantModel === expected) return true;
+  return (
+    l.client === 'claude' &&
+    l.autonomous === true &&
+    l.stage === 'develop' &&
+    l.model === KIMI_DEVELOP_MODEL &&
+    expected === KIMI_DEVELOP_MODEL &&
+    assistantModel === KIMI_DEVELOP_ASSISTANT_ALIAS
+  );
+}
+
+// 仅检查失败事件上的显式供应商限流字段，绝不递归遍历任意流事件或正文/工具内容。
+// 必须同时有供应商限流失败、明确 5h 窗口和已耗尽标记；状态码 429 单独不构成证据。
+function explicitProviderFiveHourQuota(o: Json): boolean {
+  const err = obj(o.error);
+  const candidates: Json[] = [
+    o,
+    err,
+    obj(err.details),
+    obj(err.quota),
+    obj(err.rate_limit),
+    obj(o.quota),
+    obj(o.rate_limit),
+  ];
+  let failure = false;
+  let window = false;
+  let exhausted = false;
+  for (const item of candidates) {
+    const code = [item.code, item.type, item.error_code]
+      .map(str)
+      .map((v) => v.toLowerCase())
+      .find((v) => ['rate_limit_error', 'rate_limit_exceeded', 'quota_exceeded'].includes(v));
+    if (code !== undefined || item.status === 429 || item.status_code === 429) failure = true;
+    const windowValue = [item.limit_window_seconds, item.rate_limit_window_seconds, item.window_seconds].find(
+      (v) => v === 18000,
+    );
+    const windowText = [item.limit_window, item.rate_limit_window, item.window].map(str).map((v) => v.toLowerCase());
+    if (windowValue !== undefined || windowText.some((v) => v === '5h' || v === '5h0m0s')) window = true;
+    if (
+      item.remaining === 0 ||
+      item.rate_limit_remaining === 0 ||
+      item.limit_exceeded === true ||
+      code === 'quota_exceeded'
+    ) {
+      exhausted = true;
+    }
+  }
+  return failure && window && exhausted;
+}
+
 type State = {
+  quota5hSignal: boolean;
+  syntheticApiError: boolean;
   terminal: string;
   terminals: number;
   inits: number;
@@ -189,6 +304,8 @@ type State = {
 
 function newState(): State {
   return {
+    quota5hSignal: false,
+    syntheticApiError: false,
     terminal: '',
     terminals: 0,
     inits: 0,
@@ -249,6 +366,7 @@ function onClaude(o: Json, st: State, emit: Emit, l: Launch): void {
     if (topSession && nestedSession && topSession !== nestedSession) st.sessionConflict = true;
     const sessionId = topSession || nestedSession;
     if (st.initModel && model && st.initModel !== model) st.modelConflict = true;
+    if (st.assistantModel && model && !claudeAssistantModelMatches(model, st.assistantModel, l)) st.modelConflict = true;
     if (st.initSessionId && sessionId && st.initSessionId !== sessionId) st.sessionConflict = true;
     if (!st.initModel) st.initModel = model;
     if (!st.initSessionId) st.initSessionId = sessionId;
@@ -256,6 +374,12 @@ function onClaude(o: Json, st: State, emit: Emit, l: Launch): void {
     return;
   }
   if (type === 'stream_event') return; // 增量块不展示：不显示思考、不重复拼接
+  if (type === 'error') {
+    const errSession = str(o.session_id);
+    if (errSession && st.initSessionId && errSession !== st.initSessionId) st.sessionConflict = true;
+    // type=error 属于中间事件，绝不据此识别 5h 限额；只认唯一可信失败 result 终态。
+    return;
+  }
   if (type === 'assistant') {
     const assistantSession = str(o.session_id);
     if (assistantSession) {
@@ -266,9 +390,13 @@ function onClaude(o: Json, st: State, emit: Emit, l: Launch): void {
     const msg = obj(o.message);
     const assistantModel = str(msg.model);
     if (assistantModel) {
-      if (st.assistantModel && st.assistantModel !== assistantModel) st.modelConflict = true;
-      st.assistantModel = assistantModel;
-      if (st.initModel && assistantModel !== st.initModel) st.modelConflict = true;
+      if (assistantModel === '<synthetic>' && (o.isApiErrorMessage === true || str(o.error) !== '')) {
+        st.syntheticApiError = true;
+      } else {
+        if (st.assistantModel && st.assistantModel !== assistantModel) st.modelConflict = true;
+        st.assistantModel = assistantModel;
+        if (st.initModel && !claudeAssistantModelMatches(st.initModel, assistantModel, l)) st.modelConflict = true;
+      }
     }
     for (const [contentIndex, raw] of arr(msg.content).entries()) {
       const item = obj(raw);
@@ -313,6 +441,16 @@ function onClaude(o: Json, st: State, emit: Emit, l: Launch): void {
     st.sessionConflict = true;
   }
   st.finalText = str(o.result);
+  if (st.isError) {
+    if (
+      (subtype === 'success' || subtype === '' || subtype.startsWith('error')) &&
+      matchesClaudeQuota5hResult(st.finalText)
+    ) {
+      st.quota5hSignal = true;
+    } else if (explicitProviderFiveHourQuota(o)) {
+      st.quota5hSignal = true;
+    }
+  }
   const resultModel = str(o.model);
   if (o.modelUsage !== undefined && o.modelUsage !== null && (typeof o.modelUsage !== 'object' || Array.isArray(o.modelUsage))) {
     st.modelConflict = true;
@@ -328,7 +466,7 @@ function onClaude(o: Json, st: State, emit: Emit, l: Launch): void {
     usageModels.length > 1 ||
     (!!resultModel && !!usageModel && resultModel !== usageModel) ||
     (!!st.initModel && !!st.resultModel && st.initModel !== st.resultModel) ||
-    (!!st.assistantModel && !!st.resultModel && st.assistantModel !== st.resultModel)
+    (!!st.assistantModel && !!st.resultModel && !claudeAssistantModelMatches(st.resultModel, st.assistantModel, l))
   ) {
     st.modelConflict = true;
   }
@@ -584,7 +722,7 @@ function agyStrictOk(st: State, l: Launch): boolean {
 // usage 缺失只影响计量，不影响回执协议；其它关键证据均不得默认成功。
 function claudeStrictOk(st: State, l: Launch): boolean {
   if (st.inits !== 1 || st.terminals !== 1 || st.dupTerminal) return false;
-  if (st.terminal !== 'result' || !st.statusOk || !st.isErrorOk) return false;
+  if (st.terminal !== 'result' || !st.statusOk || !st.isErrorOk || st.syntheticApiError) return false;
   if (!l.model || !st.initModel || !st.resultModel || st.modelConflict || st.initModel !== st.resultModel) return false;
   if (st.initModel !== l.model || st.resultModel !== l.model) return false;
   if (!UUID_RE.test(st.initSessionId) || !UUID_RE.test(st.sessionId)) return false;
@@ -593,16 +731,65 @@ function claudeStrictOk(st: State, l: Launch): boolean {
   return st.deniedActionsOk;
 }
 
+// 自主开发允许编辑工具，但仍须证明真实模型就是本机显式配置模型，且会话证据一致。
+function claudeAutonomousEditOk(st: State, l: Launch): boolean {
+  if (st.inits !== 1 || st.terminals !== 1 || st.dupTerminal || st.terminal !== 'result') return false;
+  if (!st.statusOk || !st.isErrorOk || st.syntheticApiError || st.modelConflict || st.sessionConflict) return false;
+  if (!l.model || st.initModel !== l.model || st.resultModel !== l.model) return false;
+  return UUID_RE.test(st.initSessionId) && UUID_RE.test(st.sessionId) && st.initSessionId === st.sessionId;
+}
+
+// 只有 Claude 唯一可信失败终态（已核验会话、模型与终态来源，无冲突/重复/超时）才允许判定为明确 5h 限额。
+function claudeTrustedQuota5h(
+  st: State,
+  l: Launch,
+  status: Outcome['status'],
+  timedOut: boolean,
+  exitCode: number | null,
+): boolean {
+  if (l.client !== 'claude' || !st.quota5hSignal) return false;
+  if (timedOut || exitCode === null || status !== 'failed') return false;
+  if (st.inits !== 1 || st.terminals !== 1 || st.dupTerminal || st.terminal !== 'result') return false;
+  if (!st.isError || st.statusOk) return false;
+  if (st.modelConflict || st.sessionConflict) return false;
+  if (!st.initModel || (l.model && st.initModel !== l.model)) return false;
+  if (st.resultModel && st.resultModel !== st.initModel) return false;
+  return UUID_RE.test(st.initSessionId) && UUID_RE.test(st.sessionId) && st.initSessionId === st.sessionId;
+}
+
+function agyAutonomousEditOk(st: State, l: Launch): boolean {
+  if (st.inits !== 1 || st.terminals !== 1 || st.dupTerminal || st.terminal !== 'result') return false;
+  if (!st.statusOk || !l.model || st.initModel !== l.model || st.model !== l.model) return false;
+  return st.sessionId !== '' && st.denied === 0 && st.stepDenied === 0 && st.deniedActionsOk;
+}
+
 // 客户端协议核实：重复成功终态一律失败；必须拿到真实会话、模型与唯一终态。
 function clientProtocolOk(st: State, l: Launch): boolean {
   if (st.dupTerminal) return false;
   if (st.terminals !== 1) return false;
   if (st.sessionId === '' || st.model === '') return false;
-  if (l.client === 'agy' && l.stage === 'review') return agyStrictOk(st, l);
+  if (l.autonomous === true && l.stage === 'develop') {
+    if (l.client === 'claude') return claudeAutonomousEditOk(st, l);
+    if (l.client === 'agy') return agyAutonomousEditOk(st, l);
+  }
+  if (l.client === 'agy' && (l.stage === 'review' || (l.autonomous === true && l.stage === 'design'))) {
+    return agyStrictOk(st, l);
+  }
   if (l.client === 'claude' && l.stage === 'review' && l.strictReview === true) {
     return claudeStrictOk(st, l);
   }
   return true;
+}
+
+function clientSpawnEnv(l: Launch): Record<string, string | undefined> | undefined {
+  if (!l.autonomous && l.stage !== 'review') return undefined;
+  const env: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(proc.env)) {
+    if (v === undefined) continue;
+    if (/^(git_|sayhi_external_dir$|sayhi_agent_home$|sayhi_hub_)/i.test(k)) continue;
+    env[k] = v;
+  }
+  return env;
 }
 
 export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
@@ -610,7 +797,13 @@ export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
     const st = newState();
     let child: Child;
     try {
-      child = spawn(l.bin, buildArgv(l), { stdio: ['pipe', 'pipe', 'pipe'], shell: false, cwd: l.cwd });
+      const spawnEnv = clientSpawnEnv(l);
+      child = spawn(l.bin, buildArgv(l), {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        shell: false,
+        cwd: l.cwd,
+        ...(spawnEnv ? { env: spawnEnv } : {}),
+      });
     } catch {
       resolve({
         status: 'unknown',
@@ -626,6 +819,7 @@ export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
         denied: 0,
         turns: 0,
         strict: false,
+        quota5h: false,
       });
       return;
     }
@@ -640,7 +834,9 @@ export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
       if (!line || line.length > 512 * 1024) return;
       try {
         const parsed: unknown = JSON.parse(line);
-        if (parsed && typeof parsed === 'object') dispatch(l, parsed as Json, st, emit);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          dispatch(l, parsed as Json, st, emit);
+        }
       } catch {
         // 非 JSON 行忽略
       }
@@ -690,11 +886,12 @@ export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
         denied: st.denied,
         turns: st.turns,
         strict:
-          l.client === 'agy' && l.stage === 'review'
+          l.client === 'agy' && (l.stage === 'review' || (l.autonomous === true && l.stage === 'design'))
             ? agyStrictOk(st, l)
             : l.client === 'claude' && l.stage === 'review' && l.strictReview === true
               ? claudeStrictOk(st, l)
               : false,
+        quota5h: claudeTrustedQuota5h(st, l, status, timedOut, exitCode),
       });
     };
 

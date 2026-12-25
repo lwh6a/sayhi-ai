@@ -3,76 +3,147 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>外部执行 · 时间线</title>
+<title>外部执行 · 协作工作台</title>
 <link rel="stylesheet" href="/external.css">
 </head>
 <body>
 <header class="top">
-  <div class="toolbar">
-    <h1>外部执行</h1>
-    <label class="pick"><span>项目</span><select id="project"></select></label>
-    <label class="pick"><span>任务</span><select id="run"></select></label>
-    <button id="refresh" type="button">刷新</button>
-    <a class="back" href="/">回主工作台</a>
-    <span id="status" class="status" role="status"></span>
+  <div class="top-inner">
+    <div class="brand-row">
+      <h1>外部执行</h1>
+      <span id="status" class="status" role="status"></span>
+      <a class="back" href="/">回主工作台</a>
+    </div>
+    <div class="toolbar">
+      <label class="pick"><span>项目</span><select id="project"></select></label>
+      <label class="pick pick-run"><span>工单</span><select id="run"></select></label>
+      <button id="refresh" type="button">刷新</button>
+    </div>
   </div>
 </header>
+
 <nav class="quick" aria-label="分区跳转">
-  <a href="#summary">当前</a>
-  <a id="aggregateJump" href="#aggregate" hidden>主子汇总</a>
-  <a href="#timeline">时间线</a>
-  <a href="#stages">用量</a>
-  <a href="#diff">差异</a>
-  <a href="#review">独立复核</a>
-  <a href="#approval">审批</a>
-  <a href="#files">文件</a>
+  <div class="quick-inner">
+    <a href="#summary">概览</a>
+    <a href="#timeline">执行经过</a>
+    <a href="#approval">人工审批</a>
+    <a href="#diff">代码改动</a>
+    <a href="#review">独立复核</a>
+    <a href="#stages">用量明细</a>
+    <a id="aggregateJump" href="#aggregate" hidden>关联工单</a>
+    <a href="#files">交付文件</a>
+  </div>
 </nav>
 
 <main id="main">
-  <section class="card hero" id="summary" aria-label="当前任务">
+  <section class="card hero" id="summary" aria-label="当前任务概览">
     <div class="body"></div>
   </section>
 
-  <section class="card" id="aggregate" hidden>
-    <h2>主/子任务汇总 <span class="sub">只读 · 审批仍在各原工单独立提交</span></h2>
-    <div class="body"></div>
-  </section>
-
-  <section class="card" id="timeline">
-    <h2>时间线 <span class="sub" id="timelineMode">最近在前</span></h2>
-    <div class="filters">
-      <label><span>类型</span><select id="typeFilter">
-        <option value="all">全部</option>
-        <option value="talk">对话</option>
-        <option value="tool">工具</option>
-        <option value="change">变更</option>
-        <option value="audit">审核</option>
-        <option value="usage">计量</option>
-      </select></label>
-      <label><span>阶段</span><select id="stageFilter">
-        <option value="all">全部</option>
-        <option value="design">设计</option>
-        <option value="develop">开发</option>
-        <option value="review">复核</option>
-        <option value="orchestrate">调度</option>
-      </select></label>
-      <label><span>Agent</span><select id="agentFilter">
-        <option value="all">全部</option>
-        <option value="codex">Codex</option>
-        <option value="claude">Claude Code</option>
-        <option value="mcode">MiniMax Code</option>
-        <option value="antigravity">Antigravity</option>
-      </select></label>
-      <span id="eventCount" class="status" role="status"></span>
+  <section class="card flow-card" id="timeline" aria-label="执行经过">
+    <div class="section-head">
+      <h2>执行经过 <span class="sub" id="timelineMode">按时间先后</span></h2>
+      <div class="flow-controls">
+        <button id="sortToggle" class="btn-ghost" type="button">切换为最新在前</button>
+        <button id="jumpLatest" class="btn-ghost" type="button">去最新一步</button>
+      </div>
     </div>
-    <ol id="events" class="events"></ol>
+    <ol id="flowSteps" class="flow-list"></ol>
+    <details class="raw-drawer" id="rawEventsDrawer">
+      <summary>
+        <span class="drawer-title">查看全部原始事件与筛选</span>
+        <span id="eventCount" class="drawer-meta" role="status"></span>
+      </summary>
+      <div class="raw-body">
+        <div class="filters">
+          <label><span>类型</span><select id="typeFilter">
+            <option value="all">全部</option>
+            <option value="talk">对话与交接</option>
+            <option value="tool">内部工具与步骤</option>
+            <option value="change">文件变更</option>
+            <option value="audit">终态与复核</option>
+            <option value="usage">用量计量</option>
+          </select></label>
+          <label><span>阶段</span><select id="stageFilter">
+            <option value="all">全部</option>
+            <option value="design">设计</option>
+            <option value="develop">开发</option>
+            <option value="review">复核</option>
+            <option value="orchestrate">调度</option>
+          </select></label>
+          <label><span>参与方</span><select id="agentFilter">
+            <option value="all">全部</option>
+            <option value="codex">Codex</option>
+            <option value="hub">Hub 调度</option>
+            <option value="antigravity">Antigravity</option>
+            <option value="claude">Claude Code</option>
+            <option value="mcode">MiniMax Code</option>
+          </select></label>
+        </div>
+        <ol id="events" class="events"></ol>
+      </div>
+    </details>
   </section>
 
-  <section class="card" id="stages"><h2>用量</h2><div class="body"></div></section>
-  <section class="card" id="diff"><h2>差异</h2><div class="body diff" id="diffBody"></div></section>
-  <section class="card" id="review"><h2>独立复核</h2><div class="body"></div></section>
-  <section class="card" id="approval"><h2>人工审批</h2><div class="body"></div></section>
-  <section class="card" id="files"><h2>文件与产物</h2><div class="body"></div></section>
+  <section class="card drawer-card" id="approval">
+    <details class="section-details" data-section="approval">
+      <summary>
+        <span class="drawer-title">人工审批</span>
+        <span class="drawer-meta" id="approvalMeta"></span>
+      </summary>
+      <div class="body drawer-body"></div>
+    </details>
+  </section>
+
+  <section class="card drawer-card" id="diff">
+    <details class="section-details" data-section="diff">
+      <summary>
+        <span class="drawer-title">代码改动</span>
+        <span class="drawer-meta" id="diffMeta"></span>
+      </summary>
+      <div class="body drawer-body diff" id="diffBody"></div>
+    </details>
+  </section>
+
+  <section class="card drawer-card" id="review">
+    <details class="section-details" data-section="review">
+      <summary>
+        <span class="drawer-title">独立复核</span>
+        <span class="drawer-meta" id="reviewMeta"></span>
+      </summary>
+      <div class="body drawer-body"></div>
+    </details>
+  </section>
+
+  <section class="card drawer-card" id="stages">
+    <details class="section-details" data-section="stages">
+      <summary>
+        <span class="drawer-title">用量与阶段明细</span>
+        <span class="drawer-meta" id="stagesMeta"></span>
+      </summary>
+      <div class="body drawer-body"></div>
+    </details>
+  </section>
+
+  <section class="card drawer-card" id="aggregate" hidden>
+    <details class="section-details" data-section="aggregate">
+      <summary>
+        <span class="drawer-title">关联工单汇总</span>
+        <span class="drawer-meta" id="aggregateMeta">只读 · 审批仍在各原工单独立提交</span>
+      </summary>
+      <div class="body drawer-body"></div>
+    </details>
+  </section>
+
+  <section class="card drawer-card" id="files">
+    <details class="section-details" data-section="files">
+      <summary>
+        <span class="drawer-title">交付文件与产物</span>
+        <span class="drawer-meta" id="filesMeta"></span>
+      </summary>
+      <div class="body drawer-body"></div>
+    </details>
+  </section>
 </main>
 
 <dialog id="confirm">

@@ -57,6 +57,15 @@ import {
   type Tokens,
 } from './store.mts';
 import { CLIENT_NAMES, REVIEW_SETTINGS, runClient, type ClientName, type Launch, type Outcome } from './adapters.mts';
+import {
+  autonomyPrompt,
+  collectWorktreePatch,
+  loadAutonomyState,
+  loadWorktree,
+  prepareWorktree,
+  submitAutonomy,
+  verifyWorktreeStatic,
+} from './autonomy.mts';
 
 // stdout 只用于脱敏后的完整回复与结构化数据；URL、状态与错误一律走 stderr。
 const out = errOut;
@@ -81,6 +90,8 @@ const HELP = `sayhi-agent —— 外部执行时间线 CLI（与内部角色群�
   run start  --project P --run R --stage design|develop|review --client claude|mcode|agy \\
               --bin /绝对路径 --prompt-file -|<绝对路径> [--model M] [--timeout-ms N] [--confirm-retry] [--split-review]
   run resume --project P --run R
+  autonomy submit --project P [--run R] [--brief-file -|<绝对路径>] [--title 标题]
+  autonomy retry  --project P --run R --confirm-retry
   run status --project P --run R [--json]
   run events --project P --run R [--jsonl]
 
@@ -492,6 +503,148 @@ function patchAlreadyApproved(projectId: string, runId: string, manifest: Manife
   );
 }
 
+// 保护当前补丁已绑定的同意或拒绝决定：避免后续启动或隔离操作覆盖用户决定。
+function patchAlreadyDecided(projectId: string, runId: string, manifest: Manifest): 'approve' | 'reject' | undefined {
+  const patch = latestArtifact(manifest, 'patch');
+  const receipt = latestArtifact(manifest, 'receipt');
+  if (!patch) return undefined;
+  let decided: 'approve' | 'reject' | undefined;
+  for (const d of listDecisions(projectId, runId)) {
+    if (d.decision !== 'approve' && d.decision !== 'reject') continue;
+    if (d.patchSha256 !== patch.sha256) continue;
+    if (d.decision === 'approve') {
+      if (receipt && d.reviewSha256 === receipt.sha256) decided = 'approve';
+    } else if (!d.reviewSha256 || (receipt && d.reviewSha256 === receipt.sha256)) {
+      decided = 'reject';
+    }
+  }
+  return decided;
+}
+
+// 已验证的分片 CHANGES_REQUESTED/BLOCK 绑定当前补丁：未登记不同新补丁前禁止原补丁重试。
+function splitReviewChangesRequestedOnCurrentPatch(
+  projectId: string,
+  runId: string,
+  manifest: Manifest,
+): boolean {
+  const patch = latestArtifact(manifest, 'patch');
+  if (!patch?.sha256) return false;
+  const review = manifest.stages.review;
+  if (
+    (review?.status === 'failed' || review?.status === 'done') &&
+    review.reasonCode === 'CHANGES_REQUESTED' &&
+    review.patchSha256 === patch.sha256
+  ) {
+    return true;
+  }
+  const events = listEvents(projectId, runId);
+  const prefix = `review-part|${patch.sha256}|`;
+  if (
+    events.some(
+      (ev) =>
+        ev.provenance === 'live' &&
+        ev.type === 'terminal' &&
+        ev.stage === 'review' &&
+        (ev.agent === 'agy' || ev.agent === 'claude') &&
+        ev.nativeId === 'result' &&
+        ev.reasonCode === 'CHANGES_REQUESTED' &&
+        UUID_RE.test(ev.sessionId) &&
+        Boolean(ev.model) &&
+        (ev.agent !== 'agy' || ev.tokens.known) &&
+        ev.source.startsWith(prefix),
+    )
+  ) {
+    return true;
+  }
+  const shaRe = /^[0-9a-f]{64}$/;
+  for (const art of manifest.artifacts) {
+    if (art.kind !== 'receipt' || art.stage !== 'review' || !art.sha256) continue;
+    const file = artifactPath(projectId, runId, art.file);
+    if (!file) continue;
+    const text = readText(file);
+    if (text === undefined || digest(text) !== art.sha256) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      continue;
+    }
+    const doc = asObj(parsed);
+    if (
+      asStr(doc.source) !== 'native-review' ||
+      asStr(doc.projectId) !== projectId ||
+      asStr(doc.runId) !== runId ||
+      asStr(doc.patchSha256) !== patch.sha256
+    ) {
+      continue;
+    }
+    const runtime = asStr(doc.runtime);
+    const agent = asStr(doc.agent);
+    const client =
+      runtime === 'CLAUDE_CODE' && agent === 'claude'
+        ? 'claude'
+        : runtime === 'ANTIGRAVITY' && agent === 'antigravity'
+          ? 'agy'
+          : '';
+    const model = asStr(doc.model);
+    const sessionId = asStr(doc.sessionId);
+    const attemptId = asStr(doc.attemptId);
+    if (!client || !model || !UUID_RE.test(sessionId) || !attemptId) continue;
+    const coverage = asObj(doc.coverage);
+    const parts = coverage.parts;
+    const partSha256 = coverage.partSha256;
+    if (
+      asStr(coverage.scope) !== 'FULL_PATCH' ||
+      typeof parts !== 'number' ||
+      !Number.isInteger(parts) ||
+      parts < 2 ||
+      parts > REVIEW_MAX_PARTS ||
+      !Array.isArray(partSha256) ||
+      partSha256.length !== parts ||
+      !partSha256.every((s) => typeof s === 'string' && shaRe.test(s))
+    ) {
+      continue;
+    }
+    const verdict = asStr(doc.verdict);
+    const blocking = doc.blocking;
+    if (typeof blocking !== 'number' || !Number.isInteger(blocking) || blocking < 0) continue;
+    if (verdict !== 'CHANGES_REQUESTED' && !(verdict === 'PASS' && blocking > 0)) continue;
+    const reviewDedupKey =
+      runtime === 'ANTIGRAVITY'
+        ? `import|scheduler-review|${sessionId}|${patch.sha256}`
+        : `native|native-review|${sessionId}|${patch.sha256}`;
+    const hasLiveReview = events.some(
+      (ev) =>
+        ev.provenance === 'live' &&
+        ev.type === 'review' &&
+        ev.stage === 'review' &&
+        ev.agent === agent &&
+        ev.source === 'native-review' &&
+        ev.attemptId === attemptId &&
+        ev.sessionId === sessionId &&
+        ev.nativeId === sessionId &&
+        ev.model === model &&
+        ev.dedupKey === reviewDedupKey &&
+        (agent !== 'antigravity' || ev.tokens.known),
+    );
+    const hasLiveTerminal = events.some(
+      (ev) =>
+        ev.provenance === 'live' &&
+        ev.type === 'terminal' &&
+        ev.stage === 'review' &&
+        ev.agent === client &&
+        ev.source === `cli:${client}` &&
+        ev.attemptId === attemptId &&
+        ev.sessionId === sessionId &&
+        ev.model === model &&
+        ev.nativeId === 'result' &&
+        ev.dedupKey === `live|${attemptId}|terminal`,
+    );
+    if (hasLiveReview && hasLiveTerminal) return true;
+  }
+  return false;
+}
+
 // 导入回执已通过且仍绑定当前补丁（manifest=awaiting_user）时：同一 patch 不再直接调用任何客户端，
 // 新补丁仍走独立复核。
 function importedReceiptApproved(projectId: string, runId: string, manifest: Manifest): boolean {
@@ -685,18 +838,16 @@ function registerNativeReceipt(
   if (o.turns !== 1 || o.tools !== 0 || o.denied !== 0 || o.exitCode !== 0) return false;
   if (client === 'agy' && !o.tokens.known) return false; // 旧 agy 仍要求用量自洽可核
   if (client === 'claude' && (!requestedModel || requestedModel !== o.model)) return false;
-  if (client === 'claude') {
-    const reviewAttempt = manifest.stages.review?.attemptId ?? '';
-    if (!UUID_RE.test(reviewAttempt)) return false;
-    // Claude 复核会话不得复用本任务任何已登记的设计/开发会话（包括历史 attempt）。
-    if (['design', 'develop'].some((name) => manifest.stages[name]?.sessionId === o.sessionId)) return false;
-    if (
-      listEvents(projectId, runId).some(
-        (ev) => (ev.stage === 'design' || ev.stage === 'develop') && ev.sessionId !== '' && ev.sessionId === o.sessionId,
-      )
-    ) {
-      return false;
-    }
+  const reviewAttempt = manifest.stages.review?.attemptId ?? '';
+  if (!UUID_RE.test(reviewAttempt)) return false;
+  // 两种原生复核都不得复用本任务设计/开发会话（包括历史 attempt）。
+  if (['design', 'develop'].some((name) => manifest.stages[name]?.sessionId === o.sessionId)) return false;
+  if (
+    listEvents(projectId, runId).some(
+      (ev) => (ev.stage === 'design' || ev.stage === 'develop') && ev.sessionId !== '' && ev.sessionId === o.sessionId,
+    )
+  ) {
+    return false;
   }
   const lines = o.finalText.split('\n');
   const verdict = (lines[0] ?? '').trim();
@@ -725,7 +876,15 @@ async function cmdRunStart(args: Args): Promise<void> {
   const stage = need(args, 'stage');
   const clientRaw = need(args, 'client');
   const bin = need(args, 'bin');
-  const promptSpec = need(args, 'prompt-file');
+  const autonomous = args.flags.has('autonomy');
+  const promptSpec = autonomous ? '' : need(args, 'prompt-file');
+  if (autonomous && (args.opts.has('prompt-file') || args.opts.has('cwd'))) {
+    fail('自主调度提示与工作目录由 CLI 根据已登记材料固定生成，不接受覆盖');
+  }
+  const suppliedAttemptId = opt(args, 'attempt-id');
+  if (suppliedAttemptId && (!autonomous || !UUID_RE.test(suppliedAttemptId))) {
+    fail('--attempt-id 仅自主调度使用且必须是 UUID');
+  }
   if (!STAGE_NAMES.includes(stage)) fail(`--stage 必须是 ${STAGE_NAMES.join(' / ')}`);
   if (!CLIENT_NAMES.includes(clientRaw)) fail(`--client 必须是 ${CLIENT_NAMES.join(' / ')}`);
   if (opt(args, 'settings')) fail('复核严格配置固定内置，不接受 --settings 覆盖');
@@ -756,20 +915,33 @@ async function cmdRunStart(args: Args): Promise<void> {
       if (pidAlive(manifest.pid)) fail('该 run 仍有存活进程，拒绝重复发起');
       fail('已有发起记录但终态未核实；请先 run resume，再显式加 --confirm-retry 重试');
     }
+    if (suppliedAttemptId && st.attemptId === suppliedAttemptId) {
+      fail(`阶段 ${stage} 已使用过该 attempt-id，拒绝重复发起`);
+    }
     if (st.attemptId && !args.flags.has('confirm-retry')) {
       fail(`阶段 ${stage} 已有未核实的发起记录；确认重试请显式加 --confirm-retry`);
     }
-    if (patchAlreadyApproved(projectId, runId, manifest)) fail('该补丁已有用户同意决定，不再重复发起模型请求');
+    const patchDecided = patchAlreadyDecided(projectId, runId, manifest);
+    if (patchDecided) {
+      fail(`该补丁已有用户${patchDecided === 'approve' ? '同意' : '拒绝'}决定，不再重复发起模型请求`);
+    }
     if (importedReceiptApproved(projectId, runId, manifest)) {
       fail('该补丁已有通过的复核回执并等待用户决定，不再直接调用任何客户端；新补丁需重新独立复核');
+    }
+    if (stage === 'review' && splitReviewChangesRequestedOnCurrentPatch(projectId, runId, manifest)) {
+      fail('当前补丁已由分片独立复核返回 CHANGES_REQUESTED 或含 BLOCK，不能在原补丁上重试；请修改并登记不同的新补丁后再复核');
     }
     // 同一阶段已有外部导入的终态：必须显式确认才允许重发；失败可明确重试，新补丁可审。
     if (!args.flags.has('confirm-retry') && hasImportedClientTerminal(projectId, runId, stage, manifest)) {
       fail(`阶段 ${stage} 已有外部导入的终态记录；确认重发请显式加 --confirm-retry`);
     }
-    let prompt = (await readInput(promptSpec, MAX_PROMPT_BYTES, '任务简报')).trim();
+    let prompt = autonomous
+      ? autonomyPrompt(manifest, stage)
+      : (await readInput(promptSpec, MAX_PROMPT_BYTES, '任务简报')).trim();
     if (!prompt) fail('任务简报为空');
+    if (utf8Bytes(prompt) > MAX_PROMPT_BYTES) fail('自主调度交接提示超过上限，未启动模型');
     const requestedModel = opt(args, 'model');
+    if (autonomous && !requestedModel) fail('自主调度必须显式使用本机配置模型');
     let splitPlan: ReviewSplitPlan | undefined;
     let claudeNativeReview = false;
     if (stage === 'review' && client === 'agy') {
@@ -795,19 +967,35 @@ async function cmdRunStart(args: Args): Promise<void> {
       // 仅确认未登记补丁时才作只读讨论；已登记补丁且显式指定模型时进入可审批原生复核。
       if (loaded.state === 'ok') {
         claudeNativeReview = true;
-        prompt = buildReviewPrompt(prompt, loaded.sha, loaded.text);
-        const requestBytes = utf8Bytes(prompt);
+        const basePrompt = prompt;
+        prompt = buildReviewPrompt(basePrompt, loaded.sha, loaded.text);
+        const requestBytes = reviewRequestBytes(prompt, 'claude');
         if (requestBytes > REVIEW_SINGLE_MAX_BYTES) {
-          fail(
-            `Claude 原生单轮复核请求为 ${requestBytes} 字节，超过 ${REVIEW_SINGLE_MAX_BYTES}；` +
-              '未启动模型，绝不省略或截断补丁，请缩小本轮补丁或简报',
-          );
+          if (!args.flags.has('split-review')) {
+            fail(
+              `Claude 原生单轮复核请求为 ${requestBytes} 字节，超过 ${REVIEW_SINGLE_MAX_BYTES}；` +
+                '未启动模型，绝不省略或截断补丁，确认分片复核请加 --split-review，或缩小本轮补丁或简报',
+            );
+          }
+          splitPlan = planSplitReview(basePrompt, loaded.text, loaded.sha, 'claude');
         }
+      } else if (autonomous) {
+        fail('自主复核阶段必须先登记完整补丁产物（artifact add --kind patch）');
       }
     }
     const nativeReview = stage === 'review' && (client === 'agy' || claudeNativeReview);
+    const worktree = autonomous && stage === 'develop' ? loadWorktree(projectId, runId) : undefined;
+    if (autonomous && stage === 'develop' && !worktree) fail('自主开发缺少已核实的隔离 worktree');
+    if (worktree) {
+      try {
+        verifyWorktreeStatic(worktree, project);
+      } catch (e) {
+        fail(e instanceof Error ? e.message : '自主调度工作目录不是可信隔离副本');
+      }
+    }
+    const executionCwd = autonomous && stage === 'develop' && worktree ? worktree.cwd : project.root;
 
-    const attemptId = crypto.randomUUID();
+    const attemptId = suppliedAttemptId || crypto.randomUUID();
     const now = new Date().toISOString();
     manifest.attemptSeq += 1;
     manifest.activeAttemptId = attemptId;
@@ -822,8 +1010,10 @@ async function cmdRunStart(args: Args): Promise<void> {
     st.startedAt = now;
     st.endedAt = '';
     st.exitCode = null;
+    delete st.patchSha256;
     st.terminal = '';
     st.reason = '';
+    st.reasonCode = '';
     st.tokens = unknownTokens('运行中');
     saveManifest(manifest);
 
@@ -863,10 +1053,13 @@ async function cmdRunStart(args: Args): Promise<void> {
         runId,
         manifest,
         attemptId,
+        client: client as 'agy' | 'claude',
         bin,
         model: requestedModel ?? 'gemini-4-neon-high',
+        requestedModel,
+        autonomous,
         timeoutMs: Number.parseInt(opt(args, 'timeout-ms') ?? '0', 10) || 0,
-        cwd: project.root,
+        cwd: executionCwd,
         plan: splitPlan,
         emit,
       });
@@ -881,8 +1074,9 @@ async function cmdRunStart(args: Args): Promise<void> {
       settings: REVIEW_SETTINGS,
       model: requestedModel ?? (client === 'agy' ? 'gemini-4-neon-high' : ''),
       strictReview: nativeReview,
+      autonomous,
       timeoutMs: Number.parseInt(opt(args, 'timeout-ms') ?? '0', 10) || 0,
-      cwd: project.root,
+      cwd: executionCwd,
     };
 
     const outcome = await runClient(launch, emit);
@@ -892,7 +1086,25 @@ async function cmdRunStart(args: Args): Promise<void> {
       ? registerNativeReceipt(projectId, runId, manifest, outcome, client as 'agy' | 'claude', requestedModel)
       : false;
     const receiptRejected = nativeReviewSucceeded && !receiptOk;
-    const stageSucceeded = outcome.status === 'succeeded' && !receiptRejected;
+    let stageSucceeded = outcome.status === 'succeeded' && !receiptRejected;
+    let autonomyArtifactRejected = false;
+    if (autonomous && stageSucceeded && (stage === 'design' || stage === 'develop')) {
+      if (!outcome.finalText.trim() || utf8Bytes(outcome.finalText) > MAX_ARTIFACT_BYTES || hasSecret(outcome.finalText)) {
+        stageSucceeded = false;
+        autonomyArtifactRejected = true;
+      } else {
+        const kind = stage === 'design' ? 'design' : 'summary';
+        const artifact = putArtifact(
+          projectId,
+          runId,
+          kind,
+          stage,
+          stage === 'design' ? '自主设计交接（真实完整输出）' : '自主开发交接（真实完整输出）',
+          outcome.finalText,
+        );
+        registerArtifact(manifest, artifact);
+      }
+    }
     appendEvent(
       newEvent({
         projectId,
@@ -910,6 +1122,7 @@ async function cmdRunStart(args: Args): Promise<void> {
         source: `cli:${client}`,
         dedupKey: `live|${attemptId}|terminal`,
         nativeId: outcome.terminal,
+        reasonCode: outcome.quota5h ? 'QUOTA_5H' : undefined,
       }),
     );
 
@@ -919,7 +1132,7 @@ async function cmdRunStart(args: Args): Promise<void> {
     }
     st.status = stageSucceeded
       ? 'done'
-      : outcome.status === 'failed' || receiptRejected
+      : outcome.status === 'failed' || receiptRejected || autonomyArtifactRejected
         ? 'failed'
         : 'interrupted';
     st.model = outcome.model;
@@ -927,7 +1140,12 @@ async function cmdRunStart(args: Args): Promise<void> {
     st.endedAt = new Date().toISOString();
     st.exitCode = outcome.exitCode;
     st.terminal = outcome.terminal;
-    st.reason = receiptRejected ? '复核回执未通过校验，可重试' : outcome.reason;
+    st.reason = autonomyArtifactRejected
+      ? '自主阶段真实输出为空或疑似含凭据，未登记交接产物'
+      : receiptRejected
+        ? '复核回执未通过校验，可重试'
+        : outcome.reason;
+    st.reasonCode = outcome.quota5h ? 'QUOTA_5H' : '';
     st.tokens = outcome.tokens;
     manifest.activeAttemptId = '';
     manifest.pid = 0;
@@ -989,6 +1207,122 @@ function cmdRunResume(args: Args): void {
     release();
   }
   printUrl(projectId, runId);
+}
+
+async function cmdAutonomy(args: Args): Promise<void> {
+  const sub = args.positional[1] ?? '';
+  const projectId = need(args, 'project');
+  const project = requireProject(projectId);
+  if (sub === 'submit') {
+    const suppliedRun = opt(args, 'run');
+    if (suppliedRun && !UUID_RE.test(suppliedRun)) fail('--run 必须是 UUID');
+    const existing = suppliedRun ? loadManifest(projectId, suppliedRun) : undefined;
+    if (existing) {
+      if (args.opts.has('brief-file')) fail('接手已有工单时使用原简报，不接受 --brief-file 覆盖');
+      if (existing.state === 'approved' || existing.state === 'rejected') fail('该 run 已有用户决定，请新建 run');
+      const existingDecided = patchAlreadyDecided(projectId, suppliedRun!, existing);
+      if (existingDecided) {
+        fail(`当前补丁已有用户${existingDecided === 'approve' ? '同意' : '拒绝'}决定，请新建 run`);
+      }
+      if (existing.activeAttemptId || STAGE_NAMES.some((s) => existing.stages[s]?.status === 'running')) {
+        fail('工单尚有未核实调用；请核查后使用 autonomy retry --confirm-retry');
+      }
+      const hubState = loadAutonomyState(projectId, suppliedRun!);
+      if (hubState && hubState.status === 'paused' && hubState.launchAction) {
+        fail('Hub 暂停于未核实发起记录，普通提交不能恢复未知调用；请核查后使用 autonomy retry --confirm-retry');
+      }
+    } else {
+      const runId = suppliedRun ?? crypto.randomUUID();
+      args.opts.set('run', runId);
+      await cmdRunCreate(args);
+    }
+    const runId = suppliedRun ?? args.opts.get('run')!;
+    submitAutonomy(projectId, runId, false);
+    out(`已提交本机自主调度 ${runId}；Hub 将按已完成证据接续，普通工单不会自动启动。`);
+    printUrl(projectId, runId);
+    return;
+  }
+  const runId = need(args, 'run');
+  if (!UUID_RE.test(runId)) fail('--run 必须是 UUID');
+  const checkedManifest = requireRun(projectId, runId);
+  if (sub === 'retry') {
+    if (!args.flags.has('confirm-retry')) fail('恢复重试必须显式加 --confirm-retry');
+    if (checkedManifest.state === 'approved' || checkedManifest.state === 'rejected') {
+      fail('该 run 已有用户决定，请新建 run');
+    }
+    const retryDecided = patchAlreadyDecided(projectId, runId, checkedManifest);
+    if (retryDecided) {
+      fail(`当前补丁已有用户${retryDecided === 'approve' ? '同意' : '拒绝'}决定，请新建 run`);
+    }
+    if (splitReviewChangesRequestedOnCurrentPatch(projectId, runId, checkedManifest)) {
+      fail('当前补丁已由分片独立复核返回 CHANGES_REQUESTED 或含 BLOCK，不能在原补丁上重试；请修改并登记不同的新补丁后再用 autonomy submit 接续');
+    }
+    const hubState = loadAutonomyState(projectId, runId);
+    if (!hubState) fail('尚无 Hub 自主调度状态；请先使用 autonomy submit 提交并在 Hub 暂停后再确认重试');
+    if (hubState.status !== 'paused') {
+      fail(`Hub 当前状态为 ${hubState.status || '未知'}（尚未暂停），不能提前确认重试；请等待 Hub 暂停后再执行`);
+    }
+    if (!UUID_RE.test(hubState.pauseId) || !hubState.pausedAt) {
+      fail('Hub 暂停记录缺少有效的 pauseId/pausedAt，拒绝提前确认重试');
+    }
+    cmdRunResume(args);
+    submitAutonomy(projectId, runId, true, hubState.pauseId, hubState.pausedAt);
+    out('已针对当前暂停记录登记一次显式恢复请求；Hub 仍只执行首个未完成阶段，不重跑 done。');
+    return;
+  }
+  if (sub !== 'prepare' && sub !== 'collect') fail(`未知子命令 autonomy ${sub}`);
+  const gitBin = need(args, 'git-bin');
+  const release = tryLock(`run:${projectId}:${runId}`);
+  if (!release) fail('该 run 正被另一进程写入，拒绝并发隔离操作');
+  try {
+    const manifest = loadManifest(projectId, runId);
+    if (!manifest) fail('run 不存在');
+    if (manifest.state === 'approved' || manifest.state === 'rejected') {
+      fail('该 run 已有用户最终决定，拒绝隔离操作，请新建 run');
+    }
+    const decided = patchAlreadyDecided(projectId, runId, manifest);
+    if (decided) {
+      fail(`当前补丁已有用户${decided === 'approve' ? '同意' : '拒绝'}决定，拒绝隔离操作，请新建 run`);
+    }
+    if (manifest.activeAttemptId) fail('模型调用尚未核实，拒绝隔离操作');
+    if (sub === 'prepare') {
+      const record = await prepareWorktree(project, manifest, gitBin);
+      out(`隔离副本已核实，基线=${record.baseRevision.slice(0, 12)}（路径不进入公开事件）`);
+      return;
+    }
+    if (manifest.stages.develop?.status !== 'done') fail('开发尚未真实完成，不能登记补丁');
+    const patch = await collectWorktreePatch(project, manifest, gitBin);
+    const previous = latestArtifact(manifest, 'patch');
+    const artifact = putArtifact(projectId, runId, 'patch', 'develop', '自主开发完整补丁（含新增文件）', patch);
+    registerArtifact(manifest, artifact);
+    if (!previous || previous.sha256 !== artifact.sha256) {
+      const review = manifest.stages.review;
+      if (review) {
+        review.status = 'pending';
+        review.attemptId = '';
+        review.client = '';
+        review.model = '';
+        review.sessionId = '';
+        review.startedAt = '';
+        review.endedAt = '';
+        review.exitCode = null;
+        review.terminal = '';
+        review.reason = '新完整补丁已登记，需独立复核';
+        review.reasonCode = '';
+        delete review.patchSha256;
+        review.tokens = unknownTokens('等待独立复核');
+      }
+      manifest.state = 'in_progress';
+      manifest.currentStage = 'review';
+    } else if (manifest.state !== 'awaiting_user' && manifest.state !== 'changes_requested') {
+      manifest.state = 'in_progress';
+      manifest.currentStage = 'review';
+    }
+    saveManifest(manifest);
+    out(`完整补丁已检查并登记 sha256=${artifact.sha256}；未提交、未合并、未修改原工程。`);
+  } finally {
+    release();
+  }
 }
 
 function cmdRunStatus(args: Args): void {
@@ -1719,6 +2053,7 @@ async function main(): Promise<void> {
     if (sub === 'events') return cmdRunEvents(args);
     return fail(`未知子命令 run ${sub}`);
   }
+  if (cmd === 'autonomy') return await cmdAutonomy(args);
   if (cmd === 'artifact') {
     if (args.positional[1] === 'add') return await cmdArtifactAdd(args);
     return fail('用法：artifact add ...');
@@ -1775,17 +2110,22 @@ type SplitRunContext = {
   runId: string;
   manifest: Manifest;
   attemptId: string;
+  client: 'agy' | 'claude';
   bin: string;
   model: string;
+  requestedModel?: string;
+  autonomous: boolean;
   timeoutMs: number;
   cwd: string;
   plan: ReviewSplitPlan;
   emit: (e: { type: string; title: string; body: string }) => void;
 };
 
-// 与 agy buildStdin 的一行 stream-json 信封逐字一致，预检的是最终请求而非仅补丁大小。
-function reviewRequestBytes(prompt: string): number {
-  return utf8Bytes(JSON.stringify({ event: 'user', message: { content: prompt } }) + '\n');
+// agy 与 buildStdin 的一行 stream-json 信封逐字一致，claude 按原始 UTF-8 prompt 计算；预检的是最终请求而非仅补丁大小。
+function reviewRequestBytes(prompt: string, client: 'agy' | 'claude' = 'agy'): number {
+  return client === 'claude'
+    ? utf8Bytes(prompt)
+    : utf8Bytes(JSON.stringify({ event: 'user', message: { content: prompt } }) + '\n');
 }
 
 // 只在 diff --git 完整文件单元之间分组；拼接后必须与原文逐字相等。
@@ -1875,7 +2215,12 @@ function buildSplitReviewPrompt(
   ].join('\n');
 }
 
-function planSplitReview(basePrompt: string, patchText: string, patchSha: string): ReviewSplitPlan {
+function planSplitReview(
+  basePrompt: string,
+  patchText: string,
+  patchSha: string,
+  client: 'agy' | 'claude' = 'agy',
+): ReviewSplitPlan {
   const parts = splitPatchParts(patchText);
   if (parts.length < 2) {
     fail(
@@ -1887,7 +2232,7 @@ function planSplitReview(basePrompt: string, patchText: string, patchSha: string
   for (const part of parts) {
     const isFinal = part.index === part.count;
     const history = isFinal ? '\\'.repeat(REVIEW_HISTORY_RESERVE) : '';
-    const bytes = reviewRequestBytes(buildSplitReviewPrompt(basePrompt, patchSha, part, isFinal, history));
+    const bytes = reviewRequestBytes(buildSplitReviewPrompt(basePrompt, patchSha, part, isFinal, history), client);
     if (bytes > REVIEW_SINGLE_MAX_BYTES) {
       fail(
         `预检第 ${part.index}/${part.count} 片的最终 UTF-8 请求为 ${bytes} 字节，超过 ${REVIEW_SINGLE_MAX_BYTES}；` +
@@ -1912,10 +2257,19 @@ function reviewBlockingCount(text: string): number {
   return text.split('\n').filter((line) => line.trimStart().startsWith('BLOCK:')).length;
 }
 
-function nativeReviewResult(o: Outcome, patchSha: string, part: ReviewPart, isFinal: boolean): ParsedReviewResult | undefined {
+function nativeReviewResult(
+  o: Outcome,
+  client: 'agy' | 'claude',
+  requestedModel: string | undefined,
+  patchSha: string,
+  part: ReviewPart,
+  isFinal: boolean,
+): ParsedReviewResult | undefined {
   if (o.status !== 'succeeded' || !o.strict) return undefined;
   if (!UUID_RE.test(o.sessionId) || !o.model || o.terminal !== 'result') return undefined;
-  if (o.turns !== 1 || o.tools !== 0 || o.denied !== 0 || o.exitCode !== 0 || !o.tokens.known) return undefined;
+  if (o.turns !== 1 || o.tools !== 0 || o.denied !== 0 || o.exitCode !== 0) return undefined;
+  if (client === 'agy' && !o.tokens.known) return undefined;
+  if (client === 'claude' && (!requestedModel || requestedModel !== o.model)) return undefined;
   return parseReviewResult(o.finalText, patchSha, part, isFinal);
 }
 
@@ -1961,16 +2315,35 @@ function buildSplitHistory(passed: SplitPass[]): string {
   );
 }
 
-// 只复用本 CLI 真实 live 分片事件；通用 import events 不能伪造续验依据。
+function priorWorkSessionIds(manifest: Manifest, events: ReturnType<typeof listEvents>): Set<string> {
+  const ids = new Set<string>();
+  for (const name of ['design', 'develop']) {
+    const sid = manifest.stages[name]?.sessionId ?? '';
+    if (sid) ids.add(sid);
+  }
+  for (const ev of events) {
+    if ((ev.stage === 'design' || ev.stage === 'develop') && ev.sessionId !== '') {
+      ids.add(ev.sessionId);
+    }
+  }
+  return ids;
+}
+
+// 只复用本 CLI 同客户端、同模型、同补丁与分片的真实 live 无阻断 PASS；通用 import events 不能伪造续验依据。
 function reusableSplitPass(
   events: ReturnType<typeof listEvents>,
+  client: 'agy' | 'claude',
+  model: string,
   patchSha: string,
   part: ReviewPart,
+  blockedSessions: Set<string>,
 ): SplitPass | undefined {
+  if (!model) return undefined;
   for (const ev of events) {
-    if (ev.provenance !== 'live' || ev.type !== 'terminal' || ev.stage !== 'review' || ev.agent !== 'agy') continue;
-    if (ev.source !== splitPartEventSource(patchSha, part) || ev.nativeId !== 'result') continue;
-    if (!UUID_RE.test(ev.sessionId) || !ev.model || !ev.tokens.known) continue;
+    if (ev.provenance !== 'live' || ev.type !== 'terminal' || ev.stage !== 'review' || ev.agent !== client) continue;
+    if (ev.source !== splitPartEventSource(patchSha, part) || ev.nativeId !== 'result' || ev.reasonCode) continue;
+    if (!UUID_RE.test(ev.sessionId) || blockedSessions.has(ev.sessionId) || ev.model !== model) continue;
+    if (client === 'agy' && !ev.tokens.known) continue;
     if (ev.dedupKey !== splitPartDedup(patchSha, part, ev.sessionId)) continue;
     const result = parseReviewResult(ev.body, patchSha, part, false);
     if (!result || result.verdict !== 'PASS' || reviewBlockingCount(result.bodyText) > 0) continue;
@@ -1979,44 +2352,52 @@ function reusableSplitPass(
   return undefined;
 }
 
-function appendLiveSplitPart(c: SplitRunContext, part: ReviewPart, o: Outcome, stable: boolean): void {
-  appendEvent(
-    newEvent({
-      projectId: c.projectId,
-      runId: c.runId,
-      attemptId: c.attemptId,
-      agent: 'agy',
-      stage: 'review',
-      type: 'terminal',
-      title: `分片独立复核 ${part.index}/${part.count} 终态（非审批回执）`,
-      body: o.finalText,
-      model: o.model,
-      sessionId: o.sessionId,
-      tokens: o.tokens,
-      provenance: 'live',
-      source: splitPartEventSource(c.plan.patchSha, part),
-      dedupKey: stable
-        ? splitPartDedup(c.plan.patchSha, part, o.sessionId)
-        : `live|${c.attemptId}|part-${part.index}|terminal`,
-      nativeId: o.terminal,
-    }),
-  );
+function appendLiveSplitPart(
+  c: SplitRunContext,
+  part: ReviewPart,
+  o: Outcome,
+  stable: boolean,
+  reasonCode = '',
+): void {
+  const ev = newEvent({
+    projectId: c.projectId,
+    runId: c.runId,
+    attemptId: c.attemptId,
+    agent: c.client,
+    stage: 'review',
+    type: 'terminal',
+    title: `分片独立复核 ${part.index}/${part.count} 终态（非审批回执）`,
+    body: o.finalText,
+    model: o.model,
+    sessionId: o.sessionId,
+    tokens: o.tokens,
+    provenance: 'live',
+    source: splitPartEventSource(c.plan.patchSha, part),
+    dedupKey: stable
+      ? splitPartDedup(c.plan.patchSha, part, o.sessionId)
+      : `live|${c.attemptId}|part-${part.index}|terminal`,
+    nativeId: o.terminal,
+  });
+  if (reasonCode) ev.reasonCode = reasonCode;
+  appendEvent(ev);
 }
 
 async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
   const st = c.manifest.stages.review;
   if (!st) fail('复核阶段不存在');
   const previousEvents = listEvents(c.projectId, c.runId);
+  const blockedSessions = priorWorkSessionIds(c.manifest, previousEvents);
   const passed: SplitPass[] = [];
   let lastOutcome: Outcome | undefined;
   let finalOutcome: Outcome | undefined;
   let finalResult: ParsedReviewResult | undefined;
   let failure = '';
+  let splitChangesRequested = false;
 
   for (const part of c.plan.parts) {
     const isFinal = part.index === part.count;
     if (!isFinal) {
-      const reused = reusableSplitPass(previousEvents, c.plan.patchSha, part);
+      const reused = reusableSplitPass(previousEvents, c.client, c.model, c.plan.patchSha, part, blockedSessions);
       if (reused) {
         if (passed.some((p) => p.sessionId === reused.sessionId)) {
           failure = `第 ${part.index}/${part.count} 片与前片复用了同一原生会话 ${reused.sessionId}，各组必须独立，已立即停止`;
@@ -2038,18 +2419,20 @@ async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
       break;
     }
     const prompt = buildSplitReviewPrompt(c.plan.basePrompt, c.plan.patchSha, part, isFinal, history);
-    if (reviewRequestBytes(prompt) > REVIEW_SINGLE_MAX_BYTES) {
+    if (reviewRequestBytes(prompt, c.client) > REVIEW_SINGLE_MAX_BYTES) {
       failure = `第 ${part.index}/${part.count} 片实际请求超出预检上限，已停止，后续片未发送`;
       break;
     }
     const outcome = await runClient(
       {
-        client: 'agy',
+        client: c.client,
         bin: c.bin,
         prompt,
         stage: 'review',
         settings: REVIEW_SETTINGS,
         model: c.model,
+        strictReview: true,
+        autonomous: c.autonomous,
         timeoutMs: c.timeoutMs,
         cwd: c.cwd,
       },
@@ -2057,31 +2440,48 @@ async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
     );
     lastOutcome = outcome;
     if (outcome.finalText) emitPublicReply(outcome.finalText);
-    const result = nativeReviewResult(outcome, c.plan.patchSha, part, isFinal);
+    const result = nativeReviewResult(outcome, c.client, c.requestedModel, c.plan.patchSha, part, isFinal);
     if (isFinal) {
       finalOutcome = outcome;
       finalResult = result;
-      if (!result) failure = '最后一片未产生有效 FULL_PATCH 全量回执，未登记审批回执；核实后可显式 --confirm-retry 续验';
-      else if (passed.some((p) => p.sessionId === outcome.sessionId)) {
+      if (!result) {
+        failure = outcome.quota5h
+          ? '最后一片触发 Claude 5h 限额，未登记审批回执，已立即停止'
+          : '最后一片未产生有效 FULL_PATCH 全量回执，未登记审批回执；核实后可显式 --confirm-retry 续验';
+      } else if (!UUID_RE.test(st.attemptId)) {
+        finalResult = undefined;
+        failure = '本轮复核 attemptId 非法，未登记审批回执';
+      } else if (blockedSessions.has(outcome.sessionId)) {
+        finalResult = undefined;
+        failure = `最后一片复用了本任务设计/开发会话 ${outcome.sessionId}，复核会话必须独立，未登记审批回执`;
+      } else if (passed.some((p) => p.sessionId === outcome.sessionId)) {
         finalResult = undefined;
         failure = `最后一片与前片复用了同一原生会话 ${outcome.sessionId}，各组必须独立，未登记审批回执`;
       }
       break;
     }
 
-    const independent = passed.every((p) => p.sessionId !== outcome.sessionId);
+    const independent = !blockedSessions.has(outcome.sessionId) && passed.every((p) => p.sessionId !== outcome.sessionId);
     const cleanPass = result !== undefined && result.verdict === 'PASS' && reviewBlockingCount(result.bodyText) === 0;
-    appendLiveSplitPart(c, part, outcome, independent && cleanPass);
+    const partChangesRequested =
+      independent && result !== undefined && (result.verdict !== 'PASS' || reviewBlockingCount(result.bodyText) > 0);
+    const partReasonCode = partChangesRequested ? 'CHANGES_REQUESTED' : outcome.quota5h ? 'QUOTA_5H' : '';
+    appendLiveSplitPart(c, part, outcome, independent && cleanPass, partReasonCode);
     if (!result) {
-      failure = `第 ${part.index}/${part.count} 片未成功或 COVERED 回显/严格协议校验失败，已立即停止，后续片未发送；不会自动重试`;
-      break;
-    }
-    if (result.verdict !== 'PASS' || reviewBlockingCount(result.bodyText) > 0) {
-      failure = `第 ${part.index}/${part.count} 片为 ${result.verdict} 或含 BLOCK，已立即停止；后续片不会把它覆盖成 PASS`;
+      failure = outcome.quota5h
+        ? `第 ${part.index}/${part.count} 片触发 Claude 5h 限额，已立即停止，后续片未发送`
+        : `第 ${part.index}/${part.count} 片未成功或 COVERED 回显/严格协议校验失败，已立即停止，后续片未发送；不会自动重试`;
       break;
     }
     if (!independent) {
-      failure = `第 ${part.index}/${part.count} 片与前片复用了同一原生会话 ${outcome.sessionId}，各组必须独立，已立即停止`;
+      failure = blockedSessions.has(outcome.sessionId)
+        ? `第 ${part.index}/${part.count} 片复用了本任务设计/开发会话 ${outcome.sessionId}，复核会话必须独立，已立即停止`
+        : `第 ${part.index}/${part.count} 片与前片复用了同一原生会话 ${outcome.sessionId}，各组必须独立，已立即停止`;
+      break;
+    }
+    if (result.verdict !== 'PASS' || reviewBlockingCount(result.bodyText) > 0) {
+      splitChangesRequested = true;
+      failure = `第 ${part.index}/${part.count} 片为 ${result.verdict} 或含 BLOCK，已立即停止；后续片不会把它覆盖成 PASS`;
       break;
     }
     passed.push(makeSplitPass(part, outcome.sessionId, outcome.model, outcome.terminal, result.bodyText));
@@ -2089,7 +2489,13 @@ async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
   }
 
   const completed = finalOutcome !== undefined && finalResult !== undefined;
+  const finalChangesRequested =
+    finalOutcome !== undefined &&
+    finalResult !== undefined &&
+    (finalResult.verdict !== 'PASS' || reviewBlockingCount(finalResult.bodyText) > 0);
+  const changesRequested = splitChangesRequested || finalChangesRequested;
   const interrupted = !completed && lastOutcome?.status === 'unknown';
+  const quota5h = !completed && !changesRequested && lastOutcome?.quota5h === true;
   st.status = completed ? 'done' : interrupted ? 'interrupted' : 'failed';
   st.model = lastOutcome?.model ?? '';
   st.sessionId = lastOutcome?.sessionId ?? '';
@@ -2097,6 +2503,9 @@ async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
   st.exitCode = lastOutcome?.exitCode ?? null;
   st.terminal = lastOutcome?.terminal ?? '';
   st.reason = completed ? (lastOutcome?.reason ?? '') : failure || lastOutcome?.reason || '分片复核未完成';
+  st.reasonCode = changesRequested ? 'CHANGES_REQUESTED' : quota5h ? 'QUOTA_5H' : '';
+  if (changesRequested) st.patchSha256 = c.plan.patchSha;
+  else delete st.patchSha256;
   st.tokens = lastOutcome?.tokens ?? unknownTokens('本次没有新的客户端终态');
   c.manifest.activeAttemptId = '';
   c.manifest.pid = 0;
@@ -2108,7 +2517,7 @@ async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
         projectId: c.projectId,
         runId: c.runId,
         attemptId: c.attemptId,
-        agent: 'agy',
+        agent: c.client,
         stage: 'review',
         type: 'terminal',
         title: completed ? '全量分片复核终态' : '全量分片复核未通过回执校验',
@@ -2117,21 +2526,23 @@ async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
         sessionId: finalOutcome.sessionId,
         tokens: completed ? unknownTokens('真实用量已由全量复核回执事件登记一次') : finalOutcome.tokens,
         provenance: 'live',
-        source: 'cli:agy',
+        source: `cli:${c.client}`,
         dedupKey: `live|${c.attemptId}|terminal`,
         nativeId: finalOutcome.terminal,
+        reasonCode: finalChangesRequested ? 'CHANGES_REQUESTED' : !completed && finalOutcome.quota5h ? 'QUOTA_5H' : undefined,
       }),
     );
     if (finalResult) {
       saveReceipt(c.projectId, c.runId, c.manifest, {
         source: 'native-review',
         provenance: 'live',
-        runtime: 'ANTIGRAVITY',
-        agent: 'antigravity',
+        runtime: c.client === 'claude' ? 'CLAUDE_CODE' : 'ANTIGRAVITY',
+        agent: c.client === 'claude' ? 'claude' : 'antigravity',
         patchSha: c.plan.patchSha,
         verdict: finalResult.verdict,
         bodyText: finalResult.bodyText,
         model: finalOutcome.model,
+        ...(c.client === 'claude' ? { requestedModel: c.requestedModel } : {}),
         sessionId: finalOutcome.sessionId,
         tokens: finalOutcome.tokens,
         usage: finalOutcome.usage,

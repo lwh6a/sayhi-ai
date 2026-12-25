@@ -2,11 +2,13 @@
 export type FsApi = {
   mkdirSync(p: string, o?: { recursive?: boolean; mode?: number }): void;
   readFileSync(p: string | number, enc: 'utf8'): string;
+  readFileSync(p: string | number): Uint8Array;
   readdirSync(p: string): string[];
   existsSync(p: string): boolean;
   renameSync(from: string, to: string): void;
   unlinkSync(p: string): void;
   realpathSync(p: string): string;
+  readlinkSync(p: string): string;
   lstatSync(p: string): { isSymbolicLink(): boolean; isDirectory(): boolean; isFile(): boolean; size: number };
   statSync(p: string): { isDirectory(): boolean; isFile(): boolean; size: number };
   chmodSync(p: string, mode: number): void;
@@ -26,7 +28,7 @@ export type PathApi = {
   sep: string;
 };
 
-export type HashApi = { update(data: string, enc?: 'utf8'): HashApi; digest(enc: 'hex'): string };
+export type HashApi = { update(data: string | Uint8Array, enc?: 'utf8'): HashApi; digest(enc: 'hex'): string };
 export type CryptoApi = { createHash(alg: string): HashApi; randomUUID(): string };
 export type OsApi = { homedir(): string };
 
@@ -48,7 +50,7 @@ export type SpawnApi = {
   spawn(
     cmd: string,
     args: string[],
-    o: { stdio: ['pipe', 'pipe', 'pipe']; shell: false; cwd?: string },
+    o: { stdio: ['pipe', 'pipe', 'pipe']; shell: false; cwd?: string; env?: Record<string, string | undefined> },
   ): Child;
 };
 

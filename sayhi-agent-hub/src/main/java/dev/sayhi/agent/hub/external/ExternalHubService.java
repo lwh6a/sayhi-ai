@@ -49,6 +49,9 @@ public class ExternalHubService {
       List.of("Codex", "Claude Code", "MiniMax Code", "Antigravity");
   private static final Set<String> EVENT_TYPES =
       Set.of("meta", "message", "tool", "step", "terminal", "file", "handoff", "review");
+  private static final ExternalHubModels.EventView SKIPPED_EVENT =
+      new ExternalHubModels.EventView(
+          "", "", "", "", "", "", "", "", "", null, "", false, "", "", "", "");
 
   private final ObjectMapper mapper;
   private final String mode;
@@ -59,6 +62,7 @@ public class ExternalHubService {
   private final int maxDiffLines;
   private final Path root;
   private final Map<String, Map<String, ExternalHubModels.EventView>> eventCache = new ConcurrentHashMap<>();
+  private final ThreadLocal<Boolean> eventsTruncated = new ThreadLocal<>();
 
   public ExternalHubService(
       ObjectMapper mapper,
@@ -738,27 +742,43 @@ public class ExternalHubService {
     if (!Files.isDirectory(dirPath, LinkOption.NOFOLLOW_LINKS)) {
       return all;
     }
-    int count = 0;
+    if (maxEvents <= 0) {
+      return all;
+    }
+    int maxScan =
+        maxEvents >= 200_000
+            ? maxEvents
+            : (int) Math.min(200_000L, Math.max(50_000L, (long) maxEvents * 10L));
+    int maxDirEntries = (int) Math.min(400_000L, (long) maxScan * 2L);
+    int dirEntries = 0;
+    int scanned = 0;
+    boolean scanCapped = false;
     try (DirectoryStream<Path> ds = Files.newDirectoryStream(dirPath)) {
       for (Path f : ds) {
+        dirEntries += 1;
+        if (dirEntries > maxDirEntries) {
+          scanCapped = true;
+          break;
+        }
         String name = f.getFileName().toString();
         if (!EVENT_FILE.matcher(name).matches()) {
           continue;
-        }
-        count += 1;
-        if (count > maxEvents) {
-          break;
         }
         String ck;
         try {
           BasicFileAttributes at =
               Files.readAttributes(f, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-          if (!at.isRegularFile()) {
+          if (!at.isRegularFile() || at.size() > maxFileBytes) {
             continue;
           }
           ck = name + ":" + at.size() + ":" + at.lastModifiedTime().toMillis();
         } catch (IOException e) {
           continue;
+        }
+        scanned += 1;
+        if (scanned > maxScan) {
+          scanCapped = true;
+          break;
         }
         ExternalHubModels.EventView v = cache.get(ck);
         if (v == null) {
@@ -767,11 +787,17 @@ public class ExternalHubService {
             String ep = text(n, "projectId");
             String er = text(n, "runId");
             if ((!ep.isEmpty() && !ep.equals(pid)) || (!er.isEmpty() && !er.equals(rid))) {
+              if (cache.size() < maxScan) {
+                cache.put(ck, SKIPPED_EVENT);
+              }
               continue; // 事件不属于该项目或该运行
             }
             String type = text(n, "type");
             boolean meter = isCodexMeter(n);
             if (!EVENT_TYPES.contains(type) && !meter) {
+              if (cache.size() < maxScan) {
+                cache.put(ck, SKIPPED_EVENT);
+              }
               continue; // 未知类型与普通 usage 不展示、不计费
             }
             String sessionId = text(n, "sessionId");
@@ -804,16 +830,25 @@ public class ExternalHubService {
                     n.path("nativeSession").asBoolean(!sessionId.isEmpty()),
                     text(n, "provenance"),
                     text(n, "source"),
-                    text(n, "nativeId"));
-            cache.put(ck, v);
+                    text(n, "nativeId"),
+                    text(n, "reasonCode"));
+            if (cache.size() < maxScan) {
+              cache.put(ck, v);
+            }
           } catch (RuntimeException e) {
+            if (cache.size() < maxScan) {
+              cache.put(ck, SKIPPED_EVENT);
+            }
             continue;
           }
         }
+        if (v == SKIPPED_EVENT) {
+          continue;
+        }
         all.add(v);
       }
-    } catch (IOException e) {
-      return all;
+    } catch (IOException ignored) {
+      // 已读取的有效事件仍按既定排序、去重与上限返回。
     }
     all.sort(
         Comparator.comparing(ExternalHubModels.EventView::time)
@@ -839,7 +874,157 @@ public class ExternalHubService {
         uniq.add(e);
       }
     }
-    return uniq;
+    return limitEvents(uniq, rid, scanCapped);
+  }
+
+  private List<ExternalHubModels.EventView> limitEvents(
+      List<ExternalHubModels.EventView> uniq, String rid, boolean scanCapped) {
+    if (uniq.size() <= maxEvents && !scanCapped) {
+      return uniq;
+    }
+    List<Integer> core = new ArrayList<>();
+    List<Integer> secondary = new ArrayList<>();
+    List<Integer> ordinary = new ArrayList<>();
+    for (int i = 0; i < uniq.size(); i++) {
+      ExternalHubModels.EventView e = uniq.get(i);
+      if (isCoreEssentialEvent(e)) {
+        core.add(i);
+      } else if (isSecondaryEssentialEvent(e)) {
+        secondary.add(i);
+      } else {
+        ordinary.add(i);
+      }
+    }
+    boolean needNotice =
+        maxEvents > 1
+            && (uniq.size() > maxEvents || scanCapped)
+            && (core.size() + secondary.size()) < maxEvents;
+    int budget = needNotice ? maxEvents - 1 : maxEvents;
+    boolean[] keep = new boolean[uniq.size()];
+    int remaining = budget;
+    remaining -= markTail(core, keep, remaining);
+    remaining -= markTail(secondary, keep, remaining);
+    remaining -= markTail(ordinary, keep, remaining);
+
+    int keptCount = budget - remaining;
+    int omittedEssential =
+        (core.size() + secondary.size()) - countKept(core, keep) - countKept(secondary, keep);
+    int omittedOrdinary = ordinary.size() - countKept(ordinary, keep);
+    int omittedTotal = uniq.size() - keptCount;
+    if ((scanCapped || omittedEssential > 0 || (!needNotice && omittedTotal > 0))
+        && eventsTruncated.get() != null) {
+      eventsTruncated.set(Boolean.TRUE);
+    }
+    String noticeTime = "";
+    for (int i = 0; i < uniq.size(); i++) {
+      if (!keep[i]) {
+        noticeTime = uniq.get(i).time();
+        break;
+      }
+    }
+    if (noticeTime.isEmpty() && !uniq.isEmpty()) {
+      noticeTime = uniq.get(0).time();
+    }
+
+    List<ExternalHubModels.EventView> out =
+        new ArrayList<>(Math.min(maxEvents, keptCount + (needNotice ? 1 : 0)));
+    for (int i = 0; i < uniq.size(); i++) {
+      if (keep[i]) {
+        out.add(uniq.get(i));
+      }
+    }
+    if (needNotice) {
+      String title =
+          scanCapped
+              ? (omittedTotal > 0
+                  ? "事件列表已按上限裁剪且目录达扫描上限：有记录未显示，本页用量可能不全"
+                  : "事件目录达到安全扫描上限：有记录未显示，本页用量可能不全")
+              : (omittedEssential == 0
+                  ? "事件列表已按上限裁剪：保留全部必要事件，省略 " + omittedOrdinary + " 条较早普通步骤"
+                  : "事件列表已按上限裁剪：有记录未显示，本页用量可能不全");
+      String body =
+          "已扫描到 "
+              + uniq.size()
+              + " 条去重事件，当前上限 sayhi.hub.max-events="
+              + maxEvents
+              + (scanCapped ? "（目录已达安全扫描上限，未加载记录不一定是较早记录；有记录未显示，本页用量可能不全）" : "")
+              + "；优先保留真实终态、复核、调度、计量、对话等必要事件"
+              + (omittedOrdinary > 0 ? "，省略较早的 " + omittedOrdinary + " 条普通步骤" : "")
+              + (omittedEssential > 0 ? "及 " + omittedEssential + " 条必要事件（有记录未显示，本页用量可能不全）" : "")
+              + "。如需翻阅完整动作，请调大 sayhi.hub.max-events。";
+      ExternalHubModels.EventView notice =
+          new ExternalHubModels.EventView(
+              "hub-events-limit-" + rid,
+              noticeTime,
+              "Hub",
+              "",
+              "",
+              "meta",
+              title,
+              body,
+              "",
+              new ExternalHubModels.TokenView(false, 0, 0, 0, 0, 0, false, "列表超限提示无模型计量"),
+              "",
+              false,
+              "hub",
+              "hub-limit",
+              "",
+              "");
+      int insertAt = 0;
+      if (!out.isEmpty()) {
+        int pos = out.size() - 1;
+        for (int i = 0; i < out.size(); i++) {
+          if (out.get(i).time().compareTo(noticeTime) > 0) {
+            pos = i;
+            break;
+          }
+        }
+        insertAt = Math.min(pos, out.size() - 1);
+      }
+      out.add(insertAt, notice);
+    }
+    return out;
+  }
+
+  private static boolean isCoreEssentialEvent(ExternalHubModels.EventView e) {
+    String type = e.type();
+    return terminalEvent(e)
+        || isStartEvent(e)
+        || isCodexMeter(e)
+        || "terminal".equals(type)
+        || "review".equals(type)
+        || "meta".equals(type)
+        || "handoff".equals(type)
+        || "usage".equals(type)
+        || "hub-autonomy".equals(e.source())
+        || (e.tokens() != null && e.tokens().known())
+        || (e.reasonCode() != null && !e.reasonCode().isBlank());
+  }
+
+  private static boolean isSecondaryEssentialEvent(ExternalHubModels.EventView e) {
+    String type = e.type();
+    return "message".equals(type) || "file".equals(type);
+  }
+
+  private static int markTail(List<Integer> indices, boolean[] keep, int limit) {
+    if (limit <= 0 || indices.isEmpty()) {
+      return 0;
+    }
+    int take = Math.min(limit, indices.size());
+    for (int i = indices.size() - take; i < indices.size(); i++) {
+      keep[indices.get(i)] = true;
+    }
+    return take;
+  }
+
+  private static int countKept(List<Integer> indices, boolean[] keep) {
+    int n = 0;
+    for (int idx : indices) {
+      if (keep[idx]) {
+        n += 1;
+      }
+    }
+    return n;
   }
 
 
@@ -1522,9 +1707,191 @@ public class ExternalHubService {
               text(s, "terminal"),
               text(s, "reason"),
               tk,
-              source));
+              source,
+              text(s, "reasonCode")));
     }
     return out;
+  }
+
+  private record AutonomyState(ExternalHubModels.AutonomyView view, String lastPatchSha256) {}
+
+  private ExternalHubModels.AutonomyView autonomy(String pid, String rid) {
+    return autonomyState(pid, rid).view();
+  }
+
+  private AutonomyState autonomyState(String pid, String rid) {
+    try {
+      JsonNode n = readJson(safeResolve("autonomy", "state", pid, rid + ".json"));
+      if (!pid.equals(text(n, "projectId")) || !rid.equals(text(n, "runId"))) {
+        throw new ResponseStatusException(HttpStatus.FORBIDDEN, "调度状态不属于该运行");
+      }
+      return new AutonomyState(
+          new ExternalHubModels.AutonomyView(
+              true,
+              text(n, "status"),
+              text(n, "waitingOn"),
+              text(n, "currentStage"),
+              text(n.path("launch"), "action"),
+              text(n, "reasonCode"),
+              text(n, "route"),
+              text(n, "pauseReason"),
+              text(n, "updatedAt")),
+          text(n, "lastPatchSha256"));
+    } catch (ResponseStatusException e) {
+      return new AutonomyState(
+          new ExternalHubModels.AutonomyView(false, "", "", "", "", "", "", "", ""), "");
+    }
+  }
+
+  private static ExternalHubModels.AutonomyView viewOf(
+      ExternalHubModels.AutonomyView base,
+      String status,
+      String waitingOn,
+      String stage,
+      String reasonCode,
+      String detail) {
+    return new ExternalHubModels.AutonomyView(
+        true, status, waitingOn, stage, "", reasonCode, base.route(), detail, base.updatedAt());
+  }
+
+  private static boolean isOldPatchReviewPause(String reasonCode) {
+    return "CHANGES_REQUESTED".equals(reasonCode)
+        || "PATCH_INVALID".equals(reasonCode)
+        || "RECEIPT_MISSING".equals(reasonCode)
+        || "RECEIPT_STALE".equals(reasonCode)
+        || "RECEIPT_INVALID".equals(reasonCode);
+  }
+
+  private static boolean hasPatchProblem(ExternalHubModels.Gate gate) {
+    if (gate == null || gate.problems() == null) {
+      return false;
+    }
+    for (String p : gate.problems()) {
+      if (p != null && (p.startsWith("补丁") || p.contains("补丁产物") || p.contains("缺少补丁"))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static String shortSha(String sha) {
+    return sha.length() <= 12 ? sha : sha.substring(0, 12);
+  }
+
+  private static ExternalHubModels.AutonomyView reconcileAutonomyView(
+      AutonomyState state,
+      JsonNode m,
+      Bundle bundle,
+      List<ExternalHubModels.StageView> stages,
+      String currentStage) {
+    ExternalHubModels.AutonomyView autonomy = state.view();
+    if (!autonomy.present()) {
+      return autonomy;
+    }
+    String status = autonomy.status();
+    if (!"awaiting_user".equals(status) && !"paused".equals(status)) {
+      return autonomy;
+    }
+    String runningStage = "";
+    boolean hasInterrupted = false;
+    for (ExternalHubModels.StageView sv : stages) {
+      if ("running".equalsIgnoreCase(sv.status())) {
+        runningStage = sv.stage();
+      } else if ("interrupted".equalsIgnoreCase(sv.status())) {
+        hasInterrupted = true;
+      }
+    }
+    JsonNode manifestStages = m.path("stages");
+    for (String stageName : STAGES) {
+      String st = text(manifestStages.path(stageName), "status");
+      if ("running".equalsIgnoreCase(st) && runningStage.isBlank()) {
+        runningStage = stageName;
+      } else if ("interrupted".equalsIgnoreCase(st)) {
+        hasInterrupted = true;
+      }
+    }
+    boolean liveRunning = !text(m, "activeAttemptId").isBlank() || !runningStage.isBlank();
+    boolean hasUnresolved = liveRunning || hasInterrupted;
+    String activeStage =
+        !runningStage.isBlank()
+            ? runningStage
+            : STAGES.contains(text(m, "currentStage")) ? text(m, "currentStage") : currentStage;
+    boolean gatePassReady =
+        !hasUnresolved
+            && bundle.gate().ready()
+            && !bundle.gate().blocked()
+            && (bundle.gate().problems() == null || bundle.gate().problems().isEmpty())
+            && currentReviewPassed(bundle);
+    ArtifactRef latestPatch = latest(m, "patch");
+    String verifiedPatchSha = bundle.gate().patchSha256();
+    String lastPatchSha = state.lastPatchSha256();
+    boolean validNewPatch =
+        !lastPatchSha.isBlank()
+            && !verifiedPatchSha.isBlank()
+            && latestPatch != null
+            && verifiedPatchSha.equals(latestPatch.sha256())
+            && !hasPatchProblem(bundle.gate())
+            && !lastPatchSha.equals(verifiedPatchSha);
+    JsonNode reviewStage = manifestStages.path("review");
+    boolean reviewPending =
+        !hasUnresolved
+            && "in_progress".equalsIgnoreCase(text(m, "state"))
+            && "pending".equalsIgnoreCase(text(reviewStage, "status"))
+            && text(reviewStage, "attemptId").isBlank()
+            && !currentReview(bundle);
+
+    if ("awaiting_user".equals(status)) {
+      if (gatePassReady) {
+        return autonomy;
+      }
+      if (liveRunning) {
+        return viewOf(
+            autonomy, "stale", "", activeStage, "LIVE_RUNNING", "本机已有进行中的阶段尝试，原待审批调度状态已过时；未自动触发自主调度");
+      }
+      if (reviewPending) {
+        String detailText =
+            validNewPatch
+                ? "本机已登记新补丁（摘要 " + shortSha(verifiedPatchSha) + "），复核待开始；原待审批调度状态已过时，未自动触发自主调度"
+                : "当前补丁复核待开始，原待审批调度状态已过时；未自动触发自主调度";
+        return viewOf(autonomy, "stale", "", "review", "NEW_PATCH_PENDING", detailText);
+      }
+      return viewOf(
+          autonomy, "stale", "", currentStage, "GATE_NOT_READY", "当前审批闸门未就绪，原待审批调度状态已过时；请以当前补丁与复核状态为准");
+    }
+
+    if (!autonomy.action().isEmpty()
+        || !isOldPatchReviewPause(autonomy.reasonCode())
+        || !validNewPatch) {
+      return autonomy;
+    }
+    if (liveRunning) {
+      return viewOf(
+          autonomy,
+          "stale",
+          "",
+          activeStage,
+          "LIVE_RUNNING",
+          "本机正在执行新补丁（摘要 " + shortSha(verifiedPatchSha) + "）阶段尝试，原旧补丁暂停状态已过时；未自动触发自主调度");
+    }
+    if (gatePassReady) {
+      return viewOf(
+          autonomy,
+          "awaiting_user",
+          "user",
+          "review",
+          "WAITING_APPROVAL",
+          "新补丁（摘要 " + shortSha(verifiedPatchSha) + "）已通过独立复核与审批闸门校验，等待人工审批；原旧补丁暂停状态已过时");
+    }
+    if (reviewPending) {
+      return viewOf(
+          autonomy,
+          "stale",
+          "",
+          "review",
+          "NEW_PATCH_PENDING",
+          "本机已登记新补丁（摘要 " + shortSha(verifiedPatchSha) + "），复核待开始；原旧补丁暂停状态已过时，未自动触发自主调度");
+    }
+    return autonomy;
   }
 
   public ExternalHubModels.RunDetail detail(String pid, String rid, String after) {
@@ -1547,11 +1914,42 @@ public class ExternalHubService {
               text(a, "createdAt")));
     }
 
-    List<ExternalHubModels.EventView> all = events(runDir, pid, rid);
+    eventsTruncated.set(Boolean.FALSE);
+    List<ExternalHubModels.EventView> all;
+    boolean incompleteRecords;
+    try {
+      all = events(runDir, pid, rid);
+      incompleteRecords = Boolean.TRUE.equals(eventsTruncated.get());
+    } finally {
+      eventsTruncated.remove();
+    }
     List<ExternalHubModels.EventView> finals = finalEvents(all);
     List<ExternalHubModels.EventView> meters = codexMeters(all);
     boolean codexCaptured = !meters.isEmpty();
     ExternalHubModels.UsageView usage = usageOf(finals, meters, codexCaptured);
+    if (incompleteRecords) {
+      ExternalHubModels.TokenView total = usage.total();
+      String warn = "有记录未显示，本页用量可能不全";
+      String note =
+          total.note() == null || total.note().isBlank()
+              ? warn
+              : total.note().contains(warn) ? total.note() : total.note() + "；" + warn;
+      usage =
+          new ExternalHubModels.UsageView(
+              new ExternalHubModels.TokenView(
+                  total.known(),
+                  total.total(),
+                  total.input(),
+                  total.output(),
+                  total.cacheRead(),
+                  total.cacheCreation(),
+                  total.cacheIncluded(),
+                  note),
+              usage.rows(),
+              usage.terminals(),
+              usage.agents(),
+              usage.codexCaptured());
+    }
     Bundle bundle = review(runDir, m, all);
     boolean reviewPassed = currentReviewPassed(bundle);
     boolean reviewChanges = currentReviewChanges(bundle);
@@ -1610,6 +2008,30 @@ public class ExternalHubService {
             : all.get(all.size() - 1).time() + "|" + all.get(all.size() - 1).eventId();
 
     // 始终返回完整事件列表：晚到且时间早于游标的事件不会被漏掉，前端按 eventId 去重。
+    AutonomyState autonomyState = autonomyState(pid, rid);
+    ExternalHubModels.AutonomyView autonomy = autonomyState.view();
+    String waitingOn;
+    if (!decidedState.isEmpty()) {
+      waitingOn = "";
+      if (autonomy.present()) {
+        String autonomyDetail =
+            "USER_DECIDED".equals(autonomy.reasonCode()) && !autonomy.detail().isBlank()
+                ? autonomy.detail()
+                : "当前补丁与复核已有用户最终决定（" + decidedState + "），自主调度不再执行";
+        autonomy =
+            viewOf(autonomy, decidedState, "", autonomy.currentStage(), "USER_DECIDED", autonomyDetail);
+      }
+    } else if (autonomy.present()) {
+      autonomy = reconcileAutonomyView(autonomyState, m, bundle, stages, currentStage);
+      waitingOn =
+          !autonomy.waitingOn().isBlank()
+              ? autonomy.waitingOn()
+              : "stale".equals(autonomy.status())
+                  ? ""
+                  : bundle.gate().ready() || "awaiting-approval".equals(state) ? "user" : "";
+    } else {
+      waitingOn = bundle.gate().ready() || "awaiting-approval".equals(state) ? "user" : "";
+    }
     return new ExternalHubModels.RunDetail(
         project,
         summary(pid, rid, m, state, currentStage),
@@ -1624,7 +2046,9 @@ public class ExternalHubService {
         cursor,
         "/external.html?project=" + pid + "&run=" + rid,
         all.size(),
-        usage);
+        usage,
+        autonomy,
+        waitingOn);
   }
 
   // ---------- 同项目单层主/子任务只读汇总 ----------
@@ -1639,7 +2063,7 @@ public class ExternalHubService {
       int dedupedCount) {}
 
   private static ExternalHubModels.AggregateRun aggregateRun(ExternalHubModels.RunDetail d) {
-    return new ExternalHubModels.AggregateRun(d.run(), d.gate(), d.url(), d.eventsTotal());
+    return new ExternalHubModels.AggregateRun(d.run(), d.gate(), d.url() + "#approval", d.eventsTotal());
   }
 
   private static String aggregateFinalKey(OwnedEvent owned) {

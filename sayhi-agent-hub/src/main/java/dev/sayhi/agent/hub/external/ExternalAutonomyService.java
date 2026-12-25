@@ -1,0 +1,1571 @@
+package dev.sayhi.agent.hub.external;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import jakarta.annotation.PreDestroy;
+import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.time.DateTimeException;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Service;
+import org.springframework.web.server.ResponseStatusException;
+
+/**
+ * 仅由本机 CLI autonomy submit 触发的固定状态机。没有 Web 提交接口，不接受需求中的程序、参数或 cwd。
+ * 每次启动先落 launch 意图；重启只核对原 PID/启动时刻和 CLI 真实清单，绝不盲目重发。
+ */
+@Service
+public class ExternalAutonomyService {
+  private static final Pattern ID = Pattern.compile("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$");
+  private static final Pattern UUID_RE =
+      Pattern.compile("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$");
+  private static final String QUOTA_5H = "QUOTA_5H";
+  private static final String DEVELOP_FALLBACK_MODEL = "gemini-4-neon-high";
+  private static final String REVIEW_FALLBACK_MODEL = "claude-opus-5-5-high";
+  private static final Duration MAX_QUOTA_5H_WINDOW = Duration.ofHours(5).plusMinutes(5);
+  private static final Pattern QUOTA_5H_BODY =
+      Pattern.compile(
+          "^API Error: Request rejected \\(429\\) · You have exceeded the 5-hour usage quota\\. It will reset at "
+              + "((\\d{4}-\\d{2}-\\d{2})[ T](\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,9})?)"
+              + "(?: ?(Z|[+-]\\d{2}:?\\d{2}))(?: [A-Za-z0-9_+.-]{1,16})?)"
+              + "\\.(?: [^\\r\\n]*)?$");
+
+  private final ObjectMapper mapper;
+  private final ExternalHubService hubService;
+  private final boolean enabled;
+  private final Path root;
+  private final String allowedProject;
+  private final String nodeBin;
+  private final String cliBin;
+  private final String gitBin;
+  private final String claudeBin;
+  private final String agyBin;
+  private final String designModel;
+  private final String developModel;
+  private final String reviewModel;
+  private final long timeoutMs;
+  private final boolean splitReview;
+  private final Map<String, Context> contexts = new HashMap<>();
+
+  public ExternalAutonomyService(
+      ObjectMapper mapper,
+      ExternalHubService hubService,
+      @Value("${sayhi.hub.mode:off}") String mode,
+      @Value("${SAYHI_EXTERNAL_DIR:}") String dir,
+      @Value("${sayhi.hub.autonomy.enabled:false}") boolean enabled,
+      @Value("${sayhi.hub.autonomy.project-id:}") String allowedProject,
+      @Value("${sayhi.hub.autonomy.node-bin:}") String nodeBin,
+      @Value("${sayhi.hub.autonomy.cli:}") String cliBin,
+      @Value("${sayhi.hub.autonomy.git-bin:}") String gitBin,
+      @Value("${sayhi.hub.autonomy.claude-bin:}") String claudeBin,
+      @Value("${sayhi.hub.autonomy.agy-bin:}") String agyBin,
+      @Value("${sayhi.hub.autonomy.design-model:gemini-4-neon-high}") String designModel,
+      @Value("${sayhi.hub.autonomy.develop-model:kimi-k3-1-pro-261024}") String developModel,
+      @Value("${sayhi.hub.autonomy.review-model:glm-5-4-261123}") String reviewModel,
+      @Value("${sayhi.hub.autonomy.timeout-ms:7200000}") long timeoutMs,
+      @Value("${sayhi.hub.autonomy.split-review:false}") boolean splitReview) {
+    this.mapper = mapper;
+    this.hubService = hubService;
+    this.allowedProject = allowedProject == null ? "" : allowedProject.trim();
+    this.nodeBin = clean(nodeBin);
+    this.cliBin = clean(cliBin);
+    this.gitBin = clean(gitBin);
+    this.claudeBin = clean(claudeBin);
+    this.agyBin = clean(agyBin);
+    this.designModel = clean(designModel);
+    this.developModel = clean(developModel);
+    this.reviewModel = clean(reviewModel);
+    this.timeoutMs = timeoutMs;
+    this.splitReview = splitReview;
+    Path resolved = null;
+    if ("standalone".equalsIgnoreCase(clean(mode)) && !clean(dir).isEmpty()) {
+      try {
+        resolved = Paths.get(clean(dir)).toRealPath();
+      } catch (IOException ignored) {
+        resolved = null;
+      }
+    }
+    this.root = resolved;
+    this.enabled = enabled && resolved != null;
+  }
+
+  private static String clean(String value) {
+    return value == null ? "" : value.trim();
+  }
+
+  private String configurationProblem() {
+    if (!enabled || !hubService.isEnabled()) return "自主调度未明确启用或 standalone 数据目录不可用";
+    if (!ID.matcher(allowedProject).matches()) return "未配置唯一的 sayhi.hub.autonomy.project-id";
+    if (!program(nodeBin) || !program(cliBin) || !program(gitBin) || !program(claudeBin) || !program(agyBin)) {
+      return "node、CLI、git、claude、agy 都必须配置为可读的绝对普通文件";
+    }
+    if (!"gemini-4-neon-high".equals(designModel)
+        || !"kimi-k3-1-pro-261024".equals(developModel)
+        || !"glm-5-4-261123".equals(reviewModel)) {
+      return "自主调度模型与固定渠道不一致";
+    }
+    if (timeoutMs < 0) return "timeout-ms 不能为负数";
+    return "";
+  }
+
+  private static boolean program(String value) {
+    if (value.isEmpty() || !Paths.get(value).isAbsolute()) return false;
+    Path p = Paths.get(value);
+    return Files.isRegularFile(p) && Files.isReadable(p);
+  }
+
+  private Path requestRoot() {
+    return root.resolve("autonomy").resolve("requests");
+  }
+
+  private Path stateFile(String projectId, String runId) {
+    return root.resolve("autonomy").resolve("state").resolve(projectId).resolve(runId + ".json");
+  }
+
+  private Path manifestFile(String projectId, String runId) {
+    return root.resolve("projects").resolve(projectId).resolve("runs").resolve(runId).resolve("manifest.json");
+  }
+
+  private JsonNode readJson(Path file, long maxBytes) throws IOException {
+    if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) > maxBytes) {
+      throw new IOException("unsafe or missing json");
+    }
+    return mapper.readTree(Files.readString(file, StandardCharsets.UTF_8));
+  }
+
+  private void writeJsonAtomic(Path file, JsonNode value) throws IOException {
+    Files.createDirectories(file.getParent());
+    Path tmp = file.resolveSibling(file.getFileName() + ".tmp-" + UUID.randomUUID());
+    Files.writeString(
+        tmp,
+        mapper.writeValueAsString(value) + "\n",
+        StandardCharsets.UTF_8,
+        StandardOpenOption.CREATE_NEW,
+        StandardOpenOption.WRITE);
+    try {
+      Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+    } finally {
+      Files.deleteIfExists(tmp);
+    }
+  }
+
+  @Scheduled(fixedDelayString = "${sayhi.hub.autonomy.poll-ms:2000}", initialDelay = 1000)
+  public synchronized void tick() {
+    if (!enabled || !Files.isDirectory(requestRoot(), LinkOption.NOFOLLOW_LINKS)) return;
+    List<Path> requests = new ArrayList<>();
+    try (DirectoryStream<Path> projects = Files.newDirectoryStream(requestRoot())) {
+      for (Path project : projects) {
+        if (!Files.isDirectory(project, LinkOption.NOFOLLOW_LINKS)
+            || !ID.matcher(project.getFileName().toString()).matches()) continue;
+        try (DirectoryStream<Path> files = Files.newDirectoryStream(project, "*.json")) {
+          for (Path file : files) requests.add(file);
+        }
+      }
+    } catch (IOException ignored) {
+      return; // 下一轮重试读取目录；不发起任何模型。
+    }
+    requests.sort(Comparator.comparing(Path::toString));
+    for (Path request : requests) {
+      try {
+        processRequest(request);
+      } catch (Exception ignored) {
+        // 单个坏请求或 I/O 异常不得影响其它项目；已有 launch 记录会在下轮继续核实。
+      }
+    }
+  }
+
+  private void processRequest(Path file) throws IOException {
+    JsonNode request = readJson(file, 16384);
+    String projectId = request.path("projectId").asText("");
+    String runId = request.path("runId").asText("");
+    String requestCreatedAt = request.path("createdAt").asText("");
+    if (!ID.matcher(projectId).matches()
+        || !UUID_RE.matcher(runId).matches()
+        || !projectId.equals(file.getParent().getFileName().toString())
+        || !(runId + ".json").equals(file.getFileName().toString())
+        || requestCreatedAt.isBlank()) return;
+    if (!ID.matcher(allowedProject).matches() || !allowedProject.equals(projectId)) return; // 非受信项目永不执行。
+
+    String key = projectId + "/" + runId;
+    Context context = contexts.get(key);
+    if (context == null) {
+      context = lockContext(projectId, runId);
+      if (context == null) return;
+      contexts.put(key, context);
+    }
+    ObjectNode state = context.state;
+    boolean requestConfirmRetry = request.path("confirmRetry").asBoolean(false);
+    if (state == null) {
+      if (requestConfirmRetry) {
+        release(key, context);
+        return;
+      }
+      state = initialState(projectId, runId);
+      context.state = state;
+      state.put("lastRequestCreatedAt", requestCreatedAt);
+      saveState(context);
+      event(projectId, runId, "design", "meta", "本机自主调度已接单", "等待 Hub 核实已完成阶段并交接；不会由页面或普通 run create 触发。", "");
+    }
+
+    String status = state.path("status").asText("queued");
+    boolean freshRequest = !requestCreatedAt.equals(state.path("lastRequestCreatedAt").asText(""));
+    if ("awaiting_user".equals(status)) {
+      if (!freshRequest || requestConfirmRetry || !resumeForNewPatchIfEligible(context, requestCreatedAt, true)) {
+        if (freshRequest && requestConfirmRetry) {
+          state.put("lastRequestCreatedAt", requestCreatedAt);
+          saveState(context);
+        }
+        release(key, context);
+        return;
+      }
+    } else if ("paused".equals(status)) {
+      ensurePauseMetadata(context);
+      if (!freshRequest) {
+        release(key, context);
+        return;
+      }
+      if (requestConfirmRetry) {
+        if (!isValidPauseConfirmation(state, request, requestCreatedAt)
+            || isMarkedSplitChangesBlocked(context)) {
+          state.put("lastRequestCreatedAt", requestCreatedAt);
+          saveState(context);
+          release(key, context);
+          return;
+        }
+        String confirmedPauseId = state.path("pauseId").asText("");
+        state.put("lastRequestCreatedAt", requestCreatedAt);
+        JsonNode oldLaunch = state.path("launch");
+        if (!oldLaunch.path("action").asText("").isEmpty()) {
+          if (!oldLaunch.path("exited").asBoolean(false)) {
+            if (context.process != null && context.process.isAlive()) {
+              pause(context, oldLaunch.path("stage").asText("design"), "旧调用仍存活，拒绝恢复重发", "PROCESS_ALIVE");
+              return;
+            }
+            long oldPid = oldLaunch.path("pid").asLong(0);
+            String expectedStart = oldLaunch.path("processStartedAt").asText("");
+            if (oldPid <= 0 || expectedStart.isBlank()) {
+              pause(context, oldLaunch.path("stage").asText("design"),
+                  "旧发起记录缺少进程身份；即使显式重试也不能排除孤儿调用，请先人工核查", "LAUNCH_UNKNOWN");
+              return;
+            }
+            Optional<ProcessHandle> oldProcess = ProcessHandle.of(oldPid);
+            if (oldProcess.isPresent() && oldProcess.get().isAlive()) {
+              String actualStart = oldProcess.get().info().startInstant().map(Instant::toString).orElse("");
+              if (expectedStart.equals(actualStart)) {
+                pause(context, oldLaunch.path("stage").asText("design"), "旧调用仍存活，拒绝恢复重发", "PROCESS_ALIVE");
+                return;
+              }
+            }
+          }
+          state.putObject("launch");
+        }
+        state.put("lastConsumedPauseId", confirmedPauseId);
+        state.remove("pauseId");
+        state.remove("pausedAt");
+        state.put("status", "queued");
+        state.put("waitingOn", "hub");
+        state.put("reasonCode", "");
+        state.put("confirmRetry", true);
+        state.put("retryStage", state.path("currentStage").asText("design"));
+        state.remove("pauseReason");
+        saveState(context);
+        event(projectId, runId, state.path("currentStage").asText("design"), "meta", "本机已显式确认恢复",
+            "只接续首个未完成阶段；已确认 done 与既有真实用量保持不变。", "");
+      } else if (syncReviewedNewPatchIfEligible(context, requestCreatedAt)) {
+        release(key, context);
+        return;
+      } else if (!resumeForNewPatchIfEligible(context, requestCreatedAt, false)) {
+        release(key, context);
+        return;
+      }
+    } else if (freshRequest && requestConfirmRetry) {
+      // queued / launching / running 期间到达的 confirmRetry=true 立即丢弃，绝不遗留到后续任一暂停后生效。
+      state.put("lastRequestCreatedAt", requestCreatedAt);
+      saveState(context);
+    }
+
+    String problem = configurationProblem();
+    if (!problem.isEmpty()) {
+      pause(context, state.path("currentStage").asText("design"), problem, "CONFIGURATION");
+      return;
+    }
+    advance(context);
+  }
+
+  private ObjectNode initialState(String projectId, String runId) {
+    ObjectNode state = mapper.createObjectNode();
+    state.put("version", 1);
+    state.put("projectId", projectId);
+    state.put("runId", runId);
+    state.put("status", "queued");
+    state.put("waitingOn", "hub");
+    state.put("currentStage", "design");
+    state.put("route", "design=agy/gemini-4-neon-high;develop=claude/kimi-k3-1-pro-261024;review=claude/glm-5-4-261123");
+    state.put("reasonCode", "");
+    state.put("confirmRetry", false);
+    state.putObject("launch");
+    state.putObject("routes");
+    state.putObject("fallbacks");
+    state.put("updatedAt", Instant.now().toString());
+    return state;
+  }
+
+  private Context lockContext(String projectId, String runId) {
+    try {
+      Path lockPath = root.resolve("autonomy").resolve("locks").resolve(projectId + "-" + runId + ".lock");
+      Files.createDirectories(lockPath.getParent());
+      FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+      try {
+        FileLock lock = channel.tryLock();
+        if (lock == null) {
+          channel.close();
+          return null;
+        }
+        ObjectNode state = null;
+        Path statePath = stateFile(projectId, runId);
+        if (Files.exists(statePath, LinkOption.NOFOLLOW_LINKS)) {
+          JsonNode loaded = readJson(statePath, 131072);
+          if (loaded instanceof ObjectNode object
+              && projectId.equals(object.path("projectId").asText())
+              && runId.equals(object.path("runId").asText())) {
+            state = object;
+          } else {
+            throw new IOException("corrupt autonomy state"); // 损坏状态绝不重建后重发。
+          }
+        }
+        return new Context(projectId, runId, channel, lock, state);
+      } catch (OverlappingFileLockException e) {
+        channel.close();
+        return null;
+      } catch (Exception e) {
+        channel.close();
+        return null;
+      }
+    } catch (IOException e) {
+      return null;
+    }
+  }
+
+  private void saveState(Context context) throws IOException {
+    context.state.put("updatedAt", Instant.now().toString());
+    writeJsonAtomic(stateFile(context.projectId, context.runId), context.state);
+  }
+
+  private void release(String key, Context context) {
+    contexts.remove(key);
+    try {
+      context.lock.release();
+    } catch (IOException ignored) {
+    }
+    try {
+      context.channel.close();
+    } catch (IOException ignored) {
+    }
+  }
+
+  private void advance(Context context) throws IOException {
+    ObjectNode state = context.state;
+    if (!state.path("launch").path("action").asText("").isEmpty()) {
+      reconcileLaunch(context);
+      return;
+    }
+    JsonNode manifest;
+    try {
+      manifest = readJson(manifestFile(context.projectId, context.runId), 2 * 1024 * 1024);
+    } catch (IOException e) {
+      pause(context, "design", "原工单清单不可读，未发起模型", "MANIFEST_UNKNOWN");
+      return;
+    }
+    if (!context.projectId.equals(manifest.path("projectId").asText(""))
+        || !context.runId.equals(manifest.path("runId").asText(""))) {
+      pause(context, "design", "原工单清单归属不匹配，未发起模型", "MANIFEST_UNKNOWN");
+      return;
+    }
+    if (!manifest.path("activeAttemptId").asText("").isEmpty()) {
+      pause(context, manifest.path("currentStage").asText("design"), "存在非本调度器核实的进行中尝试，先人工检查", "ATTEMPT_UNKNOWN");
+      return;
+    }
+    String manifestState = manifest.path("state").asText("");
+    if ("approved".equals(manifestState) || "rejected".equals(manifestState)) {
+      pause(context, "review", "原工单已有用户最终决定（" + manifestState + "），自主调度不再执行", "USER_DECIDED");
+      return;
+    }
+
+    JsonNode design = manifest.path("stages").path("design");
+    JsonNode develop = manifest.path("stages").path("develop");
+    JsonNode review = manifest.path("stages").path("review");
+    boolean designDone = "done".equals(design.path("status").asText());
+    boolean developDone = "done".equals(develop.path("status").asText());
+    JsonNode latestPatch = latestArtifact(manifest, "patch");
+    boolean patchPresent = latestPatch != null;
+    String manifestPatchSha = latestPatch == null ? "" : latestPatch.path("sha256").asText("");
+    boolean reviewDone = "done".equals(review.path("status").asText());
+    JsonNode latestReceipt = latestArtifact(manifest, "receipt");
+    boolean receiptPresent = latestReceipt != null;
+
+    if (patchPresent || receiptPresent || reviewDone
+        || "awaiting_user".equals(manifestState) || "changes_requested".equals(manifestState)) {
+      ExternalHubModels.RunDetail detail;
+      try {
+        detail = hubService.detail(context.projectId, context.runId, null);
+      } catch (ResponseStatusException e) {
+        pause(context, "review", "工作台详情与审批闸门核验失败，未发起复核或进入待批", "GATE_UNKNOWN");
+        return;
+      }
+      ExternalHubModels.Gate gate = detail.gate();
+      ExternalHubModels.ReviewView reviewView = detail.review();
+      String decidedState = validDecisionState(detail.decisions());
+      if (!decidedState.isEmpty()) {
+        if (!gate.patchSha256().isBlank()) state.put("lastPatchSha256", gate.patchSha256());
+        pause(context, "review", "原工单对当前补丁与复核已有用户最终决定（" + decidedState + "），自主调度不再执行", "USER_DECIDED");
+        return;
+      }
+      if (!patchPresent) {
+        if ("changes_requested".equals(manifestState)) {
+          pause(context, "review", "独立复核结论为 CHANGES_REQUESTED，请打开原工单查看复核意见并决定后续修改，未进入人工审批", "CHANGES_REQUESTED");
+          return;
+        }
+        if ("awaiting_user".equals(manifestState) || reviewDone) {
+          pause(context, "review", "清单声称已完成复核或待审批，但缺少有效补丁产物，请打开原工单人工核查" + problemSuffix(gate), "PATCH_MISSING");
+          return;
+        }
+      } else {
+        String verifiedPatchSha = gate.patchSha256();
+        if (verifiedPatchSha.isBlank()
+            || (!manifestPatchSha.isBlank() && !manifestPatchSha.equals(verifiedPatchSha))
+            || hasPatchProblem(gate)) {
+          if (!manifestPatchSha.isBlank()) state.put("lastPatchSha256", manifestPatchSha);
+          pause(context, "review", "当前补丁产物缺失、不可读或摘要校验未通过，未发起复核或进入待批" + problemSuffix(gate), "PATCH_INVALID");
+          return;
+        }
+        state.put("lastPatchSha256", verifiedPatchSha);
+        boolean reviewMatchesPatch = reviewView.present()
+            && verifiedPatchSha.equals(reviewView.patchSha256())
+            && !gate.reviewSha256().isBlank();
+        boolean currentReceiptBroken = receiptPresent
+            && !reviewView.present()
+            && isAtOrAfter(latestReceipt.path("createdAt").asText(""), latestPatch.path("createdAt").asText(""));
+
+        if ("changes_requested".equals(manifestState)
+            || (reviewMatchesPatch && "CHANGES_REQUESTED".equals(reviewView.verdict()))) {
+          pause(context, "review", "独立复核结论为 CHANGES_REQUESTED，请打开原工单查看复核意见并决定后续修改，未进入人工审批", "CHANGES_REQUESTED");
+          return;
+        }
+        if (reviewMatchesPatch && isGatePassReady(gate, reviewView, verifiedPatchSha)) {
+          awaitUser(context, "review", "独立复核结论为 PASS，完整补丁与回执均已通过工作台审批闸门校验，等待你在原工单审批；不会代批或合并。");
+          return;
+        }
+        if ("awaiting_user".equals(manifestState) || reviewDone || reviewMatchesPatch || currentReceiptBroken) {
+          if (!receiptPresent || !reviewView.present()) {
+            pause(context, "review", "复核回执缺失或不可读，未通过审批闸门校验，请打开原工单人工核查" + problemSuffix(gate), "RECEIPT_MISSING");
+          } else if (!reviewMatchesPatch) {
+            pause(context, "review", "复核回执与当前补丁摘要不匹配（陈旧回执），未进入人工审批，请打开原工单人工核查" + problemSuffix(gate), "RECEIPT_STALE");
+          } else {
+            pause(context, "review", "当前补丁的复核回执未通过工作台审批闸门校验，未进入人工审批" + problemSuffix(gate), "RECEIPT_INVALID");
+          }
+          return;
+        }
+      }
+    }
+
+    // 已有完整补丁的工单不再启动设计/开发/采集，只启动缺的独立复核。
+    if (!patchPresent) {
+      if (!designDone) {
+        context.state.put("currentStage", "design");
+        if (!retryAllowed(context, design)) return;
+        start(context, new Action("design", "design", "agy", designModel, UUID.randomUUID().toString()), manifest);
+        return;
+      }
+      if (!hasArtifact(manifest, "design") && !developDone) {
+        pause(context, "develop", "设计阶段虽标 done，但缺少真实完整设计产物，拒绝无依据交接", "HANDOFF_MISSING");
+        return;
+      }
+      if (!developDone) {
+        context.state.put("currentStage", "develop");
+        if (!retryAllowed(context, develop)) return;
+        if (!Files.isRegularFile(worktreeFile(context), LinkOption.NOFOLLOW_LINKS)) {
+          start(context, new Action("prepare", "develop", "hub", "", ""), manifest);
+        } else {
+          boolean devFallback = "fallback".equals(state.path("routes").path("develop").asText(""));
+          start(context, new Action("develop", "develop", devFallback ? "agy" : "claude",
+              devFallback ? DEVELOP_FALLBACK_MODEL : developModel, UUID.randomUUID().toString()), manifest);
+        }
+        return;
+      }
+      if (!Files.isRegularFile(worktreeFile(context), LinkOption.NOFOLLOW_LINKS)) {
+        pause(context, "develop", "开发已完成但没有本调度器隔离副本，不能从原工程猜补丁", "PATCH_UNKNOWN");
+        return;
+      }
+      start(context, new Action("collect", "develop", "hub", "", ""), manifest);
+      return;
+    }
+
+    context.state.put("currentStage", "review");
+    boolean reviewRetryConfirmed = context.state.path("confirmRetry").asBoolean(false)
+        && "review".equals(context.state.path("retryStage").asText(""));
+    String currentPatchSha = !manifestPatchSha.isBlank()
+        ? manifestPatchSha
+        : context.state.path("lastPatchSha256").asText("");
+    boolean markedSplitChanges = isMarkedSplitChangesRequested(review, currentPatchSha)
+        || hasMarkedSplitChangesEvent(context, currentPatchSha);
+    if (markedSplitChanges
+        || ("failed".equals(review.path("status").asText(""))
+            && !reviewRetryConfirmed
+            && isSplitPartChangesRequested(review.path("reason").asText("")))) {
+      pause(context, "review",
+          "分片独立复核提前返回 CHANGES_REQUESTED 或含 BLOCK（" + review.path("reason").asText("")
+              + "），请打开原工单查看复核意见并决定后续修改，未进入人工审批",
+          "CHANGES_REQUESTED");
+      return;
+    }
+    if (!retryAllowed(context, review)) return;
+    boolean revFallback = resolveReviewFallback(context, manifest);
+    start(context, new Action("review", "review", revFallback ? "agy" : "claude",
+        revFallback ? REVIEW_FALLBACK_MODEL : reviewModel, UUID.randomUUID().toString()), manifest);
+  }
+
+  private void ensurePauseMetadata(Context context) throws IOException {
+    ObjectNode state = context.state;
+    String pauseId = state.path("pauseId").asText("");
+    Instant pausedAt = parseInstant(state.path("pausedAt").asText(""));
+    if (UUID_RE.matcher(pauseId).matches() && pausedAt != null) return;
+    state.put("pauseId", UUID.randomUUID().toString());
+    state.put("pausedAt", Instant.now().truncatedTo(ChronoUnit.MILLIS).toString());
+    state.put("confirmRetry", false);
+    state.remove("retryStage");
+    saveState(context);
+  }
+
+  private static boolean isValidPauseConfirmation(ObjectNode state, JsonNode request, String requestCreatedAt) {
+    String expectedPauseId = state.path("pauseId").asText("");
+    String requestPauseId = request.path("pauseId").asText("");
+    if (!UUID_RE.matcher(expectedPauseId).matches() || !expectedPauseId.equals(requestPauseId)) {
+      return false;
+    }
+    if (expectedPauseId.equals(state.path("lastConsumedPauseId").asText(""))) {
+      return false;
+    }
+    Instant pausedAt = parseInstant(state.path("pausedAt").asText(""));
+    Instant reqAt = parseInstant(requestCreatedAt);
+    return pausedAt != null && reqAt != null && reqAt.isAfter(pausedAt);
+  }
+
+  private static boolean isFreshStage(JsonNode stage) {
+    String name = stage.path("status").asText("pending");
+    return stage.path("attemptId").asText("").isEmpty() && ("pending".equals(name) || name.isEmpty());
+  }
+
+  private static boolean isUnresolvedStage(JsonNode stage) {
+    String name = stage.path("status").asText("");
+    return "running".equals(name) || "interrupted".equals(name);
+  }
+
+  private static boolean isUnknownCallPause(String code) {
+    return "LAUNCH_UNKNOWN".equals(code)
+        || "SPAWN_UNKNOWN".equals(code)
+        || "PROCESS_ALIVE".equals(code)
+        || "PROCESS_IDENTITY".equals(code)
+        || "RECEIPT_UNKNOWN".equals(code)
+        || "ATTEMPT_UNKNOWN".equals(code)
+        || "ATTEMPT_INTERRUPTED".equals(code)
+        || "ATTEMPT_MISMATCH".equals(code)
+        || "MANIFEST_UNKNOWN".equals(code)
+        || "GATE_UNKNOWN".equals(code)
+        || "USER_DECIDED".equals(code);
+  }
+
+  private boolean retryAllowed(Context context, JsonNode stage) throws IOException {
+    String name = stage.path("status").asText("pending");
+    if (isFreshStage(stage) || "done".equals(name)) return true;
+    String currentStage = context.state.path("currentStage").asText("design");
+    if (context.state.path("confirmRetry").asBoolean(false)
+        && currentStage.equals(context.state.path("retryStage").asText(""))) {
+      return true;
+    }
+    pause(context, currentStage,
+        "阶段已有失败、中断或未核实发起记录；请核查后用 CLI autonomy retry --confirm-retry", "RETRY_CONFIRMATION");
+    return false;
+  }
+
+  private Path worktreeFile(Context context) {
+    return root.resolve("projects").resolve(context.projectId).resolve("runs").resolve(context.runId)
+        .resolve("autonomy-worktree.json");
+  }
+
+  private static boolean hasArtifact(JsonNode manifest, String kind) {
+    return latestArtifact(manifest, kind) != null;
+  }
+
+  private static JsonNode latestArtifact(JsonNode manifest, String kind) {
+    JsonNode latest = null;
+    for (JsonNode artifact : manifest.path("artifacts")) {
+      if (kind.equals(artifact.path("kind").asText())) latest = artifact;
+    }
+    return latest;
+  }
+
+  private static String routeSummary(JsonNode state) {
+    boolean devFb = "fallback".equals(state.path("routes").path("develop").asText(""));
+    boolean revFb = "fallback".equals(state.path("routes").path("review").asText(""));
+    return "design=agy/gemini-4-neon-high;develop="
+        + (devFb ? "agy/" + DEVELOP_FALLBACK_MODEL : "claude/kimi-k3-1-pro-261024")
+        + ";review="
+        + (revFb ? "agy/" + REVIEW_FALLBACK_MODEL : "claude/glm-5-4-261123");
+  }
+
+  private boolean resumeForNewPatchIfEligible(Context context, String requestCreatedAt, boolean fromAwaitingUser)
+      throws IOException {
+    ObjectNode state = context.state;
+    if (!state.path("launch").path("action").asText("").isEmpty()) {
+      state.put("lastRequestCreatedAt", requestCreatedAt);
+      saveState(context);
+      return false;
+    }
+    if (!fromAwaitingUser && isUnknownCallPause(state.path("reasonCode").asText(""))) {
+      state.put("lastRequestCreatedAt", requestCreatedAt);
+      saveState(context);
+      return false;
+    }
+    JsonNode manifest;
+    try {
+      manifest = readJson(manifestFile(context.projectId, context.runId), 2 * 1024 * 1024);
+    } catch (IOException e) {
+      return false;
+    }
+    if (!context.projectId.equals(manifest.path("projectId").asText(""))
+        || !context.runId.equals(manifest.path("runId").asText(""))) {
+      return false;
+    }
+    String manifestState = manifest.path("state").asText("");
+    JsonNode stages = manifest.path("stages");
+    JsonNode review = stages.path("review");
+    JsonNode latestPatch = latestArtifact(manifest, "patch");
+    String newPatchSha = latestPatch == null ? "" : latestPatch.path("sha256").asText("");
+    boolean anyUnresolvedStage = isUnresolvedStage(stages.path("design"))
+        || isUnresolvedStage(stages.path("develop"))
+        || isUnresolvedStage(review);
+    boolean resetByNewPatch = manifest.path("activeAttemptId").asText("").isEmpty()
+        && !anyUnresolvedStage
+        && "in_progress".equals(manifestState)
+        && "pending".equals(review.path("status").asText(""))
+        && review.path("attemptId").asText("").isEmpty()
+        && !newPatchSha.isBlank();
+    if (!resetByNewPatch) {
+      state.put("lastRequestCreatedAt", requestCreatedAt);
+      saveState(context);
+      return false;
+    }
+
+    ExternalHubModels.RunDetail detail;
+    try {
+      detail = hubService.detail(context.projectId, context.runId, null);
+    } catch (ResponseStatusException e) {
+      return false;
+    }
+    if (!newPatchSha.equals(detail.gate().patchSha256())
+        || hasPatchProblem(detail.gate())
+        || !validDecisionState(detail.decisions()).isEmpty()
+        || (detail.review().present() && newPatchSha.equals(detail.review().patchSha256()))) {
+      state.put("lastRequestCreatedAt", requestCreatedAt);
+      saveState(context);
+      return false;
+    }
+
+    String previousPatchSha = state.path("lastPatchSha256").asText("");
+    if (previousPatchSha.isBlank() && detail.review().present()) {
+      previousPatchSha = detail.review().patchSha256();
+    }
+    if (previousPatchSha.isBlank()) {
+      JsonNode prevPatch = previousArtifact(manifest, "patch");
+      if (prevPatch != null) previousPatchSha = prevPatch.path("sha256").asText("");
+    }
+    boolean requireDifferentPrevious = fromAwaitingUser || "review".equals(state.path("currentStage").asText(""));
+    if ((requireDifferentPrevious && previousPatchSha.isBlank())
+        || (!previousPatchSha.isBlank() && previousPatchSha.equals(newPatchSha))) {
+      state.put("lastRequestCreatedAt", requestCreatedAt);
+      saveState(context);
+      return false;
+    }
+
+    state.put("lastRequestCreatedAt", requestCreatedAt);
+    state.put("status", "queued");
+    state.put("waitingOn", "hub");
+    state.put("currentStage", "review");
+    state.put("reasonCode", "");
+    state.put("confirmRetry", false);
+    state.remove("retryStage");
+    state.remove("pauseId");
+    state.remove("pausedAt");
+    state.remove("pauseReason");
+    saveState(context);
+    event(context.projectId, context.runId, "review", "meta", "本机已提交新补丁待复核",
+        "已核实本机按新补丁重置规则登记新补丁（摘要 " + shortSha(newPatchSha)
+            + "），仅接力新版本独立复核，不重跑已完成开发或旧补丁。", "");
+    return true;
+  }
+
+  private boolean syncReviewedNewPatchIfEligible(Context context, String requestCreatedAt) throws IOException {
+    ObjectNode state = context.state;
+    if (!"CHANGES_REQUESTED".equals(state.path("reasonCode").asText(""))) return false;
+    if (!state.path("launch").path("action").asText("").isEmpty()) return false;
+
+    JsonNode manifest;
+    try {
+      manifest = readJson(manifestFile(context.projectId, context.runId), 2 * 1024 * 1024);
+    } catch (IOException e) {
+      return false;
+    }
+    if (!context.projectId.equals(manifest.path("projectId").asText(""))
+        || !context.runId.equals(manifest.path("runId").asText(""))) {
+      return false;
+    }
+    if (!manifest.path("activeAttemptId").asText("").isEmpty()) return false;
+    if (!"awaiting_user".equals(manifest.path("state").asText(""))) return false;
+
+    JsonNode stages = manifest.path("stages");
+    JsonNode design = stages.path("design");
+    JsonNode develop = stages.path("develop");
+    JsonNode review = stages.path("review");
+    if (isUnresolvedStage(design) || isUnresolvedStage(develop) || isUnresolvedStage(review)) {
+      return false;
+    }
+    if (!isDoneOrFreshPending(design)
+        || !isDoneOrFreshPending(develop)
+        || !"done".equals(review.path("status").asText(""))
+        || review.path("attemptId").asText("").isBlank()) {
+      return false;
+    }
+    if (!review.path("exitCode").isMissingNode()
+        && !review.path("exitCode").isNull()
+        && review.path("exitCode").asInt(-1) != 0) {
+      return false;
+    }
+
+    JsonNode latestPatch = latestArtifact(manifest, "patch");
+    JsonNode latestReceipt = latestArtifact(manifest, "receipt");
+    String newPatchSha = latestPatch == null ? "" : latestPatch.path("sha256").asText("");
+    String manifestReceiptSha = latestReceipt == null ? "" : latestReceipt.path("sha256").asText("");
+    if (newPatchSha.isBlank() || manifestReceiptSha.isBlank()) return false;
+
+    String previousPatchSha = state.path("lastPatchSha256").asText("");
+    if (previousPatchSha.isBlank()) {
+      JsonNode prevPatch = previousArtifact(manifest, "patch");
+      if (prevPatch != null) previousPatchSha = prevPatch.path("sha256").asText("");
+    }
+    if (previousPatchSha.isBlank() || previousPatchSha.equals(newPatchSha)) return false;
+
+    ExternalHubModels.RunDetail detail;
+    try {
+      detail = hubService.detail(context.projectId, context.runId, null);
+    } catch (ResponseStatusException e) {
+      return false;
+    }
+    ExternalHubModels.Gate gate = detail.gate();
+    ExternalHubModels.ReviewView reviewView = detail.review();
+    if (!validDecisionState(detail.decisions()).isEmpty()) return false;
+    if (!newPatchSha.equals(gate.patchSha256()) || hasPatchProblem(gate)) return false;
+    if (!manifestReceiptSha.equals(gate.reviewSha256())) return false;
+    if (!isGatePassReady(gate, reviewView, newPatchSha)) return false;
+
+    state.put("lastRequestCreatedAt", requestCreatedAt);
+    state.put("lastPatchSha256", newPatchSha);
+    awaitUser(context, "review",
+        "已核实新补丁（摘要 " + shortSha(newPatchSha)
+            + "）的独立复核已完成且结论为 PASS，完整补丁与回执均已通过工作台审批闸门校验，未重新发起客户端，等待你在原工单审批；不会代批或合并。");
+    return true;
+  }
+
+  private static boolean isDoneOrFreshPending(JsonNode stage) {
+    String name = stage.path("status").asText("");
+    if ("done".equals(name)) {
+      return stage.path("exitCode").isMissingNode()
+          || stage.path("exitCode").isNull()
+          || stage.path("exitCode").asInt(-1) == 0;
+    }
+    return isFreshStage(stage)
+        && stage.path("sessionId").asText("").isEmpty()
+        && stage.path("startedAt").asText("").isEmpty()
+        && stage.path("endedAt").asText("").isEmpty()
+        && stage.path("reasonCode").asText("").isEmpty()
+        && (stage.path("exitCode").isMissingNode() || stage.path("exitCode").isNull());
+  }
+
+  private static boolean isGatePassReady(
+      ExternalHubModels.Gate gate, ExternalHubModels.ReviewView reviewView, String verifiedPatchSha) {
+    if (gate == null || reviewView == null || verifiedPatchSha == null || verifiedPatchSha.isBlank()) {
+      return false;
+    }
+    boolean hasProblems = gate.problems() != null && !gate.problems().isEmpty();
+    return gate.ready()
+        && !gate.blocked()
+        && !hasProblems
+        && reviewView.present()
+        && verifiedPatchSha.equals(reviewView.patchSha256())
+        && !gate.reviewSha256().isBlank()
+        && "PASS".equals(reviewView.verdict())
+        && reviewView.blocking() == 0;
+  }
+
+  private boolean resolveReviewFallback(Context context, JsonNode manifest) throws IOException {
+    ObjectNode state = context.state;
+    Instant now = Instant.now();
+    boolean revFallback = "fallback".equals(state.path("routes").path("review").asText(""));
+    String fallbackSource = state.path("reviewFallbackSource").asText("");
+    if (revFallback) {
+      Instant resetAt = parseInstant(state.path("reviewQuotaResetAt").asText(""));
+      boolean recovered = false;
+      String recoverReason = "";
+      if ("develop_quota_5h".equals(fallbackSource)) {
+        QuotaEvidence active = activeDevelopQuotaFallback(context, manifest, now);
+        if (active == null) {
+          recovered = true;
+          recoverReason = resetAt != null && !now.isBefore(resetAt)
+              ? "已过记录的 5h 限额重置时刻（" + resetAt + "），本次新复核按主路线 claude / " + reviewModel + " 发起。"
+              : "原开发 5h 限额证据已恢复或不再有效，本次新复核按主路线 claude / " + reviewModel + " 发起。";
+        }
+      } else if (resetAt != null && !now.isBefore(resetAt)) {
+        recovered = true;
+        recoverReason = "已过记录的 5h 限额重置时刻（" + resetAt + "），本次新复核按主路线 claude / " + reviewModel + " 发起。";
+      }
+      if (recovered) {
+        ensureObject(state, "routes").remove("review");
+        ensureObject(state, "fallbacks").put("review", 0);
+        state.remove("reviewQuotaResetAt");
+        state.remove("reviewFallbackSource");
+        state.put("route", routeSummary(state));
+        if (QUOTA_5H.equals(state.path("reasonCode").asText(""))) {
+          state.put("reasonCode", "");
+        }
+        saveState(context);
+        event(context.projectId, context.runId, "review", "meta", "五小时限额已恢复：切回主复核路线", recoverReason, "");
+        revFallback = false;
+      }
+    }
+    if (!revFallback) {
+      QuotaEvidence devQuota = activeDevelopQuotaFallback(context, manifest, now);
+      if (devQuota != null) {
+        ensureObject(state, "fallbacks").put("review", 1);
+        ensureObject(state, "routes").put("review", "fallback");
+        state.put("reviewQuotaResetAt", devQuota.resetAt().toString());
+        state.put("reviewFallbackSource", "develop_quota_5h");
+        state.put("route", routeSummary(state));
+        state.put("reasonCode", QUOTA_5H);
+        saveState(context);
+        event(context.projectId, context.runId, "review", "meta", "同套餐五小时限额：直接切换独立复核",
+            "已核实本工单原生 Claude 开发 5h 限额失败（重置时刻 " + devQuota.rawResetText()
+                + "，尚未到期）且开发已由 agy / " + DEVELOP_FALLBACK_MODEL
+                + " 真实完成；不再调用受限 GLM，直接派给固定备用独立复核 agy / " + REVIEW_FALLBACK_MODEL + "。",
+            QUOTA_5H);
+        return true;
+      }
+    }
+    return revFallback;
+  }
+
+  private QuotaEvidence activeDevelopQuotaFallback(Context context, JsonNode manifest, Instant now) {
+    if (!context.projectId.equals(manifest.path("projectId").asText(""))
+        || !context.runId.equals(manifest.path("runId").asText(""))) {
+      return null;
+    }
+    JsonNode develop = manifest.path("stages").path("develop");
+    if (!"done".equals(develop.path("status").asText(""))
+        || !"agy".equals(develop.path("client").asText(""))
+        || !DEVELOP_FALLBACK_MODEL.equals(develop.path("model").asText(""))) {
+      return null;
+    }
+    String devAttemptId = develop.path("attemptId").asText("");
+    String devSessionId = develop.path("sessionId").asText("");
+    if (devAttemptId.isBlank() || devSessionId.isBlank()) return null;
+    if (!develop.path("exitCode").isMissingNode()
+        && !develop.path("exitCode").isNull()
+        && develop.path("exitCode").asInt(-1) != 0) {
+      return null;
+    }
+    Instant devEndedAt = parseInstant(develop.path("endedAt").asText(""));
+    if (devEndedAt == null || devEndedAt.isAfter(now)) return null;
+    Instant devStartedAt = parseInstant(develop.path("startedAt").asText(""));
+    if (devStartedAt != null && devEndedAt.isBefore(devStartedAt)) return null;
+    Instant runCreatedAt = parseInstant(manifest.path("createdAt").asText(""));
+
+    Path eventsDir = root.resolve("projects").resolve(context.projectId).resolve("runs").resolve(context.runId)
+        .resolve("events");
+    if (!Files.isDirectory(eventsDir, LinkOption.NOFOLLOW_LINKS)) return null;
+
+    QuotaEvidence latestQuota = null;
+    Instant latestClaudeSuccess = null;
+    try (DirectoryStream<Path> files = Files.newDirectoryStream(eventsDir, "*.json")) {
+      for (Path file : files) {
+        JsonNode ev;
+        try {
+          ev = readJson(file, 256 * 1024);
+        } catch (IOException ignored) {
+          continue;
+        }
+        if (!isNativeClaudeTerminalEvent(ev, context.projectId, context.runId)) continue;
+        String model = ev.path("model").asText("");
+        String title = ev.path("title").asText("");
+        Instant evTime = parseInstant(ev.path("time").asText(""));
+        if (evTime == null || evTime.isAfter(now)) continue;
+
+        if ((developModel.equals(model) || reviewModel.equals(model)) && title.startsWith("阶段完成：")) {
+          if (latestClaudeSuccess == null || evTime.isAfter(latestClaudeSuccess)) {
+            latestClaudeSuccess = evTime;
+          }
+          continue;
+        }
+
+        if (!"develop".equals(ev.path("stage").asText(""))
+            || !developModel.equals(model)
+            || !"阶段未成功：develop".equals(title)) {
+          continue;
+        }
+        String attemptId = ev.path("attemptId").asText("");
+        if (attemptId.isBlank() || attemptId.equals(devAttemptId)
+            || ev.path("sessionId").asText("").equals(devSessionId)) {
+          continue;
+        }
+        if (!QUOTA_5H.equals(ev.path("reasonCode").asText(""))) continue;
+        if (runCreatedAt != null && evTime.isBefore(runCreatedAt)) continue;
+        if (!evTime.isBefore(devEndedAt)) continue;
+        if (devStartedAt != null && evTime.isAfter(devStartedAt)) continue;
+
+        ParsedReset parsed = parseQuota5hReset(ev.path("body").asText(""));
+        if (parsed == null) continue;
+        Duration window = Duration.between(evTime, parsed.resetAt());
+        if (window.isNegative() || window.isZero() || window.compareTo(MAX_QUOTA_5H_WINDOW) > 0) continue;
+        if (!now.isBefore(parsed.resetAt())) continue;
+
+        if (latestQuota == null
+            || evTime.isAfter(latestQuota.failTime())
+            || (evTime.equals(latestQuota.failTime()) && parsed.resetAt().isAfter(latestQuota.resetAt()))) {
+          latestQuota = new QuotaEvidence(evTime, parsed.resetAt(), parsed.rawText());
+        }
+      }
+    } catch (IOException ignored) {
+      return null;
+    }
+
+    if (latestQuota == null) return null;
+    if (latestClaudeSuccess != null && !latestClaudeSuccess.isBefore(latestQuota.failTime())) {
+      return null;
+    }
+    return latestQuota;
+  }
+
+  private Instant findAttemptQuotaResetAt(Context context, String stageName, String attemptId, Instant now) {
+    if (attemptId == null || attemptId.isBlank()) return null;
+    Path eventsDir = root.resolve("projects").resolve(context.projectId).resolve("runs").resolve(context.runId)
+        .resolve("events");
+    if (!Files.isDirectory(eventsDir, LinkOption.NOFOLLOW_LINKS)) return null;
+    try (DirectoryStream<Path> files = Files.newDirectoryStream(eventsDir, "*.json")) {
+      for (Path file : files) {
+        JsonNode ev;
+        try {
+          ev = readJson(file, 256 * 1024);
+        } catch (IOException ignored) {
+          continue;
+        }
+        if (!isNativeClaudeTerminalEvent(ev, context.projectId, context.runId)) continue;
+        if (!stageName.equals(ev.path("stage").asText(""))
+            || !attemptId.equals(ev.path("attemptId").asText(""))
+            || !QUOTA_5H.equals(ev.path("reasonCode").asText(""))) {
+          continue;
+        }
+        Instant evTime = parseInstant(ev.path("time").asText(""));
+        if (evTime == null || evTime.isAfter(now)) continue;
+        ParsedReset parsed = parseQuota5hReset(ev.path("body").asText(""));
+        if (parsed == null) continue;
+        Duration window = Duration.between(evTime, parsed.resetAt());
+        if (!window.isNegative() && !window.isZero() && window.compareTo(MAX_QUOTA_5H_WINDOW) <= 0
+            && now.isBefore(parsed.resetAt())) {
+          return parsed.resetAt();
+        }
+      }
+    } catch (IOException ignored) {
+      return null;
+    }
+    return null;
+  }
+
+  private static boolean isNativeClaudeTerminalEvent(JsonNode ev, String projectId, String runId) {
+    if (ev == null || !ev.isObject()) return false;
+    if (!"external".equals(ev.path("namespace").asText(""))) return false;
+    if (!projectId.equals(ev.path("projectId").asText(""))
+        || !runId.equals(ev.path("runId").asText(""))) {
+      return false;
+    }
+    if (!"terminal".equals(ev.path("type").asText(""))
+        || !"claude".equals(ev.path("agent").asText(""))
+        || !"cli:claude".equals(ev.path("source").asText(""))
+        || !"live".equals(ev.path("provenance").asText(""))) {
+      return false;
+    }
+    if (!ev.path("nativeSession").isBoolean() || !ev.path("nativeSession").asBoolean(false)) {
+      return false;
+    }
+    String sessionId = ev.path("sessionId").asText("");
+    return UUID_RE.matcher(sessionId).matches() && !ev.path("attemptId").asText("").isBlank();
+  }
+
+  private static ParsedReset parseQuota5hReset(String body) {
+    if (body == null || body.isEmpty()) return null;
+    String normalized = body.replaceFirst("[\\r\\n]+$", "");
+    Matcher m = QUOTA_5H_BODY.matcher(normalized);
+    if (!m.matches()) return null;
+    try {
+      LocalDate date = LocalDate.parse(m.group(2));
+      LocalTime time = LocalTime.parse(m.group(3));
+      String offsetText = m.group(4);
+      String normOffset = offsetText.length() == 5
+          ? offsetText.substring(0, 3) + ":" + offsetText.substring(3)
+          : offsetText;
+      Instant resetAt = OffsetDateTime.of(date, time, ZoneOffset.of(normOffset)).toInstant();
+      return new ParsedReset(resetAt, m.group(1));
+    } catch (DateTimeException e) {
+      return null;
+    }
+  }
+
+  private static Instant parseInstant(String value) {
+    if (value == null || value.isBlank()) return null;
+    try {
+      return Instant.parse(value.trim());
+    } catch (DateTimeException e) {
+      return null;
+    }
+  }
+
+  private static String validDecisionState(List<ExternalHubModels.DecisionView> decisions) {
+    if (decisions == null) return "";
+    String decided = "";
+    for (ExternalHubModels.DecisionView d : decisions) {
+      if (!d.valid()) continue;
+      if ("approve".equals(d.decision())) {
+        decided = "approved";
+      } else if ("reject".equals(d.decision())) {
+        decided = "rejected";
+      }
+    }
+    return decided;
+  }
+
+  private static boolean hasPatchProblem(ExternalHubModels.Gate gate) {
+    if (gate == null || gate.problems() == null) return false;
+    for (String p : gate.problems()) {
+      if (p != null && (p.startsWith("补丁") || p.contains("补丁产物") || p.contains("缺少补丁"))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static String problemSuffix(ExternalHubModels.Gate gate) {
+    if (gate == null || gate.problems() == null || gate.problems().isEmpty()) return "";
+    return "（" + String.join("；", gate.problems()) + "）";
+  }
+
+  private static JsonNode previousArtifact(JsonNode manifest, String kind) {
+    JsonNode previous = null;
+    JsonNode latest = null;
+    for (JsonNode artifact : manifest.path("artifacts")) {
+      if (kind.equals(artifact.path("kind").asText())) {
+        previous = latest;
+        latest = artifact;
+      }
+    }
+    return previous;
+  }
+
+  private static boolean isAtOrAfter(String a, String b) {
+    Instant ia = parseInstant(a);
+    Instant ib = parseInstant(b);
+    return ia != null && ib != null && !ia.isBefore(ib);
+  }
+
+  private static String shortSha(String sha) {
+    return sha.length() <= 12 ? sha : sha.substring(0, 12);
+  }
+
+  private static boolean isSplitPartChangesRequested(String reason) {
+    return reason != null
+        && reason.contains("片为 ")
+        && (reason.contains("片为 CHANGES_REQUESTED 或含 BLOCK，已立即停止")
+            || reason.contains("或含 BLOCK，已立即停止；后续片不会把它覆盖成 PASS"));
+  }
+
+  private boolean isMarkedSplitChangesBlocked(Context context) {
+    JsonNode manifest;
+    try {
+      manifest = readJson(manifestFile(context.projectId, context.runId), 2 * 1024 * 1024);
+    } catch (IOException e) {
+      return false;
+    }
+    if (!context.projectId.equals(manifest.path("projectId").asText(""))
+        || !context.runId.equals(manifest.path("runId").asText(""))) {
+      return false;
+    }
+    JsonNode latestPatch = latestArtifact(manifest, "patch");
+    String latestPatchSha = latestPatch == null ? "" : latestPatch.path("sha256").asText("");
+    return isMarkedSplitChangesRequested(manifest.path("stages").path("review"), latestPatchSha)
+        || hasMarkedSplitChangesEvent(context, latestPatchSha);
+  }
+
+  private static boolean isMarkedSplitChangesRequested(JsonNode review, String patchSha) {
+    return review != null
+        && "failed".equals(review.path("status").asText(""))
+        && "CHANGES_REQUESTED".equals(review.path("reasonCode").asText(""))
+        && patchSha != null
+        && !patchSha.isBlank()
+        && patchSha.equals(review.path("patchSha256").asText(""));
+  }
+
+  private boolean hasMarkedSplitChangesEvent(Context context, String patchSha) {
+    if (patchSha == null || patchSha.isBlank()) return false;
+    Path eventsDir = root.resolve("projects").resolve(context.projectId).resolve("runs").resolve(context.runId)
+        .resolve("events");
+    if (!Files.isDirectory(eventsDir, LinkOption.NOFOLLOW_LINKS)) return false;
+    String prefix = "review-part|" + patchSha + "|";
+    try (DirectoryStream<Path> files = Files.newDirectoryStream(eventsDir, "*.json")) {
+      for (Path file : files) {
+        JsonNode ev;
+        try {
+          ev = readJson(file, 256 * 1024);
+        } catch (IOException ignored) {
+          continue;
+        }
+        if (!"external".equals(ev.path("namespace").asText(""))
+            || !context.projectId.equals(ev.path("projectId").asText(""))
+            || !context.runId.equals(ev.path("runId").asText(""))) {
+          continue;
+        }
+        String agent = ev.path("agent").asText("");
+        if ("live".equals(ev.path("provenance").asText(""))
+            && "terminal".equals(ev.path("type").asText(""))
+            && "review".equals(ev.path("stage").asText(""))
+            && ("agy".equals(agent) || "claude".equals(agent))
+            && "CHANGES_REQUESTED".equals(ev.path("reasonCode").asText(""))
+            && UUID_RE.matcher(ev.path("sessionId").asText("")).matches()
+            && !ev.path("model").asText("").isBlank()
+            && ev.path("source").asText("").startsWith(prefix)) {
+          return true;
+        }
+      }
+    } catch (IOException ignored) {
+      return false;
+    }
+    return false;
+  }
+
+  private static ObjectNode ensureObject(ObjectNode parent, String field) {
+    JsonNode existing = parent.get(field);
+    if (existing instanceof ObjectNode object) return object;
+    return parent.putObject(field);
+  }
+
+  private void reconcileLaunch(Context context) throws IOException {
+    ObjectNode launch = (ObjectNode) context.state.path("launch");
+    String action = launch.path("action").asText();
+    String stageName = launch.path("stage").asText("design");
+    if (context.process != null && context.process.isAlive()) {
+      return; // 本实例持有的子进程仍在运行，优先等待。
+    }
+    boolean confirmedExited = launch.path("exited").asBoolean(false)
+        || (context.process != null && !context.process.isAlive());
+    if (!confirmedExited) {
+      long pid = launch.path("pid").asLong(0);
+      String expected = launch.path("processStartedAt").asText("");
+      if (pid <= 0 || expected.isBlank()) {
+        pause(context, stageName, "发起记录缺少可核实的进程身份，未重发", "LAUNCH_UNKNOWN");
+        return;
+      }
+      Optional<ProcessHandle> found = ProcessHandle.of(pid);
+      if (found.isPresent() && found.get().isAlive()) {
+        String actual = found.get().info().startInstant().map(Instant::toString).orElse("");
+        if (!expected.equals(actual)) {
+          pause(context, stageName, "进程身份与发起记录不一致，未重发", "PROCESS_IDENTITY");
+        }
+        return; // 原调用仍在运行，只等待。
+      }
+    }
+    context.process = null;
+
+    JsonNode manifest;
+    try {
+      manifest = readJson(manifestFile(context.projectId, context.runId), 2 * 1024 * 1024);
+    } catch (IOException e) {
+      pause(context, stageName, "调用已结束但清单无法核实，未重发", "RECEIPT_UNKNOWN");
+      return;
+    }
+
+    if ("prepare".equals(action)) {
+      if (Files.isRegularFile(worktreeFile(context), LinkOption.NOFOLLOW_LINKS)) {
+        context.state.putObject("launch");
+        context.state.put("status", "queued");
+        context.state.put("waitingOn", "hub");
+        if (isFreshStage(manifest.path("stages").path("develop"))) {
+          context.state.put("confirmRetry", false);
+          context.state.remove("retryStage");
+        }
+        saveState(context);
+        event(context.projectId, context.runId, stageName, "meta", "隔离开发副本已核实",
+            "后续开发只允许在该副本工作；不会提交。", "");
+        return;
+      }
+      context.state.putObject("launch");
+      pause(context, stageName, "隔离开发副本未能创建或核实，未重发", "WORKTREE_FAILED");
+      return;
+    }
+    if ("collect".equals(action)) {
+      JsonNode latestPatch = latestArtifact(manifest, "patch");
+      String prevPatchCreatedAt = launch.path("previousPatchCreatedAt").asText("");
+      boolean newPatchRecorded = latestPatch != null
+          && !latestPatch.path("createdAt").asText("").isEmpty()
+          && !latestPatch.path("createdAt").asText("").equals(prevPatchCreatedAt);
+      if (newPatchRecorded) {
+        context.state.putObject("launch");
+        context.state.put("status", "queued");
+        context.state.put("waitingOn", "hub");
+        context.state.put("confirmRetry", false);
+        context.state.remove("retryStage");
+        saveState(context);
+        event(context.projectId, context.runId, stageName, "meta", "完整补丁已登记",
+            "已检查 Git 补丁与疑似凭据；下一步由新会话只读复核。", "");
+        return;
+      }
+      context.state.putObject("launch");
+      pause(context, stageName, "完整补丁未能采集或未通过检查，保留隔离副本现场并暂停", "COLLECT_FAILED");
+      return;
+    }
+
+    String expectedAttemptId = launch.path("attemptId").asText("");
+    if (expectedAttemptId.isBlank()) {
+      pause(context, stageName, "发起记录缺少本次 attempt 绑定，拒绝推断阶段结果", "LAUNCH_UNKNOWN");
+      return;
+    }
+    if (!manifest.path("activeAttemptId").asText("").isEmpty()) {
+      context.state.putObject("launch");
+      pause(context, stageName, "调用已退出但清单仍保留进行中尝试，未核实终态，不自动重试或切换", "ATTEMPT_INTERRUPTED");
+      return;
+    }
+
+    JsonNode stage = manifest.path("stages").path(stageName);
+    String actualAttemptId = stage.path("attemptId").asText("");
+    String launchClient = launch.path("client").asText("");
+    String stageClient = stage.path("client").asText("");
+    if (!expectedAttemptId.equals(actualAttemptId) || !launchClient.equals(stageClient)) {
+      context.state.putObject("launch");
+      pause(context, stageName, "本次发起未在清单中形成对应 attempt 记录，拒绝沿用旧状态或旧 QUOTA_5H", "ATTEMPT_MISMATCH");
+      return;
+    }
+
+    String stageStatus = stage.path("status").asText("");
+    if ("done".equals(stageStatus)) {
+      context.state.putObject("launch");
+      context.state.put("status", "queued");
+      context.state.put("waitingOn", "hub");
+      context.state.put("reasonCode", "");
+      context.state.put("confirmRetry", false);
+      context.state.remove("retryStage");
+      saveState(context);
+      String realModel = stage.path("model").asText("");
+      event(context.projectId, context.runId, stageName, "meta", "阶段真实完成：" + stageName,
+          "已核实本次 attempt 与 CLI 清单终态" + (realModel.isEmpty() ? "" : "（模型=" + realModel + "）")
+              + "；保留实际用量，继续下一项。", "");
+      return;
+    }
+
+    boolean quota = "failed".equals(stageStatus) && QUOTA_5H.equals(stage.path("reasonCode").asText());
+    boolean canFallback = ("develop".equals(action) || "review".equals(action))
+        && "claude".equals(launchClient)
+        && context.state.path("fallbacks").path(stageName).asInt(0) == 0
+        && !"fallback".equals(context.state.path("routes").path(stageName).asText(""));
+    if (quota && canFallback) {
+      context.state.putObject("launch");
+      ensureObject(context.state, "fallbacks").put(stageName, 1);
+      ensureObject(context.state, "routes").put(stageName, "fallback");
+      if ("review".equals(action)) {
+        Instant resetAt = findAttemptQuotaResetAt(context, stageName, expectedAttemptId, Instant.now());
+        if (resetAt != null) {
+          context.state.put("reviewQuotaResetAt", resetAt.toString());
+        } else {
+          context.state.remove("reviewQuotaResetAt");
+        }
+        context.state.put("reviewFallbackSource", "review_quota_5h");
+      }
+      context.state.put("route", routeSummary(context.state));
+      context.state.put("confirmRetry", false);
+      context.state.remove("retryStage");
+      context.state.put("reasonCode", QUOTA_5H);
+      saveState(context);
+      String fallbackModel = "develop".equals(action) ? DEVELOP_FALLBACK_MODEL : REVIEW_FALLBACK_MODEL;
+      event(context.projectId, context.runId, stageName, "meta", "五小时限额：单次切换 Antigravity",
+          "已核实本次 Claude 唯一可信 5h 限额失败终态；保留原失败用量和全部编辑，仅此阶段切换一次到 agy / " + fallbackModel + "。",
+          QUOTA_5H);
+      start(context, new Action(action, stageName, "agy", fallbackModel, UUID.randomUUID().toString()), manifest, true);
+      return;
+    }
+
+    context.state.putObject("launch");
+    JsonNode latestPatch = latestArtifact(manifest, "patch");
+    String latestPatchSha = latestPatch == null ? "" : latestPatch.path("sha256").asText("");
+    if ("review".equals(stageName)
+        && ("agy".equals(launchClient) || "claude".equals(launchClient))
+        && "failed".equals(stageStatus)
+        && (isMarkedSplitChangesRequested(stage, latestPatchSha)
+            || isSplitPartChangesRequested(stage.path("reason").asText("")))) {
+      if (!latestPatchSha.isBlank()) {
+        context.state.put("lastPatchSha256", latestPatchSha);
+      }
+      pause(context, stageName,
+          "分片独立复核提前返回 CHANGES_REQUESTED 或含 BLOCK（" + stage.path("reason").asText("")
+              + "），请打开原工单查看复核意见并决定后续修改，未进入人工审批",
+          "CHANGES_REQUESTED");
+      return;
+    }
+    pause(context, stageName,
+        quota ? "5h 限额但不满足单次切换条件，保留失败用量与编辑，等待人工" : "阶段未成功、缺真实终态或回执未通过；不自动重试、不切换渠道",
+        quota ? QUOTA_5H : "STAGE_NOT_CONFIRMED");
+  }
+
+  private void start(Context context, Action action, JsonNode manifest) throws IOException {
+    start(context, action, manifest, false);
+  }
+
+  private void start(Context context, Action action, JsonNode manifest, boolean forceConfirmRetry) throws IOException {
+    boolean hubAction = "prepare".equals(action.action) || "collect".equals(action.action);
+    ObjectNode state = context.state;
+    boolean passConfirmRetry = !hubAction
+        && (forceConfirmRetry
+            || (state.path("confirmRetry").asBoolean(false)
+                && action.stage.equals(state.path("retryStage").asText(""))));
+    boolean keepForPendingDevelopRetry = "prepare".equals(action.action)
+        && state.path("confirmRetry").asBoolean(false)
+        && "develop".equals(state.path("retryStage").asText(""))
+        && !isFreshStage(manifest.path("stages").path("develop"));
+    if (!keepForPendingDevelopRetry) {
+      state.put("confirmRetry", false);
+      state.remove("retryStage");
+    }
+    ObjectNode launch = state.putObject("launch");
+    launch.put("action", action.action);
+    launch.put("stage", action.stage);
+    launch.put("client", action.client);
+    launch.put("model", action.model);
+    launch.put("attemptId", action.attemptId);
+    launch.put("startedAt", Instant.now().toString());
+    launch.put("pid", 0);
+    launch.put("processStartedAt", "");
+    launch.put("exited", false);
+    if ("collect".equals(action.action)) {
+      JsonNode prevPatch = latestArtifact(manifest, "patch");
+      launch.put("previousPatchCreatedAt", prevPatch == null ? "" : prevPatch.path("createdAt").asText(""));
+    }
+    state.put("status", "launching");
+    state.put("waitingOn", "hub");
+    state.put("currentStage", action.stage);
+    state.put("route", routeSummary(state));
+    if (!QUOTA_5H.equals(state.path("reasonCode").asText())) state.put("reasonCode", "");
+    saveState(context); // 必须先于 ProcessBuilder.start，崩溃也只会暂停而不会盲目重发。
+    boolean useSplitReview = splitReview
+        && "review".equals(action.action)
+        && "review".equals(action.stage)
+        && ("agy".equals(action.client) || "claude".equals(action.client));
+    event(context.projectId, context.runId, action.stage, "step", "调度交接：" + action.action,
+        switch (action.action) {
+          case "design" -> "Agent=Antigravity · 调用方式=CLI 新会话只读 · 模型=" + action.model + " · 任务=形成完整设计交接";
+          case "develop" -> "Agent=" + ("agy".equals(action.client) ? "Antigravity" : "Claude Code")
+              + " · 调用方式=CLI 新会话 · 模型=" + action.model + " · 任务=仅在隔离副本开发，禁止提交";
+          case "review" -> "Agent=" + ("agy".equals(action.client) ? "Antigravity" : "Claude Code")
+              + " · 调用方式=" + (useSplitReview ? "CLI 全新只读单会话（超限时严格分片独立会话）" : "CLI 全新只读单会话")
+              + " · 模型=" + action.model + " · 任务=完整补丁独立复核";
+          case "prepare" -> "Hub · 调用方式=固定 CLI prepare · 任务=创建并核实独立 worktree";
+          default -> "Hub · 调用方式=固定 CLI collect · 任务=采集含新增文件的完整 Git 补丁并检查";
+        }, state.path("reasonCode").asText(""));
+
+    List<String> command = new ArrayList<>();
+    command.add(nodeBin);
+    command.add(cliBin);
+    if (hubAction) {
+      command.addAll(List.of("autonomy", action.action, "--project", context.projectId, "--run", context.runId,
+          "--git-bin", gitBin));
+    } else {
+      command.addAll(List.of("run", "start", "--project", context.projectId, "--run", context.runId,
+          "--stage", action.stage, "--client", action.client, "--bin", "claude".equals(action.client) ? claudeBin : agyBin,
+          "--model", action.model, "--autonomy", "--attempt-id", action.attemptId,
+          "--timeout-ms", Long.toString(timeoutMs)));
+      if (useSplitReview) command.add("--split-review");
+      if (passConfirmRetry) command.add("--confirm-retry");
+    }
+    Process process;
+    try {
+      ProcessBuilder builder = new ProcessBuilder(command);
+      builder.environment().put("SAYHI_EXTERNAL_DIR", root.toString());
+      builder.redirectOutput(ProcessBuilder.Redirect.DISCARD);
+      builder.redirectError(ProcessBuilder.Redirect.DISCARD);
+      process = builder.start();
+    } catch (Exception e) {
+      // builder.start 未创建进程，清除 launch 占用再暂停，避免留下无法恢复的 LAUNCH_UNKNOWN。
+      state.putObject("launch");
+      pause(context, action.stage, "本机程序未能启动（未创建子进程）；请核查配置后显式恢复", "SPAWN_FAILED");
+      return;
+    }
+    try {
+      launch.put("pid", process.pid());
+      String processStartedAt = process.info().startInstant().map(Instant::toString).orElse("");
+      launch.put("processStartedAt", processStartedAt);
+      if (processStartedAt.isBlank() && !process.isAlive()) {
+        launch.put("exited", true);
+      }
+      context.process = process;
+      state.put("status", "running");
+      saveState(context);
+    } catch (Exception e) {
+      // 进程已创建但身份落盘失败，保留 launch 占位防止误重发。
+      context.process = process;
+      try {
+        pause(context, action.stage, "子进程已创建但进程身份无法持久化；未重发，请先核查进程状态", "SPAWN_UNKNOWN");
+      } catch (IOException ignored) {
+        // 磁盘上已在启动前保留 launching + launch 记录，重启后仍会暂停而不会盲目重发。
+      }
+    }
+  }
+
+  private void pause(Context context, String stage, String reason, String code) throws IOException {
+    Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+    Instant prevPaused = parseInstant(context.state.path("pausedAt").asText(""));
+    if (prevPaused != null && !now.isAfter(prevPaused)) now = prevPaused.plusMillis(1);
+    context.state.put("status", "paused");
+    context.state.put("waitingOn", "human-check");
+    context.state.put("currentStage", stage);
+    context.state.put("pauseReason", reason);
+    context.state.put("reasonCode", code);
+    context.state.put("pauseId", UUID.randomUUID().toString());
+    context.state.put("pausedAt", now.toString());
+    context.state.put("confirmRetry", false);
+    context.state.remove("retryStage");
+    saveState(context);
+    event(context.projectId, context.runId, stage, "meta", "自主调度暂停：" + code,
+        reason + "。请在原工单核查；显式恢复只使用本机 CLI。", code);
+  }
+
+  private void awaitUser(Context context, String stage, String reason) throws IOException {
+    context.state.putObject("launch");
+    context.state.put("status", "awaiting_user");
+    context.state.put("waitingOn", "user");
+    context.state.put("currentStage", stage);
+    context.state.put("reasonCode", "WAITING_APPROVAL");
+    context.state.put("confirmRetry", false);
+    context.state.remove("retryStage");
+    context.state.remove("pauseId");
+    context.state.remove("pausedAt");
+    context.state.remove("pauseReason");
+    saveState(context);
+    event(context.projectId, context.runId, stage, "meta", "等待人工审批",
+        reason, "WAITING_APPROVAL");
+  }
+
+  /** 只写固定生成的非终态调度事件（model 留空），不转发子进程输出，也不计入模型 terminal 未上报用量。 */
+  private void event(String projectId, String runId, String stage, String type, String title, String body,
+      String reasonCode) {
+    try {
+      String now = Instant.now().toString();
+      String id = UUID.randomUUID().toString().replace("-", "");
+      ObjectNode e = mapper.createObjectNode();
+      e.put("version", 1);
+      e.put("namespace", "external");
+      e.put("eventId", id);
+      e.put("time", now);
+      e.put("receivedAt", now);
+      e.put("projectId", projectId);
+      e.put("runId", runId);
+      e.put("attemptId", "");
+      e.put("agent", "Hub");
+      e.put("stage", stage);
+      e.put("type", type);
+      e.put("title", title);
+      e.put("body", body);
+      e.put("model", "");
+      ObjectNode tokens = e.putObject("tokens");
+      tokens.put("known", false);
+      tokens.put("total", 0);
+      tokens.put("input", 0);
+      tokens.put("output", 0);
+      tokens.put("cacheRead", 0);
+      tokens.put("cacheCreation", 0);
+      tokens.put("cacheIncluded", false);
+      tokens.put("note", "Hub 调度无模型计量");
+      e.put("sessionId", "");
+      e.put("nativeSession", false);
+      e.put("provenance", "live");
+      e.put("source", "hub-autonomy");
+      e.put("nativeId", "");
+      e.put("reasonCode", reasonCode);
+      e.put("dedupKey", "hub-autonomy|" + id);
+      Path dir = root.resolve("projects").resolve(projectId).resolve("runs").resolve(runId).resolve("events");
+      Files.createDirectories(dir);
+      Files.writeString(dir.resolve(id + ".json"), mapper.writeValueAsString(e) + "\n", StandardCharsets.UTF_8,
+          StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+    } catch (Exception ignored) {
+      // 展示事件失败不改变真实阶段或触发重试。
+    }
+  }
+
+  @PreDestroy
+  void close() {
+    for (String key : List.copyOf(contexts.keySet())) {
+      Context context = contexts.get(key);
+      if (context != null) release(key, context);
+    }
+  }
+
+  private record Action(String action, String stage, String client, String model, String attemptId) {}
+
+  private record ParsedReset(Instant resetAt, String rawText) {}
+
+  private record QuotaEvidence(Instant failTime, Instant resetAt, String rawResetText) {}
+
+  private static final class Context {
+    final String projectId;
+    final String runId;
+    final FileChannel channel;
+    final FileLock lock;
+    ObjectNode state;
+    Process process;
+
+    Context(String projectId, String runId, FileChannel channel, FileLock lock, ObjectNode state) {
+      this.projectId = projectId;
+      this.runId = runId;
+      this.channel = channel;
+      this.lock = lock;
+      this.state = state;
+    }
+  }
+}

@@ -44,7 +44,8 @@ public final class ExternalHubModels {
       String terminal,
       String reason,
       TokenView tokens,
-      String source) {}
+      String source,
+      String reasonCode) {}
 
   /** 按会话拆分的真实终态用量；imported 表示来自外部导入。 */
   public record UsageRow(
@@ -81,7 +82,8 @@ public final class ExternalHubModels {
       boolean nativeSession,
       String provenance,
       String source,
-      String nativeId) {}
+      String nativeId,
+      String reasonCode) {}
 
   public record ArtifactView(
       String kind, String sha256, String file, String stage, String label, long bytes, String createdAt) {}
@@ -117,6 +119,18 @@ public final class ExternalHubModels {
   public record Gate(
       boolean ready, boolean blocked, String patchSha256, String reviewSha256, String summary, List<String> problems) {}
 
+  /** Hub 自主调度公开摘要；不包含程序路径、环境变量或完整命令。 */
+  public record AutonomyView(
+      boolean present,
+      String status,
+      String waitingOn,
+      String currentStage,
+      String action,
+      String reasonCode,
+      String route,
+      String detail,
+      String updatedAt) {}
+
   public record RunDetail(
       ProjectView project,
       RunSummary run,
@@ -131,7 +145,9 @@ public final class ExternalHubModels {
       String cursor,
       String url,
       int eventsTotal,
-      UsageView usage) {}
+      UsageView usage,
+      AutonomyView autonomy,
+      String waitingOn) {}
 
   /** 汇总中的每个原工单仍保留自己的审批闸门与详情入口。 */
   public record AggregateRun(RunSummary run, Gate gate, String url, int eventsTotal) {}

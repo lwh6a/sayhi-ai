@@ -5,7 +5,73 @@
 - 运行环境：Node 22.19+（原生运行 `.mts`），无第三方依赖。
 - 类型检查：需本机已安装 `tsc` 和 `@types/node`，参考 `npx --no-install tsc --noEmit --target es2022 --module nodenext --allowImportingTsExtensions --strict --skipLibCheck *.mts`。
 - 私有目录：优先让 CLI 与本机 Hub 显式使用同一个 `SAYHI_EXTERNAL_DIR` 绝对路径；CLI 未配置时默认 `~/.sayhi-agent-cli/`，`SAYHI_AGENT_HOME` 仅作旧版回退，CLI 私有存储权限为 0700/0600。
-- Hub 未设置 `SAYHI_EXTERNAL_DIR` 则关闭外部入口；Hub 仅向该目录追加 `decisions/`，其余私有存储由 CLI 管理。
+- Hub 未设置 `SAYHI_EXTERNAL_DIR` 则关闭外部入口。除原有 `decisions/` 外，明确启用自主调度时 Hub 还写 `autonomy/` 状态与固定调度事件；隔离副本和模型阶段记录由 CLI 管理（`git worktree` 会在原仓库的 Git 管理区 `.git/worktrees/` 写入关联元数据，但不修改原仓库工作区、索引或当前分支）。
+
+## Hub 自主调度（默认关闭，仅 standalone 本机）
+
+只有本机执行的 `autonomy submit` 会写入调度请求。`GET /`、历史任务、`run create`、普通 `run start` 和 Web 页面都不会因此自动调用模型；没有新增 Web 执行接口。固定路线为：
+
+1. Antigravity `agy` + `gemini-4-neon-high`：采用本机支持的 `--mode accept-edits` 搭配不可覆盖的禁工具严格配置与单轮零工具校验，保存真实完整设计产物；
+2. Claude Code + `kimi-k3-1-pro-261024`：在本机私有目录中的独立 Git worktree 以新会话（`--no-session-persistence --restricted --setting-sources user --strict-mcp-config --disable-slash-commands --tools Read,Edit,Write,Glob,Grep --permission-mode acceptEdits`）开发，不读取项目/本地配置，禁 shell/MCP/网络且禁止提交；5h 限额切换到 `agy` 自主开发时同样使用 `--sandbox --mode accept-edits` 搭配不可覆盖的 `--settings`（禁命令/网络/MCP，仅保留工作区只读与源码编辑）；`prepare` 记录原仓库受信 `commonDir`/`gitDir` 及敏感文件与符号链接基线，每次开发和采集前先以纯文件 API 只读核验 `.git`、symlink 及 `.claude/`、`.gitattributes` 等敏感配置（含未追踪与被 ignore 文件），异常即保留现场暂停；仅对该自主开发精确放行 `assistant` 别名 `kimi-k3.1-pro`（`--model`、`init`、唯一 `modelUsage` 须严格为 `kimi-k3-1-pro-261024`，复核从不放宽）；
+3. 所有 worktree Git 命令统一清除继承 `GIT_*`、显式绑定受信 `--git-dir`/`--work-tree`、禁用 hooks/fsmonitor/外部 diff/textconv 与外部属性文件，并在私有临时 `GIT_INDEX_FILE` 上先 `read-tree` 再 `git add --intent-to-add` 后生成 `git diff --binary --full-index --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/`，因此保留全部新增普通文件且不污染工作区索引；检查完整补丁、反向 `git apply --check` 和既有 `hasSecret`，然后登记产物并使旧复核失效；
+4. Claude Code 全新会话 + 完整模型 `glm-5-4-261123`：所有 Claude 复核（含普通非自主 `run start --stage review --client claude`）均禁止从项目/本地加载 settings（`--setting-sources user`、`--restricted`、`--strict-mcp-config`、`--no-session-persistence`、`--disable-slash-commands`、`--tools ""`、`--max-turns 1`）并清除继承的 `GIT_*`、`SAYHI_*` 环境变量；仅自主 GLM 独立复核额外附带 `--effort low`（普通请求不附带），沿用原生单轮、零工具、零拒绝、完整补丁 sha256 和独立会话严格协议；`PASS` 停在人工审批，`CHANGES_REQUESTED` 单独暂停待修改，绝不代批、合并或推送。
+
+### 启动配置与一次提交
+
+以下示例沿用已有 Hub 的打包产物；路径仅为占位，需换成本机绝对路径。程序和模型只读取这些启动配置，绝不读取事件、页面或需求中的命令路径/参数。
+
+```bash
+export SAYHI_EXTERNAL_DIR=/绝对路径/sayhi-external
+java -jar /绝对路径/sayhi-agent-hub.jar \
+  --sayhi.hub.mode=standalone \
+  --sayhi.hub.project-id=P \
+  --sayhi.hub.autonomy.enabled=true \
+  --sayhi.hub.autonomy.project-id=P \
+  --sayhi.hub.autonomy.node-bin=/绝对路径/node \
+  --sayhi.hub.autonomy.cli=/绝对路径/sayhi-agent-cli/cli.mts \
+  --sayhi.hub.autonomy.git-bin=/绝对路径/git \
+  --sayhi.hub.autonomy.claude-bin=/绝对路径/claude \
+  --sayhi.hub.autonomy.agy-bin=/绝对路径/agy \
+  --sayhi.hub.autonomy.design-model=gemini-4-neon-high \
+  --sayhi.hub.autonomy.develop-model=kimi-k3-1-pro-261024 \
+  --sayhi.hub.autonomy.review-model=glm-5-4-261123
+
+CLI=/绝对路径/sayhi-agent-cli/cli.mts
+node "$CLI" project add --id P --root /绝对路径/Git仓库根 --name "项目名"
+# 新需求一次提交：自动生成 run UUID，创建原工单并交给 Hub。
+node "$CLI" autonomy submit --project P --title "实现某需求" --brief-file - <<'BRIEF'
+公开目标、范围、约束和验收标准；不要放入密钥。
+BRIEF
+
+# 已有工单也只从真实证据接续；若已有完整补丁，只发起缺的独立复核。
+node "$CLI" autonomy submit --project P --run 3f1c0f2a-9c7d-4c1e-8b2a-5d6e7f8091a2
+```
+
+可选配置 `sayhi.hub.autonomy.poll-ms`（默认 `2000`）、`sayhi.hub.autonomy.timeout-ms`（默认 `7200000`，`0` 表示不加 CLI 超时）与 `sayhi.hub.autonomy.split-review`（默认 `false`）。仅显式开启 `sayhi.hub.autonomy.split-review=true` 时，Hub 才会对 `claude` 与 `agy` 的 `review` 调用追加 `--split-review`：请求未超 `175000` 字节的小补丁仍走单次原生复核；超限时按 CLI 既有完整文件边界执行严格分片复核（`claude` 按原始 UTF-8 提示词预检，`agy` 按一行 stream-json 信封预检），各片独立会话且不跨客户端/模型复用中间片，任一前片出现 `CHANGES_REQUESTED` 或 `BLOCK` 立即停止并由 Hub 暂停，某片触发确证 Claude 5h 限额（`QUOTA_5H`）时立即停止并按既有规则单次切换备用复核，最后一片产出全量回执并通过审批闸门后才进入待批。用量上，每次调用（含已通过前片、失败与部分完成）均以独立终态各计量一次，最后一片仅在全量复核回执事件计量一次（不双算）。未开启 `split-review` 时，两种复核均沿用单轮 `175000` 字节上限，绝不截断、自动分片或静默换渠道。三个模型配置若被改成其它值，调度会停下，不会静默换渠道。开发和复核仍使用本机已有 `claude` 及其火山方舟配置，不创建新客户端，也不降低凭证要求。
+
+失败、中断、缺终态、缺交接产物、补丁/回执不一致都会暂停。Hub 进入 `awaiting_user` 前复用工作台详情审批闸门（`ExternalHubService.detail`）完整核验当前补丁与回执摘要匹配、`PASS`、零阻断、`gate.ready` 无问题且无已有用户决定；缺失、损坏、陈旧回执或 `CHANGES_REQUESTED` 均暂停，已有用户最终决定（`approved`/`rejected` 或当前补丁已绑定同意/拒绝决定）时，Hub、`run start` 及手动 `autonomy submit`/`retry`/`prepare`/`collect` 均拒绝执行或覆盖状态。待审批或暂停后，若用户在本机按现有新补丁重置规则登记了新补丁（补丁摘要变更且复核已重置为 `pending`，且非未知/未核实调用暂停），可再次执行 `autonomy submit --project P --run <runId>`，Hub 仅接力新版本补丁的独立复核，不重跑已完成开发，也绝不自动重跑旧补丁或恢复未知调用；若调度因 `CHANGES_REQUESTED` 暂停后，操作者按正规 CLI 在原工单登记了不同的新补丁并已单独完成该新补丁的独立复核（无活动/未明请求、旧 `launch` 或用户决定，设计/开发均 `done`，`review` 已 `done` 且与新补丁全量真实回执匹配、`PASS`、零阻断、`gate.ready` 无问题），再次执行 `autonomy submit --project P --run <runId>` 时 Hub 仅读取核验并直接同步至 `awaiting_user`，不启动任何客户端。其余失败或锁恢复仅允许在 Hub 已进入 `paused` 状态后使用下面这条显式本机命令重试首个未完成阶段；确认会绑定当次 `pauseId` 且必须晚于暂停时刻、仅消费一次，Hub 处于 `queued`/`launching`/`running` 期间到达的确认不会遗留到后续失败，已完成阶段也不会重跑：
+
+```bash
+node "$CLI" autonomy retry --project P --run 3f1c0f2a-9c7d-4c1e-8b2a-5d6e7f8091a2 --confirm-retry
+```
+
+### 5h 限额切换的严格边界
+
+只有 **Claude 唯一可信失败终态**（`type=result`、`is_error=true`，已核验 UUID 会话、真实模型、单次 `init`、无冲突且未超时中断）满足以下之一时才写 `reasonCode=QUOTA_5H`（并与原生限额错误 `body` 一起落盘到 `terminal` 事件）：① `result` 严格匹配单行固定格式 `API Error: Request rejected (429) · You have exceeded the 5-hour usage quota. It will reset at ...` 且重置时刻与时区偏移合法；② 该 `result` 终态显式供应商字段同时证明「限流失败 + 明确 `5h`/`18000` 秒窗口 + 已耗尽」。绝不从 `type=error` 中间事件、无关工具、用户消息、普通正文、普通 429 或中断结果推断。Hub 每次发起绑定唯一 `--attempt-id`，防止旧 `attemptId` 或陈旧 `QUOTA_5H` 重复触发；触发后仅切换一次（开发转 `agy / gemini-4-neon-high`，复核转 `agy / claude-opus-5-5-high`），保留失败真实用量与已持久化备用路线，未恢复前重启或恢复继续走该路线。
+
+Kimi 与 GLM 共用同一火山方舟套餐：在 Hub 准备发起独立复核时（仅选路时按需读取，不轮询全扫），若严格核实本工单内存在尚未过期的原生 `cli:claude` 开发 5h 限额失败终态（同项目与 `runId`、`type=terminal`、`stage=develop`、`agent=claude`、`source=cli:claude`、`provenance=live`、`nativeSession=true`、UUID 会话、真实 `attemptId`、`model=kimi-k3-1-pro-261024`、`title=阶段未成功：develop`、明确标记 `reasonCode=QUOTA_5H`（不能为空；旧 CLI 仅有错误正文而无明确标记的一律不采信）、单行固定错误前缀与按实际时区解析一致且在 5h 有效窗内尚未到期的重置时刻，且之后无同套餐 Claude 成功记录），同时当前 `develop` 已由 `agy / gemini-4-neon-high` 真实 `done` 完成，Hub 会直接持久化并派给固定备用独立复核 `agy / claude-opus-5-5-high`，不再请求受限 GLM，仍在真实全量原生回执通过审批闸门后停在人工审批。过重置时刻或确认恢复后再提交新复核版本，自动恢复主路线 `claude / glm-5-4-261123`；绝不因无 `QUOTA_5H` 标记的旧事件、导入事件、其它项目或子任务、对话正文、工具输出、模糊限流或过期证据切换。设计没有备用渠道；条件不完整、备用也失败或元数据形状不认识时只暂停。
+
+### 只读 API 与事件约定
+
+原详情接口新增 `autonomy` 和 `waitingOn`，汇总中原工单链接追加 `#approval`：
+
+- `autonomy.status=queued|launching|running|paused|awaiting_user`；`waitingOn=hub|human-check|user`。
+- `sayhi.hub.max-events`（默认 `5000`）：控制单次详情返回的事件条数上限，并跳过非法文件名、符号链接与超大文件，按文件大小与修改时间缓存解析结果（含跳过项），避免每轮重读海量文件。当有效事件超过上限时，Hub 优先保留真实终态、复核、调度、计量、对话等必要事件，再保留最新普通 `step`/`tool` 步骤，并在返回列表中附一条只读提示（不落盘、无模型计量、不伪造系统状态）。但该机制并非完全无限：若目录文件数触达安全扫描上限、存在被跳过的异常/超大文件，或必要与计量事件本身超过 `max-events`，未扫描或超限裁剪的早期事件将不计入本次详情与汇总用量（审批闸门仍基于清单、产物与回执核验）。如需在预览中翻阅大工单完整动作，启动 Hub 时显式调大 `--sayhi.hub.max-events` 即可。
+- `autonomy.action` 为当前 `design|prepare|develop|collect|review`，`route` 给出固定 Agent/模型路线，`detail` 为安全暂停说明。
+- `events[].reasonCode=QUOTA_5H` 标橙，`WAITING_APPROVAL` 标紫；`autonomy.status=paused` 及其它暂停码标红。Hub 调度事件均标记 `source=hub-autonomy`，实际事件类型为 `type=step`（阶段交接，标题说明调度动作，正文说明 Agent、CLI 调用方式、模型和任务）与 `type=meta`（接单、核实、限额切换、暂停、等待审批等状态记录）。
+- 结论、模型真实终态和用量仍来自原 CLI 事件/回执；调度事件 `agent=Hub` 且用量未知，不能充当审批证据。公开事件不含程序路径、环境变量或完整命令。
+
+持久化文件位于 `autonomy/requests/P/R.json`、`autonomy/state/P/R.json`，隔离副本工作区位于私有 `worktrees/P/R`（同时 `git worktree` 会在原仓库管理区 `.git/worktrees/` 写入 worktree 元数据，不改动原仓库工作区或 HEAD）。Hub 重启后先核对原 PID 与启动时刻，再读 CLI 清单；身份不明或可能仍有孤儿调用时不会自动重发。未显式开启 `sayhi.hub.autonomy.split-review=true` 时，超过原生复核请求上限的补丁会暂停而不截断，Claude 与 Antigravity 复核均不自动分片。
 
 ## 一、从 Codex 当前窗口使用的完整命令
 
@@ -76,10 +142,10 @@ node "$CLI" run resume --project P --run 3f1c0f2a-9c7d-4c1e-8b2a-5d6e7f8091a2
 - 复核阶段只读：不授权 shell，用严格 `--settings` 关闭工具（固定内置值，禁止覆盖），受审补丁由调度端作为材料送入 stdin。
 - 只抽取公开文本与工具名；思考块、工具输入输出、原始参数与环境一律不落盘。用量只在终态记录一次；`usageIncomplete` 或字段缺失记为「用量未知」。
 
-### Claude 显式模型与原生单轮复核
+### Claude 显式模型与原生复核
 
 - 任意阶段显式传 `--model M` 时才给 `claude` 追加同名参数；未传不添加默认模型。开发与复核均遵守这一规则。
-- 所有 `review + claude` 均维持只读启动限制（`--restricted --strict-mcp-config --no-session-persistence --disable-slash-commands --permission-mode dontAsk --tools '' --max-turns 1`）。只有 `review + claude + 显式 --model + 当前 run 已登记补丁` 同时成立时，才将**完整 UTF-8 补丁原样置于 stdin** 并启用严格证据核验与审批回执登记；已登记补丁不可读或摘要与清单不符时会在启动模型前直接阻止，不会降级为无补丁讨论。最终请求超过 175000 字节会在启动模型前拒绝，不截断、不自动分片。无补丁时即使指定模型也只作只读讨论，不注入补丁、不生成审批回执。
+- 所有 `review + claude` 均维持只读启动限制（`--restricted --setting-sources user --strict-mcp-config --no-session-persistence --disable-slash-commands --permission-mode dontAsk --tools '' --max-turns 1`）。只有 `review + claude + 显式 --model + 当前 run 已登记补丁` 同时成立时，才将**完整 UTF-8 补丁原样置于 stdin** 并启用严格证据核验与审批回执登记；已登记补丁不可读或摘要与清单不符时会在启动模型前直接阻止，不会降级为无补丁讨论。最终原始 UTF-8 请求超过 175000 字节时默认在启动模型前拒绝，不截断、不自动分片；仅显式加 `--split-review` 时按既有完整文件边界执行严格分片复核并登记含 `coverage` 的 `CLAUDE_CODE` 原生回执。无补丁时即使指定模型也只作只读讨论，不注入补丁、不生成审批回执。
 - 严格协议处理 `system/subtype=init`、`assistant` 与唯一 `type=result`：必须给出一致的 UUID `session_id` 和真实模型；终态 `model`（或唯一 `modelUsage` 键）、初始化模型、回复模型与显式请求模型必须一致，字段冲突、多个 `modelUsage` 模型、重复终态均拒绝。`result.subtype=success`、`is_error=false`、进程退出码 0、`num_turns=1`、工具数 0（含 `tool_use`、`server_tool_use`、`mcp_tool_use` 及服务端工具计数）、`permission_denials` 必须实际存在且为空数组；缺失或冲突证据均不默认成功。
 - 模型回复第一行只能是 `PASS` 或 `CHANGES_REQUESTED`，第二行只能是被审补丁的完整 64 位 sha256，第三行起为复核正文；正文内以 `BLOCK:` 开头的行计为阻断项。CLI 登记前核对第二行与当前补丁真实字节摘要。
 - 原生回执以 `source=native-review`、`runtime=CLAUDE_CODE`、`agent=claude` 登记，并绑定项目、run、本轮 review attempt、补丁摘要、显式请求模型和真实会话。复核会话不得复用本任务设计或开发会话；Hub 在展示审批状态及本人提交审批前都会重新核对当前清单、补丁与回执摘要，并核验 `turns`/`tools`/`denied`/`exitCode`/`blocking` 为真实整数。
@@ -159,7 +225,7 @@ Hook 行为边界：
 
 ### 大补丁分片复核：显式开关、完整覆盖与调用成本
 
-Antigravity 可能对长输入静默截断，因此 `review + agy` 会按**最终一行 stream-json UTF-8 请求**（包含 JSON 信封，而非仅补丁文本）预检：
+大补丁不得静默截断，因此 `review + agy`（按**最终一行 stream-json UTF-8 请求**，含 JSON 信封）与 `review + claude + 显式 --model`（在已登记补丁时按**最终原始 UTF-8 提示词**）均按 **175000 字节**上限严格预检：
 
 - 请求不超过 **175000 字节**：仍按原流程只调用一次；即使给了 `--split-review`，小补丁也不增加调用。
 - 超过该值且未给开关：默认退出，不启动模型、不写运行状态，并提示 `--split-review`。绝不截断后发送。
@@ -185,9 +251,9 @@ node "$CLI" run start --project "$P" --run "$R" --stage review --client agy \
 2. 第三行严格为 `COVERED <本片sha256>`。摘要只在原文后的尾标提供，因此截掉后段就无法通过回显校验；
 3. 最后一片另须第四行 `FULL_PATCH <完整补丁sha256>`。它收到前片真实 PASS 的只读摘要（真实会话、模型、终态、片 sha256、审查要点），必须检查跨模块并给全量结论。
 
-前片无阻断 PASS 只登记公开独立 `terminal` 事件及真实用量，不生成 receipt、不进入 `awaiting_user`。前片失败、`CHANGES_REQUESTED` 或含 `BLOCK:` 会立即停止，后续片不发送、不自动重试。只有最后一片通过严格协议和覆盖校验的真实全量结论才进入 `saveReceipt`；最后一片为 `CHANGES_REQUESTED` 时仍保持该结论。有效全量回执的 `coverage` 记录片数及所有片 sha256。
+前片无阻断 PASS 只登记公开独立 `terminal` 事件及真实用量，不生成 receipt、不进入 `awaiting_user`。每片都必须满足严格协议与独立会话约束（不得复用本任务设计/开发会话或前片会话，Claude 另须匹配显式 `requestedModel`）；前片失败、`CHANGES_REQUESTED` 或含 `BLOCK:` 会立即停止，后续片不发送、不自动重试，其中 Claude 确证 5h 限额记录 `reasonCode=QUOTA_5H`。只有最后一片通过严格协议和覆盖校验的真实全量结论才进入 `saveReceipt`（`agy` 记 `ANTIGRAVITY`，`claude` 记 `CLAUDE_CODE` 及 `requestedModel` 等完整严格字段）；最后一片为 `CHANGES_REQUESTED` 时仍保持该结论。有效全量回执的 `coverage` 记录片数及所有片 sha256。
 
-显式续验会复用同一完整补丁、同一分片边界下由本 CLI 已核实的 live 前片 PASS，不自动重发这些片；失败片及后续片仍须真实调用。每片真实用量只记一次：最终有效 live 回执承担最后一片用量，终态事件不重复计量。
+显式续验仅复用同一客户端、同一模型、同一完整补丁与分片边界下由本 CLI 已核实的 live 无阻断 PASS 前片，不自动重发这些片，也不跨模型或混入外部导入/失败结果；同补丁已有 `CHANGES_REQUESTED` 或 `BLOCK` 时禁止原补丁重试。失败片及后续片仍须真实调用，每次调用真实用量只记一次：最终有效 live 回执承担最后一片用量，终态事件不重复计量。
 
 调度端也可导入真实分片回执：`import review --file -` 接受按序 JSON 数组，每项字段与单份回执相同，`result` 使用上述三行/四行协议。数组片数、顺序、每片 sha256 必须与当前补丁按同一算法重新计算的完整文件分组完全一致，会话不得重复。所有项先验证完毕再登记；前片必须是无阻断 PASS，最终只采用最后一份带 `FULL_PATCH` 的回执。前片记为独立终态与用量，live 与 import 以会话、补丁和片摘要去重，避免重复记费。
 
