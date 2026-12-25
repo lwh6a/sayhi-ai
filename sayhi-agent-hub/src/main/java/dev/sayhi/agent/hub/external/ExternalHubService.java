@@ -324,10 +324,14 @@ public class ExternalHubService {
                   bundle.gate().reviewSha256(),
                   bundle.gate().ready());
           String decidedState = decisionState(decisionViews);
-          String state =
-              !decidedState.isBlank()
-                  ? decidedState
-                  : (bundle.gate().ready() ? "awaiting-approval" : text(m, "state"));
+          List<ExternalHubModels.StageView> stages =
+              deriveStages(
+                  m,
+                  List.of(),
+                  List.of(),
+                  currentReviewPassed(bundle),
+                  currentReviewChanges(bundle));
+          String state = runState(m, bundle, decidedState, stages, null);
           out.add(summary(pid, rid, m, state, text(m, "currentStage")));
         } catch (RuntimeException ignored) {
           // 忽略损坏的 run
@@ -387,8 +391,23 @@ public class ExternalHubService {
     return best;
   }
 
-  /** 放行只依据回执产物与补丁真实字节；只读时间线导入事件不能伪造放行。 */
+  private static boolean isExactInt(JsonNode parent, String field) {
+    JsonNode v = parent.path(field);
+    return v.isIntegralNumber() && v.canConvertToInt();
+  }
+
+  private static int exactInt(JsonNode parent, String field, int fallback) {
+    JsonNode v = parent.path(field);
+    return v.isIntegralNumber() && v.canConvertToInt() ? v.intValue() : fallback;
+  }
+
   private Bundle review(Path runDir, JsonNode manifest) {
+    return review(runDir, manifest, null);
+  }
+
+  /** 放行只依据回执产物与补丁真实字节；只读时间线导入事件不能伪造放行。 */
+  private Bundle review(
+      Path runDir, JsonNode manifest, List<ExternalHubModels.EventView> loadedEvents) {
     List<String> problems = new ArrayList<>();
     List<ExternalHubModels.DiffLine> diff = List.of();
     String patchSha = "";
@@ -442,105 +461,179 @@ public class ExternalHubService {
     } else {
       try {
         byte[] bytes = readBytes(safeChild(runDir, "artifacts").resolve(rec.file()));
-        reviewSha = sha256(bytes);
-        if (!rec.sha256().equalsIgnoreCase(reviewSha)) {
+        String actualReviewSha = sha256(bytes);
+        boolean receiptDigestOk = rec.sha256().equalsIgnoreCase(actualReviewSha);
+        if (!receiptDigestOk) {
           problems.add("清单登记的回执摘要与实际字节不一致");
         }
         JsonNode n = mapper.readTree(new String(bytes, StandardCharsets.UTF_8));
-        String verdict = text(n, "verdict");
         String claimed = text(n, "patchSha256");
-        String source = text(n, "source");
-        String sessionId = text(n, "sessionId");
-        String runtime = text(n, "runtime");
-        String model = text(n, "model");
-        String status = text(n, "status");
-        int turns = n.path("turns").asInt(-1);
-        int tools = n.path("tools").asInt(-1);
-        int denied = n.path("denied").asInt(-1);
-        int exitCode = n.path("exitCode").asInt(-1);
-        int blocking = n.path("blocking").asInt(0);
-        review =
-            new ExternalHubModels.ReviewView(
-                true,
-                verdict,
-                claimed,
-                model,
-                sessionId,
-                runtime,
-                turns,
-                tools,
-                denied,
-                exitCode,
-                blocking,
-                text(n, "body"),
-                reviewSha,
-                text(n, "receivedAt"),
-                source);
-        // 只认两种真实回执：本机直调 native-review 与调度端导入复核 scheduler-review。
-        if (!"scheduler-review".equals(source) && !"native-review".equals(source)) {
-          problems.add("回执来源不可信");
-        }
-        if (!"ANTIGRAVITY".equals(runtime)) {
-          problems.add("回执 runtime 非 ANTIGRAVITY");
-        }
-        if (!UUID_RE.matcher(sessionId).matches()) {
-          problems.add("回执 sessionId 非 UUID");
-        }
-        if (model.isBlank()) {
-          problems.add("回执缺少 model");
-        }
-        if (!"SUCCESS".equals(status)) {
-          problems.add("回执 status 非 SUCCESS");
-        }
-        if (turns != 1) {
-          problems.add("回执 turns 非 1");
-        }
-        if (tools != 0) {
-          problems.add("回执 tools 非 0");
-        }
-        if (denied != 0) {
-          problems.add("回执 denied 非 0");
-        }
-        if (exitCode != 0) {
-          problems.add("回执 execution.exitCode 非 0");
-        }
-        if (!claimed.matches("^[a-f0-9]{64}$")) {
-          problems.add("回执 patchSha256 非完整摘要");
-        }
+        boolean validClaimed = claimed.matches("^[a-f0-9]{64}$");
         if (patchSha.isBlank()) {
+          if (!validClaimed) {
+            problems.add("回执 patchSha256 非完整摘要");
+          }
           problems.add("无法核对补丁摘要");
+        } else if (!validClaimed) {
+          problems.add("回执 patchSha256 非完整摘要，无法核对当前补丁，需重新复核");
         } else if (!claimed.equals(patchSha)) {
-          problems.add("回执 patch sha256 与补丁真实字节不一致");
-        }
-        if ("native-review".equals(source)) {
-          // 本机直调回执必须与清单复核阶段逐项对应：done / agy / 同会话 / 同模型 / exitCode=0 / terminal=result。
-          JsonNode rs = manifest.path("stages").path("review");
-          if (!"done".equals(text(rs, "status"))) {
-            problems.add("清单复核阶段未完成");
+          problems.add(
+              "最新独立复核回执对应另一份补丁 "
+                  + claimed.substring(0, 12)
+                  + "，当前补丁 "
+                  + patchSha.substring(0, 12)
+                  + " 需重新复核");
+        } else if (receiptDigestOk) {
+          reviewSha = actualReviewSha;
+          String verdict = text(n, "verdict");
+          String source = text(n, "source");
+          String sessionId = text(n, "sessionId");
+          String runtime = text(n, "runtime");
+          String model = text(n, "model");
+          String status = text(n, "status");
+          boolean schedulerReceipt = "scheduler-review".equals(source);
+          boolean nativeReceipt = "native-review".equals(source);
+          boolean claudeNative = nativeReceipt && "CLAUDE_CODE".equals(runtime);
+          boolean agyNative = nativeReceipt && "ANTIGRAVITY".equals(runtime);
+          int turns = claudeNative ? exactInt(n, "turns", -1) : n.path("turns").asInt(-1);
+          int tools = claudeNative ? exactInt(n, "tools", -1) : n.path("tools").asInt(-1);
+          int denied = claudeNative ? exactInt(n, "denied", -1) : n.path("denied").asInt(-1);
+          int exitCode = claudeNative ? exactInt(n, "exitCode", -1) : n.path("exitCode").asInt(-1);
+          int blocking = claudeNative ? exactInt(n, "blocking", -1) : n.path("blocking").asInt(0);
+          review =
+              new ExternalHubModels.ReviewView(
+                  true,
+                  verdict,
+                  claimed,
+                  model,
+                  sessionId,
+                  runtime,
+                  turns,
+                  tools,
+                  denied,
+                  exitCode,
+                  blocking,
+                  text(n, "body"),
+                  reviewSha,
+                  text(n, "receivedAt"),
+                  source);
+          // 旧调度导入与旧 agy 原生规则不变；Claude 只接受本机 native-review，绝不放宽外部导入。
+          if (!schedulerReceipt && !nativeReceipt) {
+            problems.add("回执来源不可信");
           }
-          if (!"agy".equals(text(rs, "client"))) {
-            problems.add("清单复核阶段客户端非 agy");
+          if (schedulerReceipt && !"ANTIGRAVITY".equals(runtime)) {
+            problems.add("调度导入回执 runtime 非 ANTIGRAVITY");
           }
-          if (sessionId.isBlank() || !sessionId.equals(text(rs, "sessionId"))) {
-            problems.add("回执会话与清单复核阶段不一致");
+          if (nativeReceipt && !agyNative && !claudeNative) {
+            problems.add("本机回执 runtime 不受信任");
           }
-          if (model.isBlank() || !model.equals(text(rs, "model"))) {
-            problems.add("回执模型与清单复核阶段不一致");
+          if (!UUID_RE.matcher(sessionId).matches()) {
+            problems.add("回执 sessionId 非 UUID");
           }
-          if (rs.path("exitCode").asInt(-1) != 0) {
-            problems.add("清单复核阶段退出码非 0");
+          if (model.isBlank()) {
+            problems.add("回执缺少 model");
           }
-          if (!"result".equals(text(rs, "terminal"))) {
-            problems.add("清单复核阶段终态非 result");
+          if (!"SUCCESS".equals(status)) {
+            problems.add("回执 status 非 SUCCESS");
           }
-        }
-        if (!"PASS".equals(verdict)) {
-          blocked = true;
-          problems.add("复核结论为 " + (verdict.isBlank() ? "未知" : verdict));
-        }
-        if (blocking > 0) {
-          blocked = true;
-          problems.add("存在阻断项 " + blocking + " 条");
+          if (turns != 1) {
+            problems.add("回执 turns 非 1");
+          }
+          if (tools != 0) {
+            problems.add("回执 tools 非 0");
+          }
+          if (denied != 0) {
+            problems.add("回执 denied 非 0");
+          }
+          if (exitCode != 0) {
+            problems.add("回执 execution.exitCode 非 0");
+          }
+          if (nativeReceipt) {
+            // 本机回执与当前清单逐项对应；Claude 额外绑定项目、run、attempt、显式请求模型和独立会话。
+            JsonNode rs = manifest.path("stages").path("review");
+            String expectedClient = claudeNative ? "claude" : "agy";
+            if (!"done".equals(text(rs, "status"))) {
+              problems.add("清单复核阶段未完成");
+            }
+            if (!expectedClient.equals(text(rs, "client"))) {
+              problems.add("清单复核阶段客户端非 " + expectedClient);
+            }
+            if (sessionId.isBlank() || !sessionId.equals(text(rs, "sessionId"))) {
+              problems.add("回执会话与清单复核阶段不一致");
+            }
+            if (model.isBlank() || !model.equals(text(rs, "model"))) {
+              problems.add("回执模型与清单复核阶段不一致");
+            }
+            if (rs.path("exitCode").asInt(-1) != 0) {
+              problems.add("清单复核阶段退出码非 0");
+            }
+            if (!"result".equals(text(rs, "terminal"))) {
+              problems.add("清单复核阶段终态非 result");
+            }
+            if (claudeNative) {
+              String attemptId = text(n, "attemptId");
+              if (!"claude".equals(text(n, "agent"))) {
+                problems.add("Claude 回执 agent 非 claude");
+              }
+              if (text(manifest, "projectId").isBlank()
+                  || !text(manifest, "projectId").equals(text(n, "projectId"))
+                  || text(manifest, "runId").isBlank()
+                  || !text(manifest, "runId").equals(text(n, "runId"))) {
+                problems.add("Claude 回执未绑定当前项目与 run");
+              }
+              if (!UUID_RE.matcher(attemptId).matches()
+                  || !attemptId.equals(text(rs, "attemptId"))) {
+                problems.add("Claude 回执 attempt 与本轮清单不一致");
+              }
+              String requestedModel = text(n, "requestedModel");
+              if (requestedModel.isBlank() || !requestedModel.equals(model)) {
+                problems.add("Claude 回执真实模型与显式请求模型不一致");
+              }
+              if (!isExactInt(n, "blocking") || blocking < 0) {
+                problems.add("Claude 回执缺少真实阻断项计数");
+              }
+              if (!isExactInt(rs, "exitCode")) {
+                problems.add("清单复核阶段退出码非真实整数");
+              }
+              if (!sessionId.isBlank()) {
+                Set<String> reusedStages = new java.util.LinkedHashSet<>();
+                for (String earlier : List.of("design", "develop")) {
+                  String earlierSession = text(manifest.path("stages").path(earlier), "sessionId");
+                  if (sessionId.equals(earlierSession)) {
+                    reusedStages.add(earlier);
+                  }
+                }
+                if (reusedStages.isEmpty()) {
+                  String manifestPid = text(manifest, "projectId");
+                  String manifestRid = text(manifest, "runId");
+                  List<ExternalHubModels.EventView> history =
+                      loadedEvents != null
+                          ? loadedEvents
+                          : (!manifestPid.isBlank() && !manifestRid.isBlank()
+                              ? events(runDir, manifestPid, manifestRid)
+                              : List.of());
+                  for (ExternalHubModels.EventView ev : history) {
+                    String evStage = stageOf(ev);
+                    if (("design".equals(evStage) || "develop".equals(evStage))
+                        && sessionId.equals(ev.sessionId())) {
+                      reusedStages.add(evStage);
+                    }
+                  }
+                }
+                for (String earlier : reusedStages) {
+                  problems.add("Claude 复核复用了本任务" + earlier + "会话");
+                }
+              }
+            }
+          }
+          if (!"PASS".equals(verdict)) {
+            blocked = true;
+            problems.add("复核结论为 " + (verdict.isBlank() ? "未知" : verdict));
+          }
+          if (blocking > 0) {
+            blocked = true;
+            problems.add("存在阻断项 " + blocking + " 条");
+          }
         }
       } catch (IOException | ResponseStatusException e) {
         problems.add("回执产物不可读");
@@ -1000,17 +1093,16 @@ public class ExternalHubService {
   }
 
   private static boolean isFinalEvent(ExternalHubModels.EventView e) {
-    return ("terminal".equals(e.type()) || "review".equals(e.type()))
-        && e.tokens() != null
-        && e.tokens().known();
+    // 完成状态只看真实终态，不与用量是否上报耦合。
+    return terminalEvent(e);
   }
 
   /** 同一原生会话同一阶段只保留最近一条真实终态；review 与 terminal 不双算。 */
   private static List<ExternalHubModels.EventView> finalEvents(List<ExternalHubModels.EventView> all) {
     Map<String, ExternalHubModels.EventView> picked = new LinkedHashMap<>();
     for (ExternalHubModels.EventView e : all) {
-      if (!isFinalEvent(e) || isCodexMeter(e)) {
-        continue;
+      if (!isFinalEvent(e) || e.tokens() == null || !e.tokens().known() || isCodexMeter(e)) {
+        continue; // 未知用量仍有终态语义，但不进入已知用量聚合。
       }
       String key =
           e.sessionId().isEmpty() ? "id:" + e.eventId() : "s:" + e.sessionId() + "\n" + stageOf(e);
@@ -1136,6 +1228,85 @@ public class ExternalHubService {
         && ("CHANGES_REQUESTED".equalsIgnoreCase(verdict) || bundle.review().blocking() > 0);
   }
 
+  /** 列表与详情共用同一套优先级；列表传空事件推导，避免逐任务读取全部历史。 */
+  private static String runState(
+      JsonNode m,
+      Bundle bundle,
+      String decidedState,
+      List<ExternalHubModels.StageView> stages,
+      ExternalHubModels.EventView tail) {
+    if (!decidedState.isBlank()) {
+      return decidedState;
+    }
+    if (bundle.gate().ready()) {
+      return "awaiting-approval";
+    }
+    String manifestState = text(m, "state").trim();
+    // 审批状态只凭绑定当前补丁与复核回执的有效决定输出，忽略清单中失去绑定的 approved/rejected。
+    if ("approved".equalsIgnoreCase(manifestState) || "rejected".equalsIgnoreCase(manifestState)) {
+      manifestState = "";
+    }
+    int done = 0;
+    boolean failed = false;
+    boolean changes = currentReviewChanges(bundle);
+    boolean attemptActive = !text(m, "activeAttemptId").isBlank();
+    boolean working =
+        stages.isEmpty() && attemptActive && "running".equalsIgnoreCase(manifestState);
+    for (ExternalHubModels.StageView sv : stages) {
+      String st = sv.status() == null ? "" : sv.status().trim().toLowerCase();
+      if (st.equals("done")
+          || st.equals("completed")
+          || st.equals("success")
+          || st.equals("succeeded")
+          || st.equals("finished")) {
+        done += 1;
+      } else if (st.equals("changes_requested")
+          || st.equals("changes-requested")
+          || st.equals("needs_changes")) {
+        changes = true;
+      } else if (explicitFailureStatus(st)) {
+        failed = true;
+      } else if (st.equals("running")) {
+        working = true;
+      }
+    }
+    if (explicitFailureStatus(manifestState) && (!working || !attemptActive)) {
+      failed = true;
+    }
+    if (failed) {
+      return "failed";
+    }
+    if (changes
+        && tail != null
+        && changesFinal(tail)
+        && text(m, "activeAttemptId").isBlank()) {
+      return "changes-requested";
+    }
+    if (working) {
+      return "running";
+    }
+    if (changes) {
+      return "changes-requested";
+    }
+    if (done == STAGES.size() && currentReviewPassed(bundle)) {
+      return "completed";
+    }
+    if (done == STAGES.size() && latest(m, "patch") == null && !attemptActive) {
+      return "discussion-complete";
+    }
+    if (latest(m, "patch") != null) {
+      return "patch-unready";
+    }
+    if (manifestState.isBlank()) {
+      return "created";
+    }
+    // 非活动阶段完成只表示等待下一步，不能沿用陈旧 in_progress 显示“进行中”。
+    if (manifestState.equalsIgnoreCase("running") || manifestState.equalsIgnoreCase("in_progress")) {
+      return "waiting";
+    }
+    return manifestState;
+  }
+
   private static List<ExternalHubModels.StageView> deriveStages(
       JsonNode m,
       List<ExternalHubModels.EventView> all,
@@ -1144,40 +1315,68 @@ public class ExternalHubService {
       boolean reviewChanges) {
     List<ExternalHubModels.StageView> out = new ArrayList<>();
     JsonNode stageNode = m.path("stages");
+    boolean patchPresent = latest(m, "patch") != null;
+    String activeAttemptId = text(m, "activeAttemptId");
+    String currentStage = text(m, "currentStage");
     for (String name : STAGES) {
       JsonNode s = stageNode.path(name);
+      String status = text(s, "status");
+      String stageAttemptId = text(s, "attemptId");
+      boolean currentReviewResult = name.equals("review") && (reviewPassed || reviewChanges);
+      boolean hasActiveEvent = false;
+      if (!activeAttemptId.isBlank()) {
+        for (ExternalHubModels.EventView e : all) {
+          if (name.equals(stageOf(e))
+              && !isCodexMeter(e)
+              && !"usage".equals(e.type())
+              && activeAttemptId.equals(e.attemptId())) {
+            hasActiveEvent = true;
+            break;
+          }
+        }
+      }
+      boolean currentAttempt =
+          !activeAttemptId.isBlank()
+              && (activeAttemptId.equals(stageAttemptId)
+                  || (stageAttemptId.isBlank() && (hasActiveEvent || name.equals(currentStage))));
+      String attemptScope = currentAttempt ? activeAttemptId : stageAttemptId;
+      boolean resetPending =
+          !s.isMissingNode()
+              && "pending".equalsIgnoreCase(status)
+              && attemptScope.isBlank()
+              && !currentReviewResult;
       ExternalHubModels.EventView last = null;
       ExternalHubModels.EventView lastStart = null;
       ExternalHubModels.EventView lastTerm = null;
-      for (ExternalHubModels.EventView e : all) {
-        if (!name.equals(stageOf(e)) || isCodexMeter(e) || "usage".equals(e.type())) {
-          continue;
-        }
-        if (last == null || e.time().compareTo(last.time()) >= 0) {
-          last = e;
-        }
-        if (isStartEvent(e) && (lastStart == null || e.time().compareTo(lastStart.time()) >= 0)) {
-          lastStart = e;
-        }
-        if (terminalEvent(e) && laterTerminal(e, lastTerm)) {
-          lastTerm = e;
+      if (!resetPending) {
+        for (ExternalHubModels.EventView e : all) {
+          if (!name.equals(stageOf(e)) || isCodexMeter(e) || "usage".equals(e.type())) {
+            continue;
+          }
+          if (!attemptScope.isBlank() && !attemptScope.equals(e.attemptId())) {
+            continue;
+          }
+          if (last == null || e.time().compareTo(last.time()) >= 0) {
+            last = e;
+          }
+          if (isStartEvent(e)
+              && (lastStart == null || e.time().compareTo(lastStart.time()) >= 0)) {
+            lastStart = e;
+          }
+          if (terminalEvent(e) && laterTerminal(e, lastTerm)) {
+            lastTerm = e;
+          }
         }
       }
-      ExternalHubModels.EventView fin = null;
       Sum acc = new Sum();
       for (ExternalHubModels.EventView e : finals) {
-        if (!name.equals(stageOf(e))) {
-          continue;
+        if (name.equals(stageOf(e))) {
+          add(acc, e.tokens()); // 阶段累计用量（含此前尝试）
         }
-        if (fin == null || e.time().compareTo(fin.time()) >= 0) {
-          fin = e; // 同阶段多个会话取最近终态
-        }
-        add(acc, e.tokens()); // 阶段累计用量
       }
       if (s.isMissingNode() && last == null) {
         continue;
       }
-      String status = text(s, "status");
       String client = text(s, "client");
       String model = text(s, "model");
       String sessionId = text(s, "sessionId");
@@ -1192,20 +1391,20 @@ public class ExternalHubService {
       if (acc.rows > 0) {
         tk = view(acc, "阶段累计");
       }
-      if (fin != null) {
+      if (lastTerm != null) {
         if (client.isBlank()) {
-          client = canonicalAgent(fin.agent());
+          client = canonicalAgent(lastTerm.agent());
         }
         if (model.isBlank()) {
-          model = fin.model();
+          model = lastTerm.model();
         }
         if (sessionId.isBlank()) {
-          sessionId = fin.sessionId();
+          sessionId = lastTerm.sessionId();
         }
-        if (endedAt.isBlank()) {
-          endedAt = fin.time();
+        if (endedAt.isBlank() && !partialGroupFinal(lastTerm)) {
+          endedAt = lastTerm.time();
         }
-        source = "import".equals(fin.provenance()) ? "import" : "live";
+        source = "import".equals(lastTerm.provenance()) ? "import" : "live";
       } else if (last != null) {
         if (client.isBlank()) {
           client = canonicalAgent(last.agent());
@@ -1221,13 +1420,6 @@ public class ExternalHubService {
       if (!client.isBlank()) {
         client = canonicalAgent(client);
       }
-      boolean newActivity = false;
-      String activeAttemptId = text(m, "activeAttemptId");
-      boolean currentAttempt =
-          !activeAttemptId.isBlank()
-              && (activeAttemptId.equals(text(s, "attemptId"))
-                  || (lastStart != null && activeAttemptId.equals(lastStart.attemptId()))
-                  || name.equals(text(m, "currentStage")));
       boolean activeRunning =
           currentAttempt
               && ("running".equalsIgnoreCase(status)
@@ -1247,8 +1439,7 @@ public class ExternalHubService {
       boolean manifestFailure =
           explicitFailureStatus(status) || explicitFailureStatus(text(m, "state"));
       boolean abnormalExit = exit != null && exit != 0;
-      boolean currentReviewResult = name.equals("review") && (reviewPassed || reviewChanges);
-      newActivity =
+      boolean newActivity =
           !activeRunning
               && !doneStatus
               && !startTime.isBlank()
@@ -1282,6 +1473,9 @@ public class ExternalHubService {
             } else if (!doneStatus) {
               status = "waiting";
             }
+          } else if (doneStatus && !patchPresent) {
+            // 无补丁的普通讨论不按终态正文猜测审核结论，也不因重发终态重开已完成阶段。
+            status = "done";
           } else if (changesFinal(lastTerm)) {
             status = "changes-requested";
           } else if (okFinal(lastTerm)) {
@@ -1313,7 +1507,7 @@ public class ExternalHubService {
               client,
               model,
               sessionId,
-              text(s, "attemptId"),
+              attemptScope,
               startedAt,
               endedAt,
               exit,
@@ -1350,7 +1544,7 @@ public class ExternalHubService {
     List<ExternalHubModels.EventView> meters = codexMeters(all);
     boolean codexCaptured = !meters.isEmpty();
     ExternalHubModels.UsageView usage = usageOf(finals, meters, codexCaptured);
-    Bundle bundle = review(runDir, m);
+    Bundle bundle = review(runDir, m, all);
     boolean reviewPassed = currentReviewPassed(bundle);
     boolean reviewChanges = currentReviewChanges(bundle);
     List<ExternalHubModels.StageView> stages =
@@ -1393,66 +1587,8 @@ public class ExternalHubService {
       }
     }
 
-    // 当前摘要已有有效决定时显示决定结果；否则可审批即待本人审批。
-    String manifestState = text(m, "state");
-    String state;
-    if (!decidedState.isBlank()) {
-      state = decidedState;
-    } else if (bundle.gate().ready()) {
-      state = "awaiting-approval";
-    } else {
-      int done = 0;
-      boolean failed = false;
-      boolean changes = reviewChanges;
-      boolean attemptActive = !text(m, "activeAttemptId").isBlank();
-      boolean active =
-          stages.isEmpty() && attemptActive && "running".equalsIgnoreCase(manifestState);
-      boolean working = active;
-      for (ExternalHubModels.StageView sv : stages) {
-        String st = sv.status() == null ? "" : sv.status().trim().toLowerCase();
-        if (st.equals("done")
-            || st.equals("completed")
-            || st.equals("success")
-            || st.equals("succeeded")
-            || st.equals("finished")) {
-          done += 1;
-        } else if (st.equals("changes_requested")
-            || st.equals("changes-requested")
-            || st.equals("needs_changes")) {
-          changes = true;
-        } else if (explicitFailureStatus(st)) {
-          failed = true;
-        } else if (!st.equals("pending")) {
-          active = true;
-          if (st.equals("running")) {
-            working = true;
-          }
-        }
-      }
-      if (explicitFailureStatus(manifestState) && (!working || !attemptActive)) {
-        failed = true;
-      }
-      if (failed) {
-        state = "failed";
-      } else if (changes
-          && tail != null
-          && changesFinal(tail)
-          && text(m, "activeAttemptId").isBlank()) {
-        state = "changes-requested";
-      } else if (working) {
-        state = "running";
-      } else if (changes) {
-        state = "changes-requested";
-      } else if (active) {
-        state = "running";
-      } else if (done == STAGES.size() && reviewPassed) {
-        state = "completed";
-      } else if (done > 0) {
-        state = "running";
-      } else {
-        state = manifestState.isBlank() ? "created" : manifestState;
-      }
-    }
+    // 当前摘要已有有效决定时显示决定结果；其余状态与列表共用同一推导。
+    String state = runState(m, bundle, decidedState, stages, tail);
 
     // 当前阶段只跟随最近的有效业务阶段，单纯调度计量不能覆盖开发或复核阶段。
     String currentStage = tail == null ? text(m, "currentStage") : stageOf(tail);

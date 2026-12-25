@@ -56,7 +56,7 @@ node "$CLI" run resume --project P --run 3f1c0f2a-9c7d-4c1e-8b2a-5d6e7f8091a2
 
 | 客户端 | 实际 argv（bin 之后） | 终态判定 | 规范化用量 |
 | --- | --- | --- | --- |
-| `claude` | `-p --output-format stream-json --verbose` | `type=result` 且 `is_error!=true` 且退出码 0 | `input+output+cache_read+cache_creation` |
+| `claude` | `-p --output-format stream-json --verbose`（`--stage review` 固定启用只读单轮禁工具参数；仅显式传入时追加 `--model M`） | `type=result` 且 `is_error!=true`（严格复核要求 `is_error=false`）且退出码 0 | `input+output+cache_read+cache_creation` |
 | `mcode` | `exec --input - --output-format stream-json --model minimax/MiniMax-M4 --advisor off --permission smart --no-ptc` | `exec.completed.result.status=succeeded` 且退出码 0 | `usage.totalTokens`（已含缓存，不再相加） |
 | `agy` | `--no-server --sandbox --mode accept-edits --disable-slash-commands --input-format stream-json --output-format stream-json`（`--stage review` 时追加 `--settings <严格 JSON>`） | `result.status=SUCCESS` 且退出码 0 | `input+output+cache_read`（`total_tokens` 不含缓存） |
 
@@ -66,6 +66,15 @@ node "$CLI" run resume --project P --run 3f1c0f2a-9c7d-4c1e-8b2a-5d6e7f8091a2
 - **不会因为 exit=0 就认定成功**：必须收到真实终态事件且终态成功；缺终态记为 `unknown`→阶段 `interrupted`。
 - 复核阶段只读：不授权 shell，用严格 `--settings` 关闭工具（固定内置值，禁止覆盖），受审补丁由调度端作为材料送入 stdin。
 - 只抽取公开文本与工具名；思考块、工具输入输出、原始参数与环境一律不落盘。用量只在终态记录一次；`usageIncomplete` 或字段缺失记为「用量未知」。
+
+### Claude 显式模型与原生单轮复核
+
+- 任意阶段显式传 `--model M` 时才给 `claude` 追加同名参数；未传不添加默认模型。开发与复核均遵守这一规则。
+- 所有 `review + claude` 均维持只读启动限制（`--restricted --strict-mcp-config --no-session-persistence --disable-slash-commands --permission-mode dontAsk --tools '' --max-turns 1`）。只有 `review + claude + 显式 --model + 当前 run 已登记补丁` 同时成立时，才将**完整 UTF-8 补丁原样置于 stdin** 并启用严格证据核验与审批回执登记；已登记补丁不可读或摘要与清单不符时会在启动模型前直接阻止，不会降级为无补丁讨论。最终请求超过 175000 字节会在启动模型前拒绝，不截断、不自动分片。无补丁时即使指定模型也只作只读讨论，不注入补丁、不生成审批回执。
+- 严格协议处理 `system/subtype=init`、`assistant` 与唯一 `type=result`：必须给出一致的 UUID `session_id` 和真实模型；终态 `model`（或唯一 `modelUsage` 键）、初始化模型、回复模型与显式请求模型必须一致，字段冲突、多个 `modelUsage` 模型、重复终态均拒绝。`result.subtype=success`、`is_error=false`、进程退出码 0、`num_turns=1`、工具数 0（含 `tool_use`、`server_tool_use`、`mcp_tool_use` 及服务端工具计数）、`permission_denials` 必须实际存在且为空数组；缺失或冲突证据均不默认成功。
+- 模型回复第一行只能是 `PASS` 或 `CHANGES_REQUESTED`，第二行只能是被审补丁的完整 64 位 sha256，第三行起为复核正文；正文内以 `BLOCK:` 开头的行计为阻断项。CLI 登记前核对第二行与当前补丁真实字节摘要。
+- 原生回执以 `source=native-review`、`runtime=CLAUDE_CODE`、`agent=claude` 登记，并绑定项目、run、本轮 review attempt、补丁摘要、显式请求模型和真实会话。复核会话不得复用本任务设计或开发会话；Hub 在展示审批状态及本人提交审批前都会重新核对当前清单、补丁与回执摘要，并核验 `turns`/`tools`/`denied`/`exitCode`/`blocking` 为真实整数。
+- `usage` 四项齐全时才形成已知 Token 合计；回执只保留必要的模型与计量数字，不保存原始未筛选 JSON，不重复保存 `modelUsage`，缺字段记「未上报（非 0）」，不补零，也不阻断 Claude 回执登记。有效回执承担一次终态计量，同源 terminal 不重复累计；复核失败仍保留真实终态用量。页面展示的客户端和模型不代表套餐或计费归属。
 
 ## 三、Codex Hooks：配置、显式绑定、撤销
 

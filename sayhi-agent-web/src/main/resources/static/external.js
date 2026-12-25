@@ -63,6 +63,10 @@
     awaiting_review: '待复核',
     done: '已完成',
     completed: '已完成',
+    'discussion-complete': '讨论已结束',
+    'patch-unready': '补丁待复核',
+    review_recorded: '复核已记录',
+    awaiting_user: '待本人审批',
     success: '已完成',
     succeeded: '已完成',
     finished: '已收尾',
@@ -179,9 +183,9 @@
 
   function dotClass(status) {
     var s = String(status === null || status === undefined ? '' : status).toLowerCase();
-    if (s === 'done' || s === 'completed' || s === 'success' || s === 'succeeded' || s === 'finished' || s === 'approved') return 'dot ok';
+    if (s === 'done' || s === 'completed' || s === 'discussion-complete' || s === 'success' || s === 'succeeded' || s === 'finished' || s === 'approved') return 'dot ok';
     if (s === 'failed' || s === 'error' || s === 'blocked' || s === 'rejected' || s === 'interrupted' || s === 'aborted' || s === 'canceled' || s === 'cancelled') return 'dot bad';
-    if (s === 'waiting' || s === 'pending' || s === 'queued' || s === 'needs_review' || s === 'needs-review' || s === 'awaiting_review' || s === 'awaiting-approval' || s === 'awaiting_approval' || s === 'needs_changes' || s === 'changes_requested' || s === 'changes-requested') return 'dot warn';
+    if (s === 'waiting' || s === 'pending' || s === 'queued' || s === 'patch-unready' || s === 'needs_review' || s === 'needs-review' || s === 'awaiting_review' || s === 'awaiting-approval' || s === 'awaiting_approval' || s === 'needs_changes' || s === 'changes_requested' || s === 'changes-requested') return 'dot warn';
     if (s === 'running' || s === 'in_progress' || s === 'in-progress' || s === 'active' || s === 'started' || s === 'reviewing' || s === 'created') return 'dot run';
     return 'dot';
   }
@@ -205,6 +209,8 @@
       return 'Hook 实时 · codex-hook:PostModelRequest';
     }
     if (ev.type === 'usage') return ev.provenance === 'import' ? '导入' : '计量来源未知';
+    if (ev.type === 'review' && ev.source === 'native-review') return '本机原生 · native-review';
+    if (ev.type === 'review' && ev.source === 'scheduler-review') return '调度导入 · scheduler-review';
     if (ev.provenance === 'hook') return 'Hook 实时';
     if (ev.provenance === 'import') return '导入';
     return '实时';
@@ -237,7 +243,7 @@
   }
 
   function tokensText(t, agent) {
-    if (!t || !t.known) return '用量未知';
+    if (!t || !t.known) return '未上报（非 0）';
     var parts = [(isCodex(agent) ? '入（含缓存）' : '入') + ' ' + num(t.input), '出 ' + num(t.output)];
     if (t.cacheRead || t.cacheCreation) {
       parts.push('缓存读 ' + num(t.cacheRead) + ' / 缓存写 ' + num(t.cacheCreation));
@@ -481,12 +487,24 @@
   function agentTotals(d, withAll) {
     var usage = d.usage || null;
     var rows = (usage && usage.agents) || [];
+    var usedMap = {};
+    var stages = d.stages || [];
+    for (var s = 0; s < stages.length; s += 1) {
+      var st = stages[s];
+      var sk = st && st.client && st.status !== 'pending' ? agentKeyOf(st.client) : '';
+      if (sk) usedMap[sk] = true;
+    }
+    var evs = d.events || [];
+    for (var e = 0; e < evs.length; e += 1) {
+      var ek = evs[e] && evs[e].agent ? agentKeyOf(evs[e].agent) : '';
+      if (ek) usedMap[ek] = true;
+    }
     var map = {};
     var order = [];
     function cell(key, name) {
       if (!map[key]) {
         map[key] = {
-          key: key, name: name, known: true, rows: 0, captured: null,
+          key: key, name: name, known: true, rows: 0, used: !!usedMap[key], captured: null,
           total: 0, input: 0, output: 0, cacheRead: 0, cacheCreation: 0, cacheIncluded: false
         };
         order.push(key);
@@ -500,6 +518,7 @@
       var key = agentKeyOf(a.agent) || String(a.agent || '未知');
       var c = cell(key, agentName(a.agent) || String(a.agent || '未知'));
       c.rows += rowCount;
+      c.used = true;
       var t = a.tokens;
       if (a.known !== true || !t || t.known !== true) {
         c.known = false;
@@ -533,24 +552,39 @@
   function sumCells(list) {
     var total = 0;
     var measured = false;
+    var used = false;
     for (var i = 0; i < list.length; i += 1) {
+      if (list[i].used) used = true;
       if (!(list[i].rows > 0)) continue;
       measured = true;
-      if (!list[i].known) return '含未知用量';
+      if (!list[i].known) return '未上报（非 0）';
       total += list[i].total;
     }
-    return measured ? num(total) : '暂无';
+    return measured ? num(total) + ' Token' : (used ? '未上报（非 0）' : '未调用');
   }
 
   function usageCell(c) {
     var box = el('div', 'usage-cell');
     box.appendChild(el('div', 'who', c.name));
-    box.appendChild(el('div', 'num', c.rows ? (c.known ? num(c.total) : '未知') : '暂无'));
+    var val;
     var note;
-    if (!c.rows) note = '暂无计量';
-    else if (c.known) note = c.cacheIncluded ? 'Token · 含缓存' : 'Token · 按协议上报';
-    else note = '用量未知';
-    box.appendChild(el('div', 'note', c.rows ? note + ' · ' + num(c.rows) + ' 条' : note));
+    if (!c.rows) {
+      if (!c.used) {
+        val = '未调用';
+        note = '本轮未使用（非 0）';
+      } else {
+        val = '未上报';
+        note = '暂无用量数据（非 0）';
+      }
+    } else if (c.known) {
+      val = num(c.total);
+      note = (c.cacheIncluded ? 'Token · 含缓存' : 'Token') + ' · ' + num(c.rows) + ' 条';
+    } else {
+      val = '未上报';
+      note = '客户端未上报（非 0）· ' + num(c.rows) + ' 条';
+    }
+    box.appendChild(el('div', 'num', val));
+    box.appendChild(el('div', 'note', note));
     return box;
   }
 
@@ -576,7 +610,7 @@
     var body = qs('summary').querySelector('.body');
     var sig = JSON.stringify([
       d.project, d.run, d.brief, d.url, d.eventsTotal,
-      d.gate && d.gate.ready, d.decisions, d.usage && d.usage.agents, latestSig(d)
+      d.gate, d.review, d.decisions, d.usage && d.usage.agents, latestSig(d)
     ]);
     renderIfChanged('summary', sig, body, function (node) {
       var run = d.run || {};
@@ -592,11 +626,24 @@
       row.appendChild(st);
       row.appendChild(el('span', 'chip', '阶段 · ' + label(STAGE_LABEL, run.currentStage)));
       row.appendChild(el('span', 'chip', '事件 ' + num(d.eventsTotal || 0) + ' 条'));
+      if (d.gate && d.gate.patchSha256) {
+        var currentReceipt = !!(d.review && d.review.present && d.review.patchSha256 === d.gate.patchSha256
+          && d.gate.reviewSha256 && d.review.sha256 === d.gate.reviewSha256);
+        var verdict = currentReceipt ? String(d.review.verdict || '').trim().toUpperCase() : '';
+        var receiptText = !currentReceipt ? '暂无回执'
+          : (d.gate.ready ? '已通过' : (verdict === 'CHANGES_REQUESTED' ? '需修改' : '未通过核验'));
+        row.appendChild(el('span', 'chip', '本轮复核 · ' + receiptText));
+      }
       row.appendChild(el('span', 'chip', decided ? '决定已记录' : (d.gate && d.gate.ready ? '可审批' : '暂不可审批')));
       var jump = el('a', 'jump', decided ? '查看决定' : (d.gate && d.gate.ready ? '去审批' : '查看审批状态'));
       jump.href = '#approval';
       row.appendChild(jump);
       node.appendChild(row);
+      if (runState === 'discussion-complete') {
+        node.appendChild(el('p', 'empty', '本轮为纯讨论，设计、开发、复核均已完成，无补丁改动，无需审批。'));
+      } else if (runState === 'patch-unready') {
+        node.appendChild(el('p', 'warn', '已登记补丁，等待当前补丁的有效复核通过后才可审批。'));
+      }
 
       var cells = agentTotals(d, false);
       if (cells.length) {
@@ -604,7 +651,7 @@
         for (var i = 0; i < cells.length; i += 1) grid.appendChild(usageCell(cells[i]));
         node.appendChild(grid);
       } else {
-        node.appendChild(el('p', 'empty', '暂无用量记录'));
+        node.appendChild(el('p', 'empty', '暂无用量数据（无数据不等于 0）'));
       }
 
       var line = el('p', 'latest');
@@ -733,11 +780,11 @@
     return JSON.stringify([agent, sessionId]);
   }
 
-  function knownReviewIndex(list) {
+  function reviewUsageIndex(list) {
     var index = Object.create(null);
     for (var i = 0; i < list.length; i += 1) {
       var ev = list[i];
-      if (ev.type !== 'review' || !ev.tokens || ev.tokens.known !== true) continue;
+      if (ev.type !== 'review') continue;
       var key = reviewUsageKey(ev);
       if (key) index[key] = true;
     }
@@ -752,7 +799,7 @@
 
   function unknownUsageNote(d) {
     var evs = d.events || [];
-    var reviews = knownReviewIndex(evs);
+    var reviews = reviewUsageIndex(evs);
     var count = 0;
     for (var i = 0; i < evs.length; i += 1) {
       var ev = evs[i];
@@ -760,21 +807,27 @@
         (ev.type === 'usage' && isCodex(ev.agent));
       if (relevant && (!ev.tokens || ev.tokens.known !== true) && !coveredByReview(ev, reviews)) count += 1;
     }
-    return count ? '另有 ' + num(count) + ' 条未知用量事件，未并入已知合计。' : '';
+    return count ? '另有 ' + num(count) + ' 条未上报用量，未计入合计。' : '';
   }
 
   function renderStages(d) {
     var body = qs('stages').querySelector('.body');
     var unknownNote = unknownUsageNote(d);
-    var sig = JSON.stringify([d.stages, d.usage, codexSourceText(d), unknownNote]);
+    var sig = JSON.stringify([d.stages, d.usage, d.eventsTotal, codexSourceText(d), unknownNote]);
     renderIfChanged('stages', sig, body, function (node) {
       var usage = d.usage;
       if (usage) {
-        node.appendChild(el('p', 'total', 'Hub 已知合计 ' + (usage.total && usage.total.known === true ? num(usage.total.total) + ' Token' : '暂无计量')));
-        node.appendChild(el('p', 'warn', '只计真实终态与 Codex 计量，同会话同阶段只计一次；计入 ' + num(usage.terminals) + ' 条。币种与单价未知，不估算金额；未知用量不按 0 计。'));
-        if (unknownNote) node.appendChild(el('p', 'warn', unknownNote));
-        node.appendChild(el('p', 'warn', '缓存已含在合计内：Codex 的 input 已含缓存读；其余客户端按各自协议上报。'));
-        node.appendChild(el('p', 'warn', codexSourceText(d)));
+        var totalText = usage.total && usage.total.known === true
+          ? num(usage.total.total) + ' Token（计入 ' + num(usage.terminals) + ' 条）'
+          : (usage.terminals > 0 ? '未上报（非 0）' : '暂无数据（非 0）');
+        node.appendChild(el('p', 'total', '已统计用量 ' + totalText));
+        var notes = [
+          '仅按真实终态统计（同会话同阶段不重复计），合计已含缓存（Codex 输入已含缓存读）；无数据或未上报均不按 0 计，不估算费用，模型也不代表套餐或计费归属。'
+        ];
+        if (unknownNote) notes.push(unknownNote);
+        var codexNote = codexSourceText(d);
+        if (codexNote) notes.push(codexNote);
+        node.appendChild(el('p', 'warn', notes.join(' ')));
         var cells = agentTotals(d, true);
         var grid = el('div', 'usage-grid');
         var codex = null;
@@ -785,14 +838,14 @@
           else others.push(cells[i]);
         }
         node.appendChild(grid);
-        node.appendChild(el('p', 'warn', 'Codex 已知合计 ' + sumCells(codex ? [codex] : []) + ' · 其余客户端已知合计 ' + sumCells(others) + '（Token）'));
+        node.appendChild(el('p', 'warn', '分组小计：Codex ' + sumCells(codex ? [codex] : []) + ' · 其余客户端 ' + sumCells(others)));
       }
       if (!d.stages.length) {
         node.appendChild(el('p', 'empty', '暂无阶段记录'));
         return;
       }
       node.appendChild(el('h3', null, '阶段进展'));
-      node.appendChild(table(['阶段', '状态', 'Agent', '模型', '来源', '退出码', '用量'], d.stages.map(function (s) {
+      node.appendChild(table(['阶段', '状态', 'Agent', '模型', '来源', '退出码', '阶段累计（含此前尝试）'], d.stages.map(function (s) {
         return [
           label(STAGE_LABEL, s.stage),
           statusText(s.status),
@@ -835,7 +888,7 @@
 
   function appendEvents(list) {
     var added = 0;
-    var reviews = knownReviewIndex(list);
+    var reviews = reviewUsageIndex(list);
     var ol = qs('events');
     var top = ol.scrollTop;
     var left = ol.scrollLeft;
@@ -912,7 +965,7 @@
     if (ev.stage) head.appendChild(el('span', 'chip', label(STAGE_LABEL, ev.stage)));
     head.appendChild(el('span', 'event-meta', provenanceText(ev) + (ev.model ? ' · 模型 ' + ev.model : '')));
     head.appendChild(el('span', 'event-meta', timeOf(ev.time)));
-    if (isMetered(ev)) head.appendChild(el('span', 'event-meta', covered ? '用量已计入复核回执' : tokensText(ev.tokens, ev.agent))); // 只有终态与计量才显示用量
+    if (isMetered(ev)) head.appendChild(el('span', 'event-meta', covered ? '同源终态不重复计量；用量见复核回执' : tokensText(ev.tokens, ev.agent))); // 只有终态与计量才显示用量
     li.appendChild(head);
 
     if (ev.body) {
@@ -1019,17 +1072,29 @@
 
   function renderReview(d) {
     var body = qs('review').querySelector('.body');
-    var sig = JSON.stringify(d.review);
+    var hasPatch = !!(d.gate && d.gate.patchSha256);
+    var sig = JSON.stringify([d.review, hasPatch]);
     renderIfChanged('review', sig, body, function (node) {
       var r = d.review;
       if (!r || !r.present) {
-        node.appendChild(el('p', 'empty', '尚无独立复核回执'));
+        node.appendChild(
+          el(
+            'p',
+            'empty',
+            hasPatch
+              ? '暂无独立复核回执：尚未收到当前补丁的有效复核结果。'
+              : '暂无独立复核回执：当前无补丁改动，无需生成审批回执。'
+          )
+        );
         return;
       }
-      node.appendChild(el('p', null, '来源：外部独立复核回执（调度端登记），不等于内部完成。'));
+      var source = r.source === 'native-review' ? '本机原生（native-review）' :
+        (r.source === 'scheduler-review' ? '调度导入（scheduler-review）' : '未知来源');
+      node.appendChild(el('p', null, '来源：' + source + '；仅作外部独立复核，不等于内部完成。'));
       node.appendChild(
         dl([
           ['结论', label(VERDICT_LABEL, r.verdict)],
+          ['来源', source],
           ['运行时', r.runtime || '-'],
           ['模型', r.model || '-'],
           ['会话', r.sessionId || '无原生会话'],

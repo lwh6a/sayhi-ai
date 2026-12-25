@@ -1,7 +1,7 @@
 // 三类客户端协议适配：只抽取公开文本、工具名、终态与用量。
 // 固定 argv、禁止 shell、任务简报经 stdin 传入；不落盘原始参数、环境与模型原始流。
 import { clearTimer, path, setTimer, spawn, type Child } from './node.mts';
-import { digest, knownTokens, scrub, unknownTokens, type Tokens } from './store.mts';
+import { digest, knownTokens, scrub, unknownTokens, UUID_RE, type Tokens } from './store.mts';
 
 export type ClientName = 'claude' | 'mcode' | 'agy';
 export const CLIENT_NAMES: readonly string[] = ['claude', 'mcode', 'agy'];
@@ -31,6 +31,8 @@ export type Launch = {
   stage: string;
   settings: string;
   model: string;
+  /** 仅 CLI 核实“当前补丁 + 显式模型”后才启用 Claude 原生严格复核。 */
+  strictReview?: boolean;
   timeoutMs: number;
   cwd: string;
 };
@@ -53,6 +55,22 @@ function num(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 }
 
+function nonNegInt(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : undefined;
+}
+
+function countServerTools(raw: unknown): number {
+  if (raw === undefined || raw === null) return 0;
+  if (typeof raw !== 'object' || Array.isArray(raw)) return -1;
+  let total = 0;
+  for (const v of Object.values(raw as Json)) {
+    const n = nonNegInt(v);
+    if (n === undefined) return -1;
+    total += n;
+  }
+  return total;
+}
+
 // Antigravity 复核严格配置：toolPermission=strict，禁 shell/网络/读写/mcp；不可被任意 settings 替换。
 export const REVIEW_SETTINGS =
   '{"permissions":{"toolPermission":"strict","deny":["command(*)","read_url(*)","execute_url(*)","read_file(*)","write_file(*)","mcp(*)"]},"agentMode":"accept-edits"}';
@@ -72,26 +90,29 @@ function toolPath(src: Json, cwd: string): string {
 // 只返回参数数组；可执行文件由 runClient 的 spawn(l.bin, ...) 提供，绝不重复塞入。
 export function buildArgv(l: Launch): string[] {
   if (l.client === 'claude') {
-    // 复核：禁工具、单轮、禁 MCP/斜杠命令、不持久化会话。
-    if (l.stage === 'review') {
-      return [
-        '-p',
-        '--restricted',
-        '--strict-mcp-config',
-        '--no-session-persistence',
-        '--disable-slash-commands',
-        '--permission-mode',
-        'dontAsk',
-        '--tools',
-        '',
-        '--max-turns',
-        '1',
-        '--verbose',
-        '--output-format',
-        'stream-json',
-      ];
-    }
-    return ['-p', '--output-format', 'stream-json', '--verbose'];
+    // 所有 Claude 复核维持单轮只读禁工具、禁 MCP、免持久化；是否严格核验并生成回执由 strictReview === true 决定。
+    const args =
+      l.stage === 'review'
+        ? [
+            '-p',
+            '--restricted',
+            '--strict-mcp-config',
+            '--no-session-persistence',
+            '--disable-slash-commands',
+            '--permission-mode',
+            'dontAsk',
+            '--tools',
+            '',
+            '--max-turns',
+            '1',
+            '--verbose',
+            '--output-format',
+            'stream-json',
+          ]
+        : ['-p', '--output-format', 'stream-json', '--verbose'];
+    // 仅显式传入时透传；未传时不添加默认模型，也不改变原有参数。
+    if (l.model) args.push('--model', l.model);
+    return args;
   }
   if (l.client === 'mcode') {
     return [
@@ -138,8 +159,16 @@ type State = {
   terminals: number;
   inits: number;
   initModel: string;
+  initSessionId: string;
+  resultModel: string;
+  assistantModel: string;
+  assistantSessionId: string;
+  modelConflict: boolean;
+  sessionConflict: boolean;
   dupTerminal: boolean;
   statusOk: boolean;
+  isError: boolean;
+  isErrorOk: boolean;
   statusText: string;
   sessionId: string;
   model: string;
@@ -164,8 +193,16 @@ function newState(): State {
     terminals: 0,
     inits: 0,
     initModel: '',
+    initSessionId: '',
+    resultModel: '',
+    assistantModel: '',
+    assistantSessionId: '',
+    modelConflict: false,
+    sessionConflict: false,
     dupTerminal: false,
     statusOk: false,
+    isError: false,
+    isErrorOk: false,
     statusText: '',
     sessionId: '',
     model: '',
@@ -201,13 +238,38 @@ function emitPublicText(text: string, emit: Emit): void {
 function onClaude(o: Json, st: State, emit: Emit, l: Launch): void {
   const type = str(o.type);
   if (type === 'system') {
-    const model = str(o.model) || str(obj(o.init).model);
+    if (str(o.subtype) !== 'init') return;
+    st.inits += 1;
+    const topModel = str(o.model);
+    const nestedModel = str(obj(o.init).model);
+    if (topModel && nestedModel && topModel !== nestedModel) st.modelConflict = true;
+    const model = topModel || nestedModel;
+    const topSession = str(o.session_id);
+    const nestedSession = str(obj(o.init).session_id);
+    if (topSession && nestedSession && topSession !== nestedSession) st.sessionConflict = true;
+    const sessionId = topSession || nestedSession;
+    if (st.initModel && model && st.initModel !== model) st.modelConflict = true;
+    if (st.initSessionId && sessionId && st.initSessionId !== sessionId) st.sessionConflict = true;
+    if (!st.initModel) st.initModel = model;
+    if (!st.initSessionId) st.initSessionId = sessionId;
     if (model && !st.model) st.model = model;
     return;
   }
   if (type === 'stream_event') return; // 增量块不展示：不显示思考、不重复拼接
   if (type === 'assistant') {
+    const assistantSession = str(o.session_id);
+    if (assistantSession) {
+      if (st.initSessionId && assistantSession !== st.initSessionId) st.sessionConflict = true;
+      if (st.assistantSessionId && assistantSession !== st.assistantSessionId) st.sessionConflict = true;
+      st.assistantSessionId = assistantSession;
+    }
     const msg = obj(o.message);
+    const assistantModel = str(msg.model);
+    if (assistantModel) {
+      if (st.assistantModel && st.assistantModel !== assistantModel) st.modelConflict = true;
+      st.assistantModel = assistantModel;
+      if (st.initModel && assistantModel !== st.initModel) st.modelConflict = true;
+    }
     for (const [contentIndex, raw] of arr(msg.content).entries()) {
       const item = obj(raw);
       const kind = str(item.type);
@@ -219,8 +281,8 @@ function onClaude(o: Json, st: State, emit: Emit, l: Launch): void {
         if (st.msgSeen.has(key)) continue;
         st.msgSeen.add(key);
         emitPublicText(text, emit);
-      } else if (kind === 'tool_use') {
-        const key = `tool|${blockId || `${str(msg.id)}|${contentIndex}|${str(item.name)}`}`;
+      } else if (kind === 'tool_use' || kind === 'server_tool_use' || kind === 'mcp_tool_use') {
+        const key = `tool|${kind}|${blockId || `${str(msg.id)}|${contentIndex}|${str(item.name)}`}`;
         if (st.msgSeen.has(key)) continue;
         st.msgSeen.add(key);
         st.tools += 1;
@@ -239,27 +301,94 @@ function onClaude(o: Json, st: State, emit: Emit, l: Launch): void {
   }
   st.terminal = 'result';
   const subtype = str(o.subtype);
-  st.statusText = subtype || (o.is_error === true ? 'error' : '');
-  st.statusOk = subtype === 'success' && o.is_error !== true;
+  st.isError = o.is_error === true;
+  st.isErrorOk = o.is_error === false;
+  st.statusText = subtype;
+  st.statusOk = subtype === 'success' && (o.is_error === false || o.is_error === undefined);
   st.sessionId = str(o.session_id);
-  st.finalText = str(o.result);
-  const model = str(o.model);
-  if (model) st.model = model;
-  else {
-    const models = Object.keys(obj(o.modelUsage));
-    if (!st.model && models.length > 0) st.model = models[0];
+  if (
+    (st.initSessionId && st.sessionId && st.initSessionId !== st.sessionId) ||
+    (st.assistantSessionId && st.sessionId && st.assistantSessionId !== st.sessionId)
+  ) {
+    st.sessionConflict = true;
   }
+  st.finalText = str(o.result);
+  const resultModel = str(o.model);
+  if (o.modelUsage !== undefined && o.modelUsage !== null && (typeof o.modelUsage !== 'object' || Array.isArray(o.modelUsage))) {
+    st.modelConflict = true;
+  }
+  const rawModelUsage = obj(o.modelUsage);
+  const rawUsageKeys = Object.keys(rawModelUsage);
+  const usageModels = rawUsageKeys.filter((name) => name.trim() !== '');
+  const hasBlankUsageKey = rawUsageKeys.length !== usageModels.length;
+  const usageModel = usageModels.length === 1 ? usageModels[0]! : '';
+  st.resultModel = resultModel || usageModel;
+  if (
+    hasBlankUsageKey ||
+    usageModels.length > 1 ||
+    (!!resultModel && !!usageModel && resultModel !== usageModel) ||
+    (!!st.initModel && !!st.resultModel && st.initModel !== st.resultModel) ||
+    (!!st.assistantModel && !!st.resultModel && st.assistantModel !== st.resultModel)
+  ) {
+    st.modelConflict = true;
+  }
+  // 终态模型优先用于展示；严格复核还会逐项核对 init、assistant、result 与 modelUsage，冲突一律拒绝。
+  if (st.resultModel) st.model = st.resultModel;
+  for (const entryRaw of Object.values(rawModelUsage)) {
+    const entry = obj(entryRaw);
+    const ws = nonNegInt(entry.webSearchRequests);
+    const wf = nonNegInt(entry.webFetchRequests);
+    const muServer = countServerTools(entry.server_tool_use);
+    const badWs = entry.webSearchRequests !== undefined && entry.webSearchRequests !== null && ws === undefined;
+    const badWf = entry.webFetchRequests !== undefined && entry.webFetchRequests !== null && wf === undefined;
+    if (muServer < 0 || badWs || badWf) {
+      st.tools = Math.max(st.tools, 1);
+    } else {
+      const usedServer = (ws ?? 0) + (wf ?? 0) + muServer;
+      if (usedServer > 0) st.tools = Math.max(st.tools, usedServer);
+    }
+  }
+  const turns = nonNegInt(o.num_turns);
+  if (turns !== undefined) {
+    st.turns = turns;
+  } else if (o.num_turns !== undefined) {
+    st.turns = -1;
+  }
+  const denials = o.permission_denials;
+  if (Array.isArray(denials)) {
+    st.deniedActionsOk = true;
+    st.deniedActions = denials.length;
+  } else {
+    // Claude 严格复核必须提供 permission_denials 数组，缺失或非数组不能当作零拒绝。
+    st.deniedActionsOk = false;
+    const denialNum = num(denials);
+    st.deniedActions = denialNum !== undefined && denialNum > 0 ? Math.ceil(denialNum) : 0;
+  }
+  st.denied = st.deniedActions;
   const usage = obj(o.usage);
-  const input = num(usage.input_tokens);
-  const output = num(usage.output_tokens);
-  const cacheRead = num(usage.cache_read_input_tokens);
-  const cacheCreation = num(usage.cache_creation_input_tokens);
-  // 非零错误终态同样记录真实用量；字段缺失记未知，绝不补零。
+  const usageServerTools = countServerTools(usage.server_tool_use);
+  if (usageServerTools < 0) {
+    st.tools = Math.max(st.tools, 1);
+  } else if (usageServerTools > 0) {
+    st.tools = Math.max(st.tools, usageServerTools);
+  }
+  const input = nonNegInt(usage.input_tokens);
+  const output = nonNegInt(usage.output_tokens);
+  const cacheRead = nonNegInt(usage.cache_read_input_tokens);
+  const cacheCreation = nonNegInt(usage.cache_creation_input_tokens);
+  const cleanUsage: Json = {};
+  if (input !== undefined) cleanUsage.input_tokens = input;
+  if (output !== undefined) cleanUsage.output_tokens = output;
+  if (cacheRead !== undefined) cleanUsage.cache_read_input_tokens = cacheRead;
+  if (cacheCreation !== undefined) cleanUsage.cache_creation_input_tokens = cacheCreation;
+  st.usage = cleanUsage;
+  // 非零错误终态同样记录真实用量；字段缺失记未知，绝不补零，也不阻断 Claude 原生复核登记。
   if (input !== undefined && output !== undefined && cacheRead !== undefined && cacheCreation !== undefined) {
     st.tokens = knownTokens({ input, output, cacheRead, cacheCreation, cacheIncluded: false, note: '四项相加' });
   } else {
     st.tokens = unknownTokens('终态缺少 usage 字段');
   }
+  st.usageOk = st.tokens.known;
 }
 
 function onMcode(o: Json, st: State, emit: Emit, l: Launch): void {
@@ -451,13 +580,28 @@ function agyStrictOk(st: State, l: Launch): boolean {
   return true;
 }
 
+// Claude 原生复核：init 与 result 必须共同证明同一 UUID 会话和同一真实模型。
+// usage 缺失只影响计量，不影响回执协议；其它关键证据均不得默认成功。
+function claudeStrictOk(st: State, l: Launch): boolean {
+  if (st.inits !== 1 || st.terminals !== 1 || st.dupTerminal) return false;
+  if (st.terminal !== 'result' || !st.statusOk || !st.isErrorOk) return false;
+  if (!l.model || !st.initModel || !st.resultModel || st.modelConflict || st.initModel !== st.resultModel) return false;
+  if (st.initModel !== l.model || st.resultModel !== l.model) return false;
+  if (!UUID_RE.test(st.initSessionId) || !UUID_RE.test(st.sessionId)) return false;
+  if (st.sessionConflict || st.initSessionId !== st.sessionId) return false;
+  if (st.turns !== 1 || st.tools !== 0 || st.denied !== 0 || st.stepDenied !== 0) return false;
+  return st.deniedActionsOk;
+}
+
 // 客户端协议核实：重复成功终态一律失败；必须拿到真实会话、模型与唯一终态。
 function clientProtocolOk(st: State, l: Launch): boolean {
   if (st.dupTerminal) return false;
   if (st.terminals !== 1) return false;
   if (st.sessionId === '' || st.model === '') return false;
-  const strictReview = l.client === 'agy' && l.stage === 'review';
-  if (strictReview) return agyStrictOk(st, l);
+  if (l.client === 'agy' && l.stage === 'review') return agyStrictOk(st, l);
+  if (l.client === 'claude' && l.stage === 'review' && l.strictReview === true) {
+    return claudeStrictOk(st, l);
+  }
   return true;
 }
 
@@ -523,9 +667,15 @@ export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
       if (timedOut) reason = '超时已终止';
       else if (st.terminal === '') reason = '未收到真实终态事件';
       else if (st.dupTerminal) reason = '收到重复终态事件';
-      else if (!st.statusOk) reason = `终态 status=${st.statusText || '未知'}`;
+      else if (!st.statusOk) {
+        reason = st.isError
+          ? `终态失败（is_error=true${st.statusText ? `，subtype=${st.statusText}` : ''}）`
+          : st.statusText === 'success'
+            ? '终态失败（is_error 非法，subtype=success）'
+            : `终态 status=${st.statusText || '未知'}`;
+      }
       else if (exitCode !== 0) reason = `退出码 ${String(exitCode)}`;
-      else if (!protocolOk) reason = '终态未通过协议核实（会话/模型/唯一终态/init/单轮/零工具/零拒绝/用量自洽）';
+      else if (!protocolOk) reason = '终态未通过协议核实（会话/模型/init/唯一终态/单轮/零工具/零拒绝）';
       resolve({
         status,
         exitCode,
@@ -539,7 +689,12 @@ export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
         tools: st.tools,
         denied: st.denied,
         turns: st.turns,
-        strict: l.client === 'agy' && l.stage === 'review' ? agyStrictOk(st, l) : false,
+        strict:
+          l.client === 'agy' && l.stage === 'review'
+            ? agyStrictOk(st, l)
+            : l.client === 'claude' && l.stage === 'review' && l.strictReview === true
+              ? claudeStrictOk(st, l)
+              : false,
       });
     };
 

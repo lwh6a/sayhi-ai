@@ -373,14 +373,27 @@ async function cmdRunCreate(args: Args): Promise<void> {
   printUrl(projectId, runId);
 }
 
-function latestPatchText(projectId: string, runId: string, manifest: Manifest): { sha: string; text: string } | undefined {
+type PatchLoad =
+  | { state: 'missing' }
+  | { state: 'unreadable' }
+  | { state: 'mismatch' }
+  | { state: 'ok'; sha: string; text: string };
+
+function loadLatestPatch(projectId: string, runId: string, manifest: Manifest): PatchLoad {
   const patch = latestArtifact(manifest, 'patch');
-  if (!patch) return undefined;
+  if (!patch) return { state: 'missing' };
   const file = artifactPath(projectId, runId, patch.file);
-  if (!file) return undefined;
+  if (!file) return { state: 'unreadable' };
   const text = readText(file);
-  if (text === undefined) return undefined;
-  return { sha: digest(text), text };
+  if (text === undefined) return { state: 'unreadable' };
+  const sha = digest(text);
+  if (!patch.sha256 || sha !== patch.sha256) return { state: 'mismatch' };
+  return { state: 'ok', sha, text };
+}
+
+function latestPatchText(projectId: string, runId: string, manifest: Manifest): { sha: string; text: string } | undefined {
+  const loaded = loadLatestPatch(projectId, runId, manifest);
+  return loaded.state === 'ok' ? { sha: loaded.sha, text: loaded.text } : undefined;
 }
 
 // 已对当前补丁与最新回执作出同意决定时不再调用模型：避免旧决定影响新材料。
@@ -446,6 +459,38 @@ function buildReviewPrompt(base: string, sha: string, patchText: string): string
   ].join('\n');
 }
 
+function receiptInt(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : undefined;
+}
+
+// 按 runtime 仅保留原生数字白名单字段，不落盘原始 JSON，未提供绝不补零。
+function sanitizeReceiptUsage(runtime: 'ANTIGRAVITY' | 'CLAUDE_CODE', rawUsage: Json): Json {
+  const src: Json = rawUsage && typeof rawUsage === 'object' && !Array.isArray(rawUsage) ? rawUsage : {};
+  const out: Json = {};
+  if (runtime === 'ANTIGRAVITY') {
+    const input = receiptInt(src.input_tokens);
+    const output = receiptInt(src.output_tokens);
+    const cacheRead = receiptInt(src.cache_read_tokens);
+    const total = receiptInt(src.total_tokens);
+    if (input !== undefined) out.input_tokens = input;
+    if (output !== undefined) out.output_tokens = output;
+    if (cacheRead !== undefined) out.cache_read_tokens = cacheRead;
+    if (total !== undefined && (input === undefined || output === undefined || total === input + output)) {
+      out.total_tokens = total;
+    }
+    return out;
+  }
+  const input = receiptInt(src.input_tokens);
+  const output = receiptInt(src.output_tokens);
+  const cacheRead = receiptInt(src.cache_read_input_tokens);
+  const cacheCreation = receiptInt(src.cache_creation_input_tokens);
+  if (input !== undefined) out.input_tokens = input;
+  if (output !== undefined) out.output_tokens = output;
+  if (cacheRead !== undefined) out.cache_read_input_tokens = cacheRead;
+  if (cacheCreation !== undefined) out.cache_creation_input_tokens = cacheCreation;
+  return out;
+}
+
 function saveReceipt(
   projectId: string,
   runId: string,
@@ -453,10 +498,13 @@ function saveReceipt(
   r: {
     source: string;
     provenance: 'live' | 'import';
+    runtime: 'ANTIGRAVITY' | 'CLAUDE_CODE';
+    agent: 'antigravity' | 'claude';
     patchSha: string;
     verdict: string;
     bodyText: string;
     model: string;
+    requestedModel?: string;
     sessionId: string;
     tokens: Tokens;
     usage: Json;
@@ -464,20 +512,26 @@ function saveReceipt(
   },
 ): void {
   const blocking = r.bodyText.split('\n').filter((l) => l.trimStart().startsWith('BLOCK:')).length;
+  const attemptId = manifest.stages.review?.attemptId ?? '';
   const receipt = {
     version: VERSION,
     namespace: NAMESPACE,
+    projectId,
+    runId,
+    attemptId,
     source: r.source,
     receivedAt: new Date().toISOString(),
-    runtime: 'ANTIGRAVITY',
+    runtime: r.runtime,
+    agent: r.agent,
     model: r.model,
+    ...(r.requestedModel === undefined ? {} : { requestedModel: r.requestedModel }),
     sessionId: r.sessionId,
     status: 'SUCCESS',
     turns: 1,
     tools: 0,
     denied: 0,
     exitCode: 0,
-    usage: r.usage,
+    usage: sanitizeReceiptUsage(r.runtime, r.usage),
     verdict: r.verdict,
     patchSha256: r.patchSha,
     ...(r.coverage === undefined ? {} : { coverage: r.coverage }),
@@ -492,8 +546,8 @@ function saveReceipt(
     newEvent({
       projectId,
       runId,
-      attemptId: manifest.stages.review ? manifest.stages.review.attemptId : '',
-      agent: 'antigravity',
+      attemptId,
+      agent: r.agent,
       stage: 'review',
       type: 'review',
       title: `外部独立复核（${r.provenance === 'live' ? '本机自动登记' : '调度端登记'}）：${r.verdict}`,
@@ -503,8 +557,11 @@ function saveReceipt(
       tokens: r.tokens,
       provenance: r.provenance,
       source: r.source,
-      // 与导入回执同键：同一会话终态跨导入与 live 不重复计量。
-      dedupKey: `import|scheduler-review|${r.sessionId}|${r.patchSha}`,
+      // 旧 Antigravity 保持原去重键；Claude 使用自己的原生回执命名空间。
+      dedupKey:
+        r.runtime === 'ANTIGRAVITY'
+          ? `import|scheduler-review|${r.sessionId}|${r.patchSha}`
+          : `native|${r.source}|${r.sessionId}|${r.patchSha}`,
       nativeId: r.sessionId,
     }),
   );
@@ -525,15 +582,36 @@ function hasImportedClientTerminal(projectId: string, runId: string, stage: stri
   });
 }
 
-// 本机复核闭环：agy 的真实 result 自动得到同一受审绑定与外部审批入口。
-function registerNativeReceipt(projectId: string, runId: string, manifest: Manifest, o: Outcome): boolean {
+// 本机复核闭环：真实 result 自动得到同一受审绑定与外部审批入口。
+function registerNativeReceipt(
+  projectId: string,
+  runId: string,
+  manifest: Manifest,
+  o: Outcome,
+  client: 'agy' | 'claude',
+  requestedModel?: string,
+): boolean {
   const patch = latestPatchText(projectId, runId, manifest);
   if (!patch) return false;
   if (!o.strict) return false; // 关键字段缺失一律不登记，绝不默认补齐
   if (!UUID_RE.test(o.sessionId) || !o.model) return false;
   if (o.terminal !== 'result') return false;
   if (o.turns !== 1 || o.tools !== 0 || o.denied !== 0 || o.exitCode !== 0) return false;
-  if (!o.tokens.known) return false; // 用量必须自洽可核
+  if (client === 'agy' && !o.tokens.known) return false; // 旧 agy 仍要求用量自洽可核
+  if (client === 'claude' && (!requestedModel || requestedModel !== o.model)) return false;
+  if (client === 'claude') {
+    const reviewAttempt = manifest.stages.review?.attemptId ?? '';
+    if (!UUID_RE.test(reviewAttempt)) return false;
+    // Claude 复核会话不得复用本任务任何已登记的设计/开发会话（包括历史 attempt）。
+    if (['design', 'develop'].some((name) => manifest.stages[name]?.sessionId === o.sessionId)) return false;
+    if (
+      listEvents(projectId, runId).some(
+        (ev) => (ev.stage === 'design' || ev.stage === 'develop') && ev.sessionId !== '' && ev.sessionId === o.sessionId,
+      )
+    ) {
+      return false;
+    }
+  }
   const lines = o.finalText.split('\n');
   const verdict = (lines[0] ?? '').trim();
   const claimed = (lines[1] ?? '').trim();
@@ -542,13 +620,16 @@ function registerNativeReceipt(projectId: string, runId: string, manifest: Manif
   saveReceipt(projectId, runId, manifest, {
     source: 'native-review',
     provenance: 'live',
+    runtime: client === 'claude' ? 'CLAUDE_CODE' : 'ANTIGRAVITY',
+    agent: client === 'claude' ? 'claude' : 'antigravity',
     patchSha: patch.sha,
     verdict,
     bodyText: lines.slice(2).join('\n'),
     model: o.model,
+    ...(client === 'claude' ? { requestedModel } : {}),
     sessionId: o.sessionId,
     tokens: o.tokens,
-    usage: o.usage, // native-review 保留合规 usage
+    usage: o.usage,
   });
   return true;
 }
@@ -602,7 +683,9 @@ async function cmdRunStart(args: Args): Promise<void> {
     }
     let prompt = (await readInput(promptSpec, MAX_PROMPT_BYTES, '任务简报')).trim();
     if (!prompt) fail('任务简报为空');
+    const requestedModel = opt(args, 'model');
     let splitPlan: ReviewSplitPlan | undefined;
+    let claudeNativeReview = false;
     if (stage === 'review' && client === 'agy') {
       const patch = latestPatchText(projectId, runId, manifest);
       if (!patch) fail('复核阶段必须先登记补丁产物（artifact add --kind patch）');
@@ -615,7 +698,28 @@ async function cmdRunStart(args: Args): Promise<void> {
         }
         splitPlan = planSplitReview(basePrompt, patch.text, patch.sha);
       }
+    } else if (stage === 'review' && client === 'claude' && requestedModel) {
+      const loaded = loadLatestPatch(projectId, runId, manifest);
+      if (loaded.state === 'unreadable') {
+        fail('已登记补丁产物不可读；未启动模型，请重新登记补丁后再复核');
+      }
+      if (loaded.state === 'mismatch') {
+        fail('已登记补丁摘要与清单不一致；未启动模型，请核对或重新登记补丁后再复核');
+      }
+      // 仅确认未登记补丁时才作只读讨论；已登记补丁且显式指定模型时进入可审批原生复核。
+      if (loaded.state === 'ok') {
+        claudeNativeReview = true;
+        prompt = buildReviewPrompt(prompt, loaded.sha, loaded.text);
+        const requestBytes = utf8Bytes(prompt);
+        if (requestBytes > REVIEW_SINGLE_MAX_BYTES) {
+          fail(
+            `Claude 原生单轮复核请求为 ${requestBytes} 字节，超过 ${REVIEW_SINGLE_MAX_BYTES}；` +
+              '未启动模型，绝不省略或截断补丁，请缩小本轮补丁或简报',
+          );
+        }
+      }
     }
+    const nativeReview = stage === 'review' && (client === 'agy' || claudeNativeReview);
 
     const attemptId = crypto.randomUUID();
     const now = new Date().toISOString();
@@ -674,7 +778,7 @@ async function cmdRunStart(args: Args): Promise<void> {
         manifest,
         attemptId,
         bin,
-        model: opt(args, 'model') ?? 'gemini-4-neon-high',
+        model: requestedModel ?? 'gemini-4-neon-high',
         timeoutMs: Number.parseInt(opt(args, 'timeout-ms') ?? '0', 10) || 0,
         cwd: project.root,
         plan: splitPlan,
@@ -689,15 +793,20 @@ async function cmdRunStart(args: Args): Promise<void> {
       prompt,
       stage,
       settings: REVIEW_SETTINGS,
-      model: opt(args, 'model') ?? (client === 'agy' ? 'gemini-4-neon-high' : ''),
+      model: requestedModel ?? (client === 'agy' ? 'gemini-4-neon-high' : ''),
+      strictReview: nativeReview,
       timeoutMs: Number.parseInt(opt(args, 'timeout-ms') ?? '0', 10) || 0,
       cwd: project.root,
     };
 
     const outcome = await runClient(launch, emit);
 
-    const isNativeReview = stage === 'review' && client === 'agy' && outcome.status === 'succeeded';
-    const receiptOk = isNativeReview ? registerNativeReceipt(projectId, runId, manifest, outcome) : false;
+    const nativeReviewSucceeded = nativeReview && outcome.status === 'succeeded';
+    const receiptOk = nativeReviewSucceeded
+      ? registerNativeReceipt(projectId, runId, manifest, outcome, client as 'agy' | 'claude', requestedModel)
+      : false;
+    const receiptRejected = nativeReviewSucceeded && !receiptOk;
+    const stageSucceeded = outcome.status === 'succeeded' && !receiptRejected;
     appendEvent(
       newEvent({
         projectId,
@@ -706,7 +815,7 @@ async function cmdRunStart(args: Args): Promise<void> {
         agent: client,
         stage,
         type: 'terminal',
-        title: outcome.status === 'succeeded' ? `阶段完成：${stage}` : `阶段未成功：${stage}`,
+        title: stageSucceeded ? `阶段完成：${stage}` : `阶段未成功：${stage}`,
         body: outcome.finalText,
         model: outcome.model,
         sessionId: outcome.sessionId,
@@ -719,23 +828,20 @@ async function cmdRunStart(args: Args): Promise<void> {
     );
 
     // 回执校验不过关也不得把复核阶段标成不可重试的 done：保留 failed 以便重试。
-    if (isNativeReview && !receiptOk) {
+    if (receiptRejected) {
       out('复核结果未满足回执条件（关键字段齐全/单轮/零工具/零否决/真实会话/摘要一致），未自动登记回执，可重试');
     }
-    st.status =
-      outcome.status === 'succeeded'
-        ? isNativeReview && !receiptOk
-          ? 'failed'
-          : 'done'
-        : outcome.status === 'failed'
-          ? 'failed'
-          : 'interrupted';
+    st.status = stageSucceeded
+      ? 'done'
+      : outcome.status === 'failed' || receiptRejected
+        ? 'failed'
+        : 'interrupted';
     st.model = outcome.model;
     st.sessionId = outcome.sessionId;
     st.endedAt = new Date().toISOString();
     st.exitCode = outcome.exitCode;
     st.terminal = outcome.terminal;
-    st.reason = isNativeReview && !receiptOk ? '复核回执未通过校验，可重试' : outcome.reason;
+    st.reason = receiptRejected ? '复核回执未通过校验，可重试' : outcome.reason;
     st.tokens = outcome.tokens;
     manifest.activeAttemptId = '';
     manifest.pid = 0;
@@ -758,7 +864,7 @@ async function cmdRunStart(args: Args): Promise<void> {
         `用量=${outcome.tokens.known ? String(outcome.tokens.total) : '未知'}${outcome.reason ? ` 原因=${outcome.reason}` : ''}`,
     );
     // 复核失败必须退出非零：包括真实进程退出 0 但回执校验未通过；失败用量照常可见。
-    if (outcome.status !== 'succeeded' || (isNativeReview && !receiptOk)) proc.exitCode = 1;
+    if (outcome.status !== 'succeeded' || (nativeReview && !receiptOk)) proc.exitCode = 1;
   } finally {
     release();
   }
@@ -1108,6 +1214,8 @@ async function cmdImportReview(args: Args): Promise<void> {
       saveReceipt(projectId, runId, manifest, {
         source: 'scheduler-review',
         provenance: 'import',
+        runtime: 'ANTIGRAVITY',
+        agent: 'antigravity',
         patchSha: patch.sha,
         verdict,
         bodyText: lines.slice(2).join('\n'),
@@ -1184,6 +1292,8 @@ async function cmdImportReview(args: Args): Promise<void> {
       saveReceipt(projectId, runId, manifest, {
         source: 'scheduler-review',
         provenance: 'import',
+        runtime: 'ANTIGRAVITY',
+        agent: 'antigravity',
         patchSha: patch.sha,
         verdict: last.result.verdict,
         bodyText: last.result.bodyText,
@@ -1929,6 +2039,8 @@ async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
       saveReceipt(c.projectId, c.runId, c.manifest, {
         source: 'native-review',
         provenance: 'live',
+        runtime: 'ANTIGRAVITY',
+        agent: 'antigravity',
         patchSha: c.plan.patchSha,
         verdict: finalResult.verdict,
         bodyText: finalResult.bodyText,
