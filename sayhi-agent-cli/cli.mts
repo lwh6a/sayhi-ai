@@ -60,12 +60,15 @@ import { CLIENT_NAMES, REVIEW_SETTINGS, runClient, type ClientName, type Launch,
 import {
   autonomyPrompt,
   collectWorktreePatch,
+  loadAutonomyRequest,
   loadAutonomyState,
+  loadAutonomyStateDetail,
   loadWorktree,
   prepareWorktree,
   submitAutonomy,
   verifyWorktreeStatic,
 } from './autonomy.mts';
+import { isStrictLowerUuid, verifyAgyNativeDesignReadDenial } from './agy-design-denial-evidence.mts';
 
 // stdout 只用于脱敏后的完整回复与结构化数据；URL、状态与错误一律走 stderr。
 const out = errOut;
@@ -92,6 +95,7 @@ const HELP = `sayhi-agent —— 外部执行时间线 CLI（与内部角色群�
   run resume --project P --run R
   autonomy submit --project P [--run R] [--brief-file -|<绝对路径>] [--title 标题]
   autonomy retry  --project P --run R --confirm-retry
+  autonomy inspect-design --project P --run R [--json]
   run status --project P --run R [--json]
   run events --project P --run R [--jsonl]
 
@@ -1081,8 +1085,11 @@ async function cmdRunStart(args: Args): Promise<void> {
       model: requestedModel ?? (client === 'agy' ? 'gemini-4-neon-high' : ''),
       strictReview: nativeReview,
       autonomous,
+      ...(designPlainRetry ? { designPlainRetry: true } : {}),
       timeoutMs: Number.parseInt(opt(args, 'timeout-ms') ?? '0', 10) || 0,
       cwd: executionCwd,
+      projectRoot: project.root,
+      ...(project.rootAlias ? { projectRootAlias: project.rootAlias } : {}),
     };
 
     const outcome = await runClient(launch, emit);
@@ -1117,7 +1124,12 @@ async function cmdRunStart(args: Args): Promise<void> {
         registerArtifact(manifest, artifact);
       }
     }
-    const designReadDenied = !stageSucceeded && !outcome.quota5h && outcome.readOnlyToolDenied && outcome.permissionDenial !== undefined;
+    const designReadDenied =
+      !designPlainRetry &&
+      !stageSucceeded &&
+      !outcome.quota5h &&
+      outcome.readOnlyToolDenied &&
+      outcome.permissionDenial !== undefined;
     const terminalReasonCode = outcome.quota5h ? 'QUOTA_5H' : designReadDenied ? 'DESIGN_READ_DENIED' : undefined;
     const terminalBody = designReadDenied
       ? outcome.finalText.trim()
@@ -1237,6 +1249,13 @@ async function cmdAutonomy(args: Args): Promise<void> {
   const sub = args.positional[1] ?? '';
   const projectId = need(args, 'project');
   const project = requireProject(projectId);
+  if (sub === 'inspect-design') {
+    const runId = need(args, 'run');
+    if (!UUID_RE.test(runId)) fail('--run 必须是 UUID');
+    const checkedManifest = requireRun(projectId, runId);
+    await cmdAutonomyInspectDesign(args, project, checkedManifest);
+    return;
+  }
   if (sub === 'submit') {
     const suppliedRun = opt(args, 'run');
     if (suppliedRun && !UUID_RE.test(suppliedRun)) fail('--run 必须是 UUID');
@@ -1347,6 +1366,397 @@ async function cmdAutonomy(args: Args): Promise<void> {
   } finally {
     release();
   }
+}
+
+type InspectDesignReport = {
+  mode: 'readonly-offline-inspect';
+  projectId: string;
+  runId: string;
+  confirmed: boolean;
+  classification: 'DESIGN_READ_DENIED' | 'STAGE_NOT_CONFIRMED';
+  reasonCode: string;
+  reason: string;
+  design: {
+    status: string;
+    client: string;
+    model: string;
+    attemptId: string;
+    sessionId: string;
+    exitCode: number | null;
+    terminal: string;
+    usageKnown: boolean;
+    toolReminders: number;
+  };
+  nativeEvidence: {
+    checked: boolean;
+    confirmed: boolean;
+    tool: string;
+    publicProjectFile: boolean;
+    targetRelPath: string;
+  };
+  notice: string;
+};
+
+const INSPECT_DESIGN_NOTICE =
+  '仅只读离线诊断：未调用模型、未修改原状态/事件/回执、未自动重发历史任务，不构成真实成功或审批。';
+
+function printInspectDesignReport(report: InspectDesignReport, asJson: boolean): void {
+  if (asJson) {
+    reply(JSON.stringify(report, null, 2));
+    return;
+  }
+  reply('只读离线核验（autonomy inspect-design）');
+  reply(`project=${report.projectId}  run=${report.runId}`);
+  reply(`结论=${report.confirmed ? '可证实 DESIGN_READ_DENIED' : '未能证实（维持 STAGE_NOT_CONFIRMED 暂停）'}`);
+  reply(`原因码=${report.reasonCode}`);
+  reply(`原因=${report.reason}`);
+  reply(
+    `设计终态=status=${report.design.status || '-'} client=${report.design.client || '-'} ` +
+      `model=${report.design.model || '-'} attempt=${report.design.attemptId || '-'} ` +
+      `session=${report.design.sessionId || '-'} exitCode=${report.design.exitCode === null ? '无' : String(report.design.exitCode)} ` +
+      `usage=${report.design.usageKnown ? '已知' : '未知'} toolReminders=${String(report.design.toolReminders)}`,
+  );
+  reply(
+    `原生证据=checked=${String(report.nativeEvidence.checked)} confirmed=${String(report.nativeEvidence.confirmed)} ` +
+      `tool=${report.nativeEvidence.tool || '-'} publicProjectFile=${String(report.nativeEvidence.publicProjectFile)} ` +
+      `target=${report.nativeEvidence.targetRelPath || '-'}`,
+  );
+  reply(`限制=${report.notice}`);
+}
+
+async function cmdAutonomyInspectDesign(args: Args, project: ProjectRecord, manifest: Manifest): Promise<void> {
+  const projectId = project.projectId;
+  const runId = manifest.runId;
+  const asJson = args.flags.has('json');
+  const design = manifest.stages.design;
+  let toolReminders = 0;
+
+  const makeReport = (
+    confirmed: boolean,
+    reasonCode: string,
+    reason: string,
+    nativeEvidence: InspectDesignReport['nativeEvidence'],
+  ): InspectDesignReport => ({
+    mode: 'readonly-offline-inspect',
+    projectId,
+    runId,
+    confirmed,
+    classification: confirmed ? 'DESIGN_READ_DENIED' : 'STAGE_NOT_CONFIRMED',
+    reasonCode,
+    reason,
+    design: {
+      status: design?.status ?? '',
+      client: design?.client ?? '',
+      model: design?.model ?? '',
+      attemptId: design?.attemptId ?? '',
+      sessionId: design?.sessionId ?? '',
+      exitCode: design ? design.exitCode : null,
+      terminal: design?.terminal ?? '',
+      usageKnown: Boolean(design?.tokens.known),
+      toolReminders,
+    },
+    nativeEvidence,
+    notice: INSPECT_DESIGN_NOTICE,
+  });
+
+  const reject = (reasonCode: string, reason: string, checked = false): void => {
+    printInspectDesignReport(
+      makeReport(false, reasonCode, reason, {
+        checked,
+        confirmed: false,
+        tool: '',
+        publicProjectFile: false,
+        targetRelPath: '',
+      }),
+      asJson,
+    );
+  };
+
+  if (manifest.state === 'approved' || manifest.state === 'rejected' || listDecisions(projectId, runId).length > 0) {
+    reject('USER_DECIDED', '工单已有用户决定，不属于待核验的暂停设计');
+    return;
+  }
+  if (
+    manifest.activeAttemptId ||
+    manifest.pid !== 0 ||
+    STAGE_NAMES.some((name) => manifest.stages[name]?.status === 'running')
+  ) {
+    reject('IN_FLIGHT_ATTEMPT', '工单存在在途或未核实尝试');
+    return;
+  }
+  if (manifest.state !== 'failed') {
+    reject('MANIFEST_STATE_MISMATCH', `工单状态为 ${manifest.state || '未知'}，非设计失败暂停态`);
+    return;
+  }
+  if (manifest.attemptSeq !== 1) {
+    reject('MULTIPLE_ATTEMPTS', '工单已发生多次尝试或接续，仅允许核验首次自主设计');
+    return;
+  }
+  if (manifest.artifacts.length > 0) {
+    reject('ARTIFACTS_PRESENT', '工单已登记产物，不属于首次设计失败暂停现场');
+    return;
+  }
+  if (loadWorktree(projectId, runId)) {
+    reject('CONTINUATION_PRESENT', '工单已准备隔离开发副本，说明已发生后续接续');
+    return;
+  }
+  for (const later of ['develop', 'review'] as const) {
+    const st = manifest.stages[later];
+    if (!st || st.status !== 'pending' || st.attemptId !== '' || st.sessionId !== '') {
+      reject('CONTINUATION_PRESENT', `阶段 ${later} 已有执行或接续记录`);
+      return;
+    }
+  }
+
+  const autonomyState = loadAutonomyStateDetail(projectId, runId);
+  if (!autonomyState) {
+    reject('AUTONOMY_STATE_MISSING', '缺少自主调度状态记录，仅支持核验自主设计暂停工单');
+    return;
+  }
+  if (autonomyState.status !== 'paused' || autonomyState.currentStage !== 'design') {
+    reject('AUTONOMY_NOT_PAUSED_DESIGN', '自主调度当前不是暂停在 design 阶段');
+    return;
+  }
+  if (autonomyState.reasonCode !== 'STAGE_NOT_CONFIRMED') {
+    reject('AUTONOMY_REASON_MISMATCH', `自主调度暂停原因为 ${autonomyState.reasonCode || '未知'}，非 STAGE_NOT_CONFIRMED`);
+    return;
+  }
+  if (autonomyState.launchInFlight || autonomyState.confirmRetry || autonomyState.retryStage !== '') {
+    reject('IN_FLIGHT_AUTONOMY', '自主调度存在在途发起或待执行恢复标记');
+    return;
+  }
+  if (
+    autonomyState.waitingOn === 'hub' ||
+    (autonomyState.pauseId !== '' && autonomyState.pauseId === autonomyState.lastConsumedPauseId)
+  ) {
+    reject('AUTONOMY_STATE_CONFLICT', '自主调度状态存在未解除的占用或已消费暂停冲突');
+    return;
+  }
+  if (
+    autonomyState.designReadDeniedRetries > 0 ||
+    autonomyState.designReadDeniedAttemptId !== '' ||
+    autonomyState.designReadDeniedSessionId !== '' ||
+    autonomyState.designReadDeniedTools !== '' ||
+    autonomyState.designReadDeniedRecheckStatus === 'confirmed'
+  ) {
+    reject('DESIGN_ALREADY_RETRIED', '该工单已使用过设计拒权续跑');
+    return;
+  }
+  if (
+    autonomyState.designReadDeniedRecheckStatus !== '' &&
+    autonomyState.designReadDeniedRecheckStatus !== 'running' &&
+    autonomyState.designReadDeniedRecheckStatus !== 'rejected' &&
+    autonomyState.designReadDeniedRecheckStatus !== 'failed'
+  ) {
+    reject('AUTONOMY_STATE_CONFLICT', '自主调度补核状态异常');
+    return;
+  }
+  const pendingReq = loadAutonomyRequest(projectId, runId);
+  if (!autonomyState.lastRequestCreatedAt) {
+    reject('PENDING_AUTONOMY_REQUEST', '自主调度缺少已消费请求时间，无法确认请求一致性');
+    return;
+  }
+  if (
+    pendingReq &&
+    (pendingReq.confirmRetry ||
+      Boolean(pendingReq.pauseId) ||
+      !pendingReq.createdAt ||
+      pendingReq.createdAt !== autonomyState.lastRequestCreatedAt)
+  ) {
+    reject('PENDING_AUTONOMY_REQUEST', '存在尚未消费或包含重试确认的自主调度请求');
+    return;
+  }
+
+  if (!design || design.status !== 'failed') {
+    reject('DESIGN_NOT_FAILED', '设计阶段不是失败终态');
+    return;
+  }
+  if (design.client !== 'agy') {
+    reject('CLIENT_NOT_AGY', '设计阶段客户端不是 agy');
+    return;
+  }
+  if (!design.model) {
+    reject('MODEL_MISSING', '设计阶段缺少可核验模型身份');
+    return;
+  }
+  const routeDesignMatch = /(?:^|;)design=agy\/([^;]+)(?:;|$)/.exec(autonomyState.route);
+  if (!routeDesignMatch || routeDesignMatch[1] !== design.model) {
+    reject('MODEL_ROUTE_MISMATCH', '设计阶段模型与自主调度路线不一致');
+    return;
+  }
+  if (!UUID_RE.test(design.attemptId)) {
+    reject('ATTEMPT_ID_INVALID', '设计阶段缺少合法 UUID attemptId');
+    return;
+  }
+  if (
+    (autonomyState.designReadDeniedRecheckStatus === 'running' &&
+      autonomyState.designReadDeniedRecheckAttemptId !== design.attemptId) ||
+    (autonomyState.designReadDeniedRecheckAttemptId !== '' &&
+      autonomyState.designReadDeniedRecheckAttemptId !== design.attemptId) ||
+    (autonomyState.designReadDeniedRecheckTargetAttemptId !== '' &&
+      autonomyState.designReadDeniedRecheckTargetAttemptId !== design.attemptId)
+  ) {
+    reject('AUTONOMY_STATE_CONFLICT', '自主调度补核目标尝试与当前设计尝试不一致');
+    return;
+  }
+  if (!isStrictLowerUuid(design.sessionId)) {
+    reject('SESSION_ID_INVALID', '设计阶段缺少合法原生 UUID 会话');
+    return;
+  }
+  if (design.exitCode !== 0 || design.terminal !== 'result') {
+    reject('TERMINAL_NOT_QUALIFIED', '设计阶段不满足 exitCode=0 且 terminal=result');
+    return;
+  }
+  if (!design.tokens.known) {
+    reject('USAGE_UNKNOWN', '设计阶段缺少有效用量统计');
+    return;
+  }
+  if (design.reasonCode && design.reasonCode !== 'DESIGN_READ_DENIED') {
+    reject('STAGE_REASON_CODE_MISMATCH', `设计阶段原因码为 ${design.reasonCode}，不适用本核验`);
+    return;
+  }
+  const reasonMatchesSuccessProtocolFail =
+    design.reason.startsWith('终态未通过协议核实') ||
+    (design.reasonCode === 'DESIGN_READ_DENIED' && design.evidence?.terminalStatus === 'SUCCESS');
+  if (!reasonMatchesSuccessProtocolFail) {
+    reject('TERMINAL_STATUS_NOT_SUCCESS', '设计失败原因无法证明原生终态为 SUCCESS 且仅因协议校验未过');
+    return;
+  }
+
+  const events = listEvents(projectId, runId);
+  let designHandoffs = 0;
+  let terminalEvents = 0;
+  let matchedTerminal = false;
+  let expectedTargetPath = '';
+  const allowedLiveTypes = new Set(['meta', 'step', 'message', 'tool', 'terminal']);
+
+  for (const ev of events) {
+    if (ev.source === 'hub-autonomy') {
+      if (ev.stage !== 'design') {
+        reject('CONTINUATION_PRESENT', '调度事件已超出 design 阶段');
+        return;
+      }
+      if (
+        ev.reasonCode === 'DESIGN_READ_DENIED' ||
+        ev.title.includes('纯文本续跑') ||
+        ev.title.includes('原生补核确认设计读取被拒') ||
+        ev.body.includes('纯文本只读续跑')
+      ) {
+        reject('DESIGN_ALREADY_RETRIED', '调度事件显示已触发过设计纯文本续跑');
+        return;
+      }
+      if (ev.type === 'step' && ev.title === '调度交接：design') designHandoffs += 1;
+      continue;
+    }
+    if (ev.provenance === 'hook' && ev.stage === 'orchestrate') continue;
+    // 将无执行、模型、尝试、原生会话、用量及证据属性的 codex-dispatch 编排导入说明视为旁注隔离，绝不参与设计成功或拒绝认定。
+    if (
+      ev.namespace === NAMESPACE &&
+      ev.projectId === projectId &&
+      ev.runId === runId &&
+      ev.provenance === 'import' &&
+      ev.source === 'codex-dispatch' &&
+      ev.stage === 'orchestrate' &&
+      ev.type === 'message' &&
+      ev.agent === 'Codex' &&
+      ev.attemptId === '' &&
+      ev.sessionId === '' &&
+      ev.model === '' &&
+      ev.nativeSession === false &&
+      ev.reasonCode === undefined &&
+      ev.evidence === undefined &&
+      ev.tokens.known === false &&
+      ev.tokens.total === 0 &&
+      ev.tokens.input === 0 &&
+      ev.tokens.output === 0 &&
+      ev.tokens.cacheRead === 0 &&
+      ev.tokens.cacheCreation === 0
+    ) {
+      continue;
+    }
+
+    if (
+      ev.namespace !== NAMESPACE ||
+      ev.projectId !== projectId ||
+      ev.runId !== runId ||
+      ev.provenance !== 'live' ||
+      ev.stage !== 'design' ||
+      ev.agent !== 'agy' ||
+      ev.source !== 'cli:agy' ||
+      ev.attemptId !== design.attemptId ||
+      !allowedLiveTypes.has(ev.type)
+    ) {
+      reject('UNTRUSTED_OR_EXTRA_EVENTS', '事件流存在非本次 live cli:agy 首次设计记录或外部导入记录');
+      return;
+    }
+
+    if (ev.type === 'terminal') {
+      terminalEvents += 1;
+      const expectedDedup = `live|${design.attemptId}|terminal`;
+      const ok =
+        ev.dedupKey === expectedDedup &&
+        ev.nativeId === 'result' &&
+        ev.nativeSession === true &&
+        ev.sessionId === design.sessionId &&
+        ev.model === design.model &&
+        ev.tokens.known === true &&
+        ev.tokens.total === design.tokens.total &&
+        ev.title === '阶段未成功：design' &&
+        (!ev.reasonCode || ev.reasonCode === 'DESIGN_READ_DENIED');
+      if (ok) matchedTerminal = true;
+    } else if (ev.type === 'tool') {
+      toolReminders += 1;
+      if (ev.title !== '工具 read_file') {
+        reject('NON_READ_FILE_TOOL', '事件流记录了非 read_file 工具');
+        return;
+      }
+      const rel = ev.body.trim();
+      if (rel) {
+        if (!expectedTargetPath) expectedTargetPath = rel;
+        else if (expectedTargetPath !== rel) {
+          reject('TARGET_PATH_CONFLICT', '工具提醒记录的目标路径互相矛盾');
+          return;
+        }
+      }
+    }
+  }
+
+  if (designHandoffs !== 1) {
+    reject('HANDOFF_COUNT_MISMATCH', '自主调度记录的首次 design 交接次数不为 1');
+    return;
+  }
+  if (terminalEvents !== 1 || !matchedTerminal) {
+    reject('LIVE_TERMINAL_MISMATCH', '缺少唯一且与清单完全一致的受信 live cli:agy 失败终态事件');
+    return;
+  }
+  // 兼容旧版 CLI 对同一步 ACTIVE/ERROR 发出 1 或 2 条工具提醒；不以提醒次数证明安全，必须以原生会话步核验为准。
+  if (toolReminders < 1 || toolReminders > 2) {
+    reject('TOOL_REMINDER_MISMATCH', '实时工具提醒数量不符合单步 read_file 失败现场');
+    return;
+  }
+
+  const nativeResult = await verifyAgyNativeDesignReadDenial({
+    sessionId: design.sessionId,
+    projectRoot: project.root,
+    projectRootAlias: project.rootAlias,
+    expectedTargetPath: expectedTargetPath || undefined,
+  });
+
+  if (!nativeResult.confirmed) {
+    reject(nativeResult.reasonCode, nativeResult.reason, true);
+    return;
+  }
+
+  printInspectDesignReport(
+    makeReport(true, nativeResult.reasonCode, nativeResult.reason, {
+      checked: true,
+      confirmed: true,
+      tool: nativeResult.tool,
+      publicProjectFile: true,
+      targetRelPath: nativeResult.targetRelPath,
+    }),
+    asJson,
+  );
 }
 
 function cmdRunStatus(args: Args): void {

@@ -1,10 +1,13 @@
 package dev.sayhi.agent.hub.external;
 
+import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import jakarta.annotation.PreDestroy;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
@@ -27,11 +30,14 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -72,6 +78,8 @@ public class ExternalAutonomyService {
   private static final String ROUTE_FALLBACK = "fallback";
   private static final String ROUTE_FALLBACK_NEON = "fallback-neon";
   private static final Duration MAX_QUOTA_5H_WINDOW = Duration.ofHours(5).plusMinutes(5);
+  private static final long DESIGN_RECHECK_TIMEOUT_MS = 15_000L;
+  private static final int DESIGN_RECHECK_MAX_BYTES = 64 * 1024;
   private static final Pattern QUOTA_5H_BODY =
       Pattern.compile(
           "^API Error: Request rejected \\(429\\) · You have exceeded the 5-hour usage quota\\. It will reset at "
@@ -96,6 +104,9 @@ public class ExternalAutonomyService {
   private final boolean splitReview;
   private final boolean neonOnly;
   private final Map<String, Context> contexts = new HashMap<>();
+  private final Set<String> evaluatedHistoricalRechecks = new HashSet<>();
+  @Value("${sayhi.hub.autonomy.recheck-design-run-id:}")
+  private String recheckDesignRunId = "";
 
   public ExternalAutonomyService(
       ObjectMapper mapper,
@@ -325,6 +336,9 @@ public class ExternalAutonomyService {
     } else if ("paused".equals(status)) {
       ensurePauseMetadata(context);
       if (!freshRequest) {
+        if (tryHandlePausedDesignRecheck(context, file, request)) {
+          return;
+        }
         release(key, context);
         return;
       }
@@ -372,6 +386,7 @@ public class ExternalAutonomyService {
         state.put("confirmRetry", true);
         state.put("retryStage", state.path("currentStage").asText("design"));
         state.remove("pauseReason");
+        clearPendingDesignRecheck(state);
         saveState(context);
         event(projectId, runId, state.path("currentStage").asText("design"), "meta", "本机已显式确认恢复",
             "只接续首个未完成阶段；已确认 done 与既有真实用量保持不变。", "");
@@ -1319,6 +1334,431 @@ public class ExternalAutonomyService {
     return null;
   }
 
+  private static boolean hasDesignReadDeniedRecheck(ObjectNode state) {
+    JsonNode node = state.path("designReadDeniedRecheck");
+    return node.isObject() && !node.isEmpty();
+  }
+
+  private static void clearPendingDesignRecheck(ObjectNode state) {
+    state.remove("designReadDeniedRecheckPending");
+    state.remove("designReadDeniedRecheckTargetAttemptId");
+  }
+
+  private static boolean isStateEligibleForDesignRecheck(ObjectNode state) {
+    return "paused".equals(state.path("status").asText(""))
+        && "design".equals(state.path("currentStage").asText(""))
+        && "STAGE_NOT_CONFIRMED".equals(state.path("reasonCode").asText(""))
+        && state.path("launch").path("action").asText("").isEmpty()
+        && !state.path("confirmRetry").asBoolean(false)
+        && state.path("designReadDeniedRetries").asInt(0) == 0;
+  }
+
+  private boolean matchesHistoricalDesignRecheckRun(String runId) {
+    String configured = clean(recheckDesignRunId);
+    return !configured.isEmpty() && UUID_RE.matcher(configured).matches() && configured.equals(runId);
+  }
+
+  private boolean tryHandlePausedDesignRecheck(Context context, Path requestFile, JsonNode request) throws IOException {
+    ObjectNode state = context.state;
+    boolean pendingAuto = state.path("designReadDeniedRecheckPending").asBoolean(false);
+    String key = context.projectId + "/" + context.runId;
+    boolean historicalConfigured = !pendingAuto
+        && matchesHistoricalDesignRecheckRun(context.runId)
+        && !evaluatedHistoricalRechecks.contains(key);
+    if (!pendingAuto && !historicalConfigured) {
+      return false;
+    }
+    if (historicalConfigured) {
+      evaluatedHistoricalRechecks.add(key);
+    }
+    if (hasDesignReadDeniedRecheck(state)
+        || !isStateEligibleForDesignRecheck(state)
+        || request.path("confirmRetry").asBoolean(false)
+        || !configurationProblem().isEmpty()) {
+      if (pendingAuto) {
+        clearPendingDesignRecheck(state);
+        saveState(context);
+      }
+      return false;
+    }
+
+    String targetAttemptId = pendingAuto ? state.path("designReadDeniedRecheckTargetAttemptId").asText("") : "";
+    if (pendingAuto && targetAttemptId.isBlank()) {
+      clearPendingDesignRecheck(state);
+      saveState(context);
+      return false;
+    }
+
+    JsonNode manifest;
+    try {
+      manifest = readJson(manifestFile(context.projectId, context.runId), 2 * 1024 * 1024);
+    } catch (IOException e) {
+      if (pendingAuto) {
+        clearPendingDesignRecheck(state);
+        saveState(context);
+      }
+      return false;
+    }
+    DesignRecheckCandidate candidate = findDesignRecheckCandidate(context, manifest, targetAttemptId);
+    if (candidate == null) {
+      if (pendingAuto) {
+        clearPendingDesignRecheck(state);
+        saveState(context);
+      }
+      return false;
+    }
+
+    // 核对命令读取磁盘状态前仅落盘独立占用字段，不影响 status、launch、confirmRetry 与 designReadDeniedRetries。
+    clearPendingDesignRecheck(state);
+    ObjectNode recheck = state.putObject("designReadDeniedRecheck");
+    recheck.put("attemptId", candidate.attemptId());
+    recheck.put("source", historicalConfigured ? "config" : "auto");
+    recheck.put("startedAt", Instant.now().toString());
+    recheck.put("status", "running");
+    saveState(context);
+
+    JsonNode report = runDesignInspectCommand(context.projectId, context.runId);
+    if (report == null) {
+      recheck.put("status", "failed");
+      recheck.put("finishedAt", Instant.now().toString());
+      saveState(context);
+      return false;
+    }
+
+    // 原子重读最新请求与工单清单，防止补核期间并发请求、用户决定或新尝试造成误触。
+    JsonNode latestRequest;
+    JsonNode latestManifest;
+    try {
+      latestRequest = readJson(requestFile, 16384);
+      latestManifest = readJson(manifestFile(context.projectId, context.runId), 2 * 1024 * 1024);
+    } catch (IOException e) {
+      recheck.put("status", "failed");
+      recheck.put("finishedAt", Instant.now().toString());
+      saveState(context);
+      return false;
+    }
+    String expectedCreatedAt = state.path("lastRequestCreatedAt").asText("");
+    if (!context.projectId.equals(latestRequest.path("projectId").asText(""))
+        || !context.runId.equals(latestRequest.path("runId").asText(""))
+        || !expectedCreatedAt.equals(latestRequest.path("createdAt").asText(""))
+        || latestRequest.path("confirmRetry").asBoolean(false)
+        || !isStateEligibleForDesignRecheck(state)) {
+      recheck.put("status", "rejected");
+      recheck.put("finishedAt", Instant.now().toString());
+      saveState(context);
+      return false;
+    }
+    DesignRecheckCandidate latestCandidate = findDesignRecheckCandidate(context, latestManifest, candidate.attemptId());
+    if (latestCandidate == null || !latestCandidate.equals(candidate)) {
+      recheck.put("status", "rejected");
+      recheck.put("finishedAt", Instant.now().toString());
+      saveState(context);
+      return false;
+    }
+
+    String deniedTool = verifyDesignInspectReport(report, context, latestCandidate);
+    if (deniedTool == null) {
+      recheck.put("status", "rejected");
+      recheck.put("finishedAt", Instant.now().toString());
+      saveState(context);
+      return false;
+    }
+
+    String consumedPauseId = state.path("pauseId").asText("");
+    if (UUID_RE.matcher(consumedPauseId).matches()) {
+      state.put("lastConsumedPauseId", consumedPauseId);
+    }
+    state.remove("pauseId");
+    state.remove("pausedAt");
+    state.remove("pauseReason");
+    recheck.put("status", "confirmed");
+    recheck.put("finishedAt", Instant.now().toString());
+    recheck.put("tool", deniedTool);
+    state.putObject("launch");
+    state.put("status", "queued");
+    state.put("waitingOn", "hub");
+    state.put("designReadDeniedRetries", 1);
+    state.put("designReadDeniedAttemptId", latestCandidate.attemptId());
+    state.put("designReadDeniedSessionId", latestCandidate.sessionId());
+    state.put("designReadDeniedTools", deniedTool);
+    state.put("confirmRetry", false);
+    state.remove("retryStage");
+    state.put("reasonCode", DESIGN_READ_DENIED);
+    saveState(context);
+    event(context.projectId, context.runId, "design", "meta",
+        "原生补核确认设计读取被拒，自动接续一次",
+        "原生补核确认设计读取被拒，自动接续一次 · Agent=Antigravity · 调用方式=CLI 全新纯文本只读续跑（1/1） · 模型="
+            + designModel
+            + " · 说明=只读离线补核已核实首次设计（attempt " + shortSha(latestCandidate.attemptId())
+            + "，会话 " + shortSha(latestCandidate.sessionId())
+            + "，模型 " + latestCandidate.model()
+            + "）仅因只读工具权限被拒（" + deniedTool
+            + "）；已保留原失败尝试与真实用量，自动发起唯一一次全新纯文本设计会话。",
+        DESIGN_READ_DENIED);
+    start(context, new Action("design", "design", "agy", designModel, UUID.randomUUID().toString(), true),
+        latestManifest, true);
+    return true;
+  }
+
+  private DesignRecheckCandidate findDesignRecheckCandidate(
+      Context context, JsonNode manifest, String expectedAttemptId) {
+    if (manifest == null || !manifest.isObject()) return null;
+    if (!context.projectId.equals(manifest.path("projectId").asText(""))
+        || !context.runId.equals(manifest.path("runId").asText(""))) {
+      return null;
+    }
+    if (!manifest.path("activeAttemptId").asText("").isEmpty()) return null;
+    String manifestState = manifest.path("state").asText("");
+    if ("approved".equals(manifestState)
+        || "rejected".equals(manifestState)
+        || "awaiting_user".equals(manifestState)
+        || "changes_requested".equals(manifestState)) {
+      return null;
+    }
+    if (manifest.path("attempts").isArray() && manifest.path("attempts").size() != 1) {
+      return null;
+    }
+    if (hasArtifact(manifest, "design")
+        || hasArtifact(manifest, "patch")
+        || hasArtifact(manifest, "receipt")) {
+      return null;
+    }
+    if (!isFreshStage(manifest.path("stages").path("develop"))
+        || !isFreshStage(manifest.path("stages").path("review"))) {
+      return null;
+    }
+    JsonNode stage = manifest.path("stages").path("design");
+    if (!"failed".equals(stage.path("status").asText(""))
+        || !"agy".equals(stage.path("client").asText(""))
+        || !designModel.equals(stage.path("model").asText(""))
+        || !"result".equals(stage.path("terminal").asText(""))
+        || !stage.path("reasonCode").asText("").isEmpty()) {
+      return null;
+    }
+    String attemptId = stage.path("attemptId").asText("");
+    if (attemptId.isBlank()
+        || (expectedAttemptId != null && !expectedAttemptId.isBlank() && !expectedAttemptId.equals(attemptId))) {
+      return null;
+    }
+    String sessionId = stage.path("sessionId").asText("");
+    if (!UUID_RE.matcher(sessionId).matches()) return null;
+    JsonNode exitCodeNode = stage.path("exitCode");
+    if (exitCodeNode.isMissingNode() || exitCodeNode.isNull() || !exitCodeNode.isIntegralNumber()) {
+      return null;
+    }
+    int exitCode = exitCodeNode.asInt();
+
+    ExternalHubModels.RunDetail detail;
+    try {
+      detail = hubService.detail(context.projectId, context.runId, null);
+    } catch (ResponseStatusException e) {
+      return null;
+    }
+    if (detail == null || !validDecisionState(detail.decisions()).isEmpty()) {
+      return null;
+    }
+
+    Path eventsDir = root.resolve("projects").resolve(context.projectId).resolve("runs").resolve(context.runId)
+        .resolve("events");
+    if (!Files.isDirectory(eventsDir, LinkOption.NOFOLLOW_LINKS)) return null;
+    String expectedDedup = "live|" + attemptId + "|terminal";
+    int terminalCount = 0;
+    try (DirectoryStream<Path> files = Files.newDirectoryStream(eventsDir, "*.json")) {
+      for (Path file : files) {
+        JsonNode ev;
+        try {
+          ev = readJson(file, 512 * 1024);
+        } catch (IOException ignored) {
+          continue;
+        }
+        if (!ev.isObject() || !"terminal".equals(ev.path("type").asText(""))) continue;
+        terminalCount++;
+        if (terminalCount > 1) return null;
+        if (!"external".equals(ev.path("namespace").asText(""))
+            || !context.projectId.equals(ev.path("projectId").asText(""))
+            || !context.runId.equals(ev.path("runId").asText(""))) {
+          return null;
+        }
+        if (!"design".equals(ev.path("stage").asText(""))
+            || !"agy".equals(ev.path("agent").asText(""))
+            || !"cli:agy".equals(ev.path("source").asText(""))
+            || !"live".equals(ev.path("provenance").asText(""))
+            || !"result".equals(ev.path("nativeId").asText(""))) {
+          return null;
+        }
+        if (!ev.path("nativeSession").isBoolean() || !ev.path("nativeSession").asBoolean(false)) {
+          return null;
+        }
+        String evReason = ev.path("reasonCode").asText("");
+        if (!attemptId.equals(ev.path("attemptId").asText(""))
+            || !sessionId.equals(ev.path("sessionId").asText(""))
+            || !designModel.equals(ev.path("model").asText(""))
+            || !expectedDedup.equals(ev.path("dedupKey").asText(""))
+            || QUOTA_5H.equals(evReason)
+            || DESIGN_READ_DENIED.equals(evReason)) {
+          return null;
+        }
+      }
+    } catch (IOException ignored) {
+      return null;
+    }
+    if (terminalCount != 1) return null;
+    return new DesignRecheckCandidate(attemptId, sessionId, designModel, exitCode);
+  }
+
+  private JsonNode runDesignInspectCommand(String projectId, String runId) {
+    if (!ID.matcher(projectId).matches()
+        || !allowedProject.equals(projectId)
+        || !UUID_RE.matcher(runId).matches()
+        || !program(nodeBin)
+        || !program(cliBin)
+        || root == null) {
+      return null;
+    }
+    List<String> command = List.of(
+        nodeBin, cliBin, "autonomy", "inspect-design",
+        "--project", projectId,
+        "--run", runId,
+        "--json");
+    Process process;
+    try {
+      ProcessBuilder builder = new ProcessBuilder(command);
+      builder.environment().put("SAYHI_EXTERNAL_DIR", root.toString());
+      builder.redirectErrorStream(false);
+      builder.redirectError(ProcessBuilder.Redirect.DISCARD);
+      process = builder.start();
+    } catch (Exception e) {
+      return null;
+    }
+    final Process proc = process;
+    try {
+      proc.getOutputStream().close();
+    } catch (IOException ignored) {
+    }
+    ByteArrayOutputStream stdout = new ByteArrayOutputStream();
+    AtomicBoolean truncated = new AtomicBoolean(false);
+    AtomicBoolean readError = new AtomicBoolean(false);
+    Thread reader = new Thread(() -> {
+      try (InputStream in = proc.getInputStream()) {
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = in.read(buf)) != -1) {
+          int remaining = DESIGN_RECHECK_MAX_BYTES - stdout.size();
+          if (remaining > 0) {
+            stdout.write(buf, 0, Math.min(n, remaining));
+          }
+          if (n > remaining) {
+            truncated.set(true);
+            proc.destroyForcibly();
+            break;
+          }
+        }
+      } catch (IOException e) {
+        readError.set(true);
+      }
+    }, "autonomy-design-inspect");
+    reader.setDaemon(true);
+    reader.start();
+
+    boolean finished;
+    try {
+      finished = proc.waitFor(DESIGN_RECHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      proc.destroyForcibly();
+      return null;
+    }
+    if (!finished) {
+      proc.destroyForcibly();
+      try {
+        proc.waitFor(1000, TimeUnit.MILLISECONDS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      try {
+        reader.join(1000);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      return null;
+    }
+    try {
+      reader.join(2000);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return null;
+    }
+    if (reader.isAlive() || truncated.get() || readError.get() || proc.exitValue() != 0) {
+      return null;
+    }
+
+    String text = stdout.toString(StandardCharsets.UTF_8).trim();
+    if (text.isEmpty() || !text.startsWith("{") || !text.endsWith("}")) {
+      return null;
+    }
+    try (JsonParser parser = mapper.getFactory().createParser(text)) {
+      JsonNode parsed = mapper.<JsonNode>readTree(parser);
+      if (parsed == null || !parsed.isObject() || parser.nextToken() != null) {
+        return null;
+      }
+      return parsed;
+    } catch (Exception e) {
+      return null;
+    }
+  }
+
+  private String verifyDesignInspectReport(
+      JsonNode report, Context context, DesignRecheckCandidate candidate) {
+    if (report == null || !report.isObject()) return null;
+    if (!"readonly-offline-inspect".equals(report.path("mode").asText(""))
+        || !context.projectId.equals(report.path("projectId").asText(""))
+        || !context.runId.equals(report.path("runId").asText(""))) {
+      return null;
+    }
+    if (!report.path("confirmed").isBoolean() || !report.path("confirmed").asBoolean(false)) {
+      return null;
+    }
+    if (!DESIGN_READ_DENIED.equals(report.path("classification").asText(""))
+        || !DESIGN_READ_DENIED.equals(report.path("reasonCode").asText(""))) {
+      return null;
+    }
+    JsonNode design = report.path("design");
+    if (!design.isObject()) return null;
+    if (!"failed".equals(design.path("status").asText(""))
+        || !"agy".equals(design.path("client").asText(""))
+        || !candidate.model().equals(design.path("model").asText(""))
+        || !candidate.attemptId().equals(design.path("attemptId").asText(""))
+        || !candidate.sessionId().equals(design.path("sessionId").asText(""))
+        || !"result".equals(design.path("terminal").asText(""))) {
+      return null;
+    }
+    JsonNode exitCodeNode = design.path("exitCode");
+    if (exitCodeNode.isMissingNode()
+        || exitCodeNode.isNull()
+        || !exitCodeNode.isIntegralNumber()
+        || exitCodeNode.asInt() != candidate.exitCode()) {
+      return null;
+    }
+    JsonNode nativeEvidence = report.path("nativeEvidence");
+    if (!nativeEvidence.isObject()) return null;
+    if (!nativeEvidence.path("checked").isBoolean()
+        || !nativeEvidence.path("checked").asBoolean(false)
+        || !nativeEvidence.path("confirmed").isBoolean()
+        || !nativeEvidence.path("confirmed").asBoolean(false)
+        || !nativeEvidence.path("publicProjectFile").isBoolean()
+        || !nativeEvidence.path("publicProjectFile").asBoolean(false)) {
+      return null;
+    }
+    String tool = nativeEvidence.path("tool").asText("").trim().toLowerCase();
+    if (!READ_ONLY_TOOLS.contains(tool)) {
+      return null;
+    }
+    if (nativeEvidence.path("targetRelPath").asText("").isBlank()) {
+      return null;
+    }
+    return tool;
+  }
+
   private static boolean isNativeClaudeTerminalEvent(JsonNode ev, String projectId, String runId) {
     if (ev == null || !ev.isObject()) return false;
     if (!"external".equals(ev.path("namespace").asText(""))) return false;
@@ -1749,6 +2189,15 @@ public class ExternalAutonomyService {
     } else {
       pauseMessage = "阶段未成功、缺真实终态或回执未通过；不自动重试、不切换渠道";
     }
+    if (isDesignAgy
+        && !quota
+        && !designReadDenied
+        && priorDesignReadDeniedRetries == 0
+        && !hasDesignReadDeniedRecheck(context.state)
+        && findDesignRecheckCandidate(context, manifest, expectedAttemptId) != null) {
+      context.state.put("designReadDeniedRecheckPending", true);
+      context.state.put("designReadDeniedRecheckTargetAttemptId", expectedAttemptId);
+    }
     pause(context, stageName, pauseMessage, quota ? QUOTA_5H : "STAGE_NOT_CONFIRMED");
   }
 
@@ -1771,6 +2220,7 @@ public class ExternalAutonomyService {
       state.put("confirmRetry", false);
       state.remove("retryStage");
     }
+    clearPendingDesignRecheck(state);
     ObjectNode launch = state.putObject("launch");
     launch.put("action", action.action);
     launch.put("stage", action.stage);
@@ -1967,6 +2417,9 @@ public class ExternalAutonomyService {
 
   private record ReadDeniedEvidence(
       List<String> deniedTools, String terminalStatus, String model, String sessionId) {}
+
+  private record DesignRecheckCandidate(
+      String attemptId, String sessionId, String model, int exitCode) {}
 
   private static final class Context {
     final String projectId;

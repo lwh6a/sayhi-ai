@@ -370,6 +370,632 @@
     return String(code || '').toUpperCase() === 'QUOTA_5H';
   }
 
+  function isDesignReadDenied(code) {
+    return String(code || '').toUpperCase() === 'DESIGN_READ_DENIED';
+  }
+
+  function parseIsoTime(iso) {
+    if (iso === null || iso === undefined) return null;
+    var s = String(iso).trim();
+    if (!s) return null;
+    var sub = 0;
+    var norm = s;
+    var m = s.match(/([T ]\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$/i);
+    if (m) {
+      var frac = (m[2] || '') + '000000000';
+      norm = s.slice(0, m.index) + 'T' + m[1].slice(1) + '.' + frac.slice(0, 3) + (m[3] || '');
+      sub = Number(frac.slice(3, 9)) || 0;
+    }
+    var ms = Date.parse(norm);
+    if (isNaN(ms)) ms = Date.parse(s);
+    if (isNaN(ms)) return null;
+    return { ms: ms, sub: sub };
+  }
+
+  function compareIsoTime(a, b) {
+    var sa = String(a || '').trim();
+    var sb = String(b || '').trim();
+    if (sa === sb) return 0;
+    if (!sa) return -1;
+    if (!sb) return 1;
+    var pa = parseIsoTime(sa);
+    var pb = parseIsoTime(sb);
+    if (pa && pb) {
+      if (pa.ms !== pb.ms) return pa.ms < pb.ms ? -1 : 1;
+      if (pa.sub !== pb.sub) return pa.sub < pb.sub ? -1 : 1;
+      return 0;
+    }
+    return sa < sb ? -1 : 1;
+  }
+
+  function isLiveDesignCliEvent(ev) {
+    if (!ev || ev.stage !== 'design' || ev.provenance !== 'live') return false;
+    var src = String(ev.source || '');
+    return src.indexOf('cli:') === 0 && !!String(ev.attemptId || '').trim();
+  }
+
+  function isHubDesignAutoResumeEvent(ev) {
+    if (!ev || ev.stage !== 'design' || ev.provenance !== 'live') return false;
+    if (ev.source !== 'hub-autonomy' || ev.type !== 'step') return false;
+    if (!isDesignReadDenied(ev.reasonCode)) return false;
+    if (ev.ok === false) return false;
+    if (ev.status) {
+      var st = String(ev.status).toLowerCase();
+      if (st === 'paused' || isFailState(ev.status)) return false;
+    }
+    return true;
+  }
+
+  function tokenRecordInfo(ev, missingText) {
+    var fallback = missingText || '未上报（非 0）';
+    if (!ev || !ev.tokens || ev.tokens.known !== true) {
+      return { known: false, shortText: fallback, detailText: fallback };
+    }
+    var t = ev.tokens;
+    if (typeof t.total !== 'number' || !isFinite(t.total)) {
+      return { known: false, shortText: fallback, detailText: fallback };
+    }
+    return {
+      known: true,
+      shortText: num(t.total) + ' Token',
+      detailText: tokensText(t, ev.agent)
+    };
+  }
+
+  function deriveDesignReadDeniedSummary(d, sit) {
+    if (!d) return null;
+    var curRunId = String((d.run && (d.run.runId || d.run.id)) || d.runId || '').trim();
+    var stages = d.stages || [];
+    var designStage = null;
+    for (var si = 0; si < stages.length; si += 1) {
+      if (stages[si] && stages[si].stage === 'design') {
+        designStage = stages[si];
+        break;
+      }
+    }
+    var stageAttemptId = designStage && designStage.attemptId ? String(designStage.attemptId).trim() : '';
+
+    var rawEvents = d.events || [];
+    var seen = Object.create(null);
+    var designEvs = [];
+    for (var ei = 0; ei < rawEvents.length; ei += 1) {
+      var ev = rawEvents[ei];
+      if (!ev || ev.stage !== 'design' || ev.type === 'usage') continue;
+      var evRunId = String(ev.runId || ev._runId || '').trim();
+      if (curRunId && evRunId && evRunId !== curRunId) continue;
+      var k = eventKey(ev);
+      if (seen[k]) continue;
+      seen[k] = true;
+      designEvs.push({ ev: ev, seq: ei });
+    }
+    designEvs.sort(function (a, b) {
+      var cmp = compareIsoTime(a.ev.time, b.ev.time);
+      if (cmp !== 0) return cmp;
+      return a.seq - b.seq;
+    });
+
+    var autoResumeSteps = [];
+    for (var hi = 0; hi < designEvs.length; hi += 1) {
+      if (isHubDesignAutoResumeEvent(designEvs[hi].ev)) {
+        autoResumeSteps.push({ ev: designEvs[hi].ev, idx: hi });
+      }
+    }
+
+    var explicitFirst = null;
+    var explicitFirstIdx = -1;
+    for (var fi = 0; fi < designEvs.length; fi += 1) {
+      var fev = designEvs[fi].ev;
+      if (isLiveDesignCliEvent(fev) && fev.type === 'terminal' && isDesignReadDenied(fev.reasonCode)) {
+        explicitFirst = fev;
+        explicitFirstIdx = fi;
+        break;
+      }
+    }
+
+    var recheckFirst = null;
+    var recheckFirstIdx = -1;
+    if (autoResumeSteps.length === 1) {
+      var onlyStep = autoResumeSteps[0];
+      var preCliTerminals = [];
+      for (var pi = 0; pi < onlyStep.idx; pi += 1) {
+        var pev = designEvs[pi].ev;
+        if (!isLiveDesignCliEvent(pev) || pev.type !== 'terminal') continue;
+        if (pev.time && onlyStep.ev.time && compareIsoTime(pev.time, onlyStep.ev.time) > 0) continue;
+        preCliTerminals.push({ ev: pev, idx: pi });
+      }
+      if (preCliTerminals.length === 1) {
+        var candTerm = preCliTerminals[0];
+        if (String(candTerm.ev.source || '').toLowerCase() === 'cli:agy' &&
+            !String(candTerm.ev.reasonCode || '').trim()) {
+          recheckFirst = candTerm.ev;
+          recheckFirstIdx = candTerm.idx;
+        }
+      }
+    }
+
+    var firstDenied = null;
+    var firstDeniedIdx = -1;
+    var firstDeniedByNativeRecheck = false;
+    var autoResumeEv = null;
+    var autoResumeIdx = -1;
+    var autoResumeCount = 0;
+    if (recheckFirst && (!explicitFirst || recheckFirstIdx < explicitFirstIdx)) {
+      firstDenied = recheckFirst;
+      firstDeniedIdx = recheckFirstIdx;
+      firstDeniedByNativeRecheck = true;
+      autoResumeEv = autoResumeSteps[0].ev;
+      autoResumeIdx = autoResumeSteps[0].idx;
+      autoResumeCount = 1;
+    } else if (explicitFirst) {
+      firstDenied = explicitFirst;
+      firstDeniedIdx = explicitFirstIdx;
+      for (var psi = 0; psi < autoResumeSteps.length; psi += 1) {
+        var ps = autoResumeSteps[psi];
+        if (ps.idx < firstDeniedIdx) continue;
+        if (ps.ev.time && firstDenied.time && compareIsoTime(ps.ev.time, firstDenied.time) < 0) continue;
+        if (!autoResumeEv) {
+          autoResumeEv = ps.ev;
+          autoResumeIdx = ps.idx;
+        }
+        autoResumeCount += 1;
+      }
+    }
+    if (!firstDenied) return null;
+
+    var firstDeniedAttemptId = String(firstDenied.attemptId || '').trim();
+    var hasAutoResume = autoResumeCount > 0;
+
+    var attemptOrder = [];
+    var attemptMap = Object.create(null);
+    for (var ai = 0; ai < designEvs.length; ai += 1) {
+      var aev = designEvs[ai].ev;
+      if (!isLiveDesignCliEvent(aev)) continue;
+      var aid = String(aev.attemptId || '').trim();
+      if (!aid || aid === firstDeniedAttemptId) continue;
+      var rec = attemptMap[aid];
+      if (!rec) {
+        rec = {
+          attemptId: aid,
+          firstIdx: ai,
+          lastIdx: ai,
+          firstTime: aev.time || '',
+          lastTime: aev.time || '',
+          agent: '',
+          model: '',
+          sessionId: '',
+          terminalEv: null
+        };
+        attemptMap[aid] = rec;
+        attemptOrder.push(rec);
+      }
+      if (ai < rec.firstIdx) rec.firstIdx = ai;
+      if (ai > rec.lastIdx) rec.lastIdx = ai;
+      if (aev.time && (!rec.firstTime || compareIsoTime(aev.time, rec.firstTime) < 0)) rec.firstTime = aev.time;
+      if (aev.time && (!rec.lastTime || compareIsoTime(aev.time, rec.lastTime) > 0)) rec.lastTime = aev.time;
+      if (aev.agent) rec.agent = aev.agent;
+      if (aev.model) rec.model = aev.model;
+      if (aev.sessionId) rec.sessionId = aev.sessionId;
+      if (aev.type === 'terminal') rec.terminalEv = aev;
+    }
+    if (stageAttemptId && attemptMap[stageAttemptId]) {
+      var stageRec = attemptMap[stageAttemptId];
+      if (!stageRec.agent && designStage.client) stageRec.agent = designStage.client;
+      if (!stageRec.model && designStage.model) stageRec.model = designStage.model;
+      if (!stageRec.sessionId && designStage.sessionId) stageRec.sessionId = designStage.sessionId;
+    }
+
+    var laterAttempts = [];
+    for (var li = 0; li < attemptOrder.length; li += 1) {
+      var item = attemptOrder[li];
+      var cmpDen = (item.firstTime && firstDenied.time) ? compareIsoTime(item.firstTime, firstDenied.time) : 0;
+      if (cmpDen < 0 || (cmpDen === 0 && item.lastIdx < firstDeniedIdx)) continue;
+      laterAttempts.push(item);
+    }
+    if (designStage && designStage.source !== 'import' && stageAttemptId && stageAttemptId !== firstDeniedAttemptId && !attemptMap[stageAttemptId]) {
+      var cmpStageDen = (designStage.startedAt && firstDenied.time) ? compareIsoTime(designStage.startedAt, firstDenied.time) : 0;
+      if (cmpStageDen >= 0) {
+        laterAttempts.push({
+          attemptId: stageAttemptId,
+          firstIdx: designEvs.length,
+          lastIdx: designEvs.length,
+          firstTime: designStage.startedAt || '',
+          lastTime: designStage.endedAt || designStage.startedAt || '',
+          agent: designStage.client || '',
+          model: designStage.model || '',
+          sessionId: designStage.sessionId || '',
+          terminalEv: null
+        });
+      }
+    }
+    laterAttempts.sort(function (a, b) {
+      var cmp = compareIsoTime(a.firstTime, b.firstTime);
+      if (cmp !== 0) return cmp;
+      return a.firstIdx - b.firstIdx;
+    });
+
+    var resumeAttempt = null;
+    var extraAttempts = [];
+    if (hasAutoResume) {
+      var resumeIdx = -1;
+      for (var ri = 0; ri < laterAttempts.length; ri += 1) {
+        var cand = laterAttempts[ri];
+        var cmpAuto = (cand.firstTime && autoResumeEv.time) ? compareIsoTime(cand.firstTime, autoResumeEv.time) : 0;
+        if (cmpAuto > 0 || (cmpAuto === 0 && cand.lastIdx >= autoResumeIdx)) {
+          resumeIdx = ri;
+          break;
+        }
+      }
+      if (resumeIdx < 0 && laterAttempts.length > 0) resumeIdx = 0;
+      if (resumeIdx >= 0) {
+        resumeAttempt = laterAttempts[resumeIdx];
+        for (var xi = 0; xi < laterAttempts.length; xi += 1) {
+          if (xi !== resumeIdx) extraAttempts.push(laterAttempts[xi]);
+        }
+      }
+    } else {
+      extraAttempts = laterAttempts.slice();
+    }
+
+    var totalAttempts = 1 + (resumeAttempt ? 1 : 0) + extraAttempts.length;
+    var dispatchBadge = '';
+    var dispatchSummary = '';
+    if (hasAutoResume) {
+      if (autoResumeCount > 1) {
+        if (extraAttempts.length === 0) {
+          dispatchBadge = '异常：自动接续 ' + num(autoResumeCount) + '/1';
+          dispatchSummary = '检测到 Hub 记录了 ' + num(autoResumeCount) + ' 次自动接续事件（上限 1 次，共 ' + num(totalAttempts) + ' 次设计尝试），请核查是否重复发起。';
+        } else {
+          dispatchBadge = '异常：自动接续 ' + num(autoResumeCount) + '/1 · 另有 ' + num(extraAttempts.length) + ' 次后续尝试';
+          dispatchSummary = '检测到 Hub 记录了 ' + num(autoResumeCount) + ' 次自动接续事件（上限 1 次），另有 ' + num(extraAttempts.length) + ' 次后续设计尝试（共 ' + num(totalAttempts) + ' 次），请核查是否重复发起。';
+        }
+      } else if (extraAttempts.length === 0) {
+        dispatchBadge = '未重复发起 · 自动接续 1/1';
+        dispatchSummary = resumeAttempt
+          ? (firstDeniedByNativeRecheck
+            ? '未重复发起：首轮终态无原因码，经原生补核确认只读被拒后仅由 Hub 自动启用新会话接续 1 次（共 2 次设计尝试）。'
+            : '未重复发起：首轮被拒后仅由 Hub 自动启用新会话接续 1 次（共 2 次设计尝试）。')
+          : (firstDeniedByNativeRecheck
+            ? '未重复发起：首轮终态无原因码，经原生补核确认只读被拒后仅由 Hub 触发自动接续 1 次（最多一次）。'
+            : '未重复发起：首轮被拒后仅由 Hub 触发自动接续 1 次（最多一次）。');
+      } else {
+        dispatchBadge = '自动接续 1/1 · 另有 ' + num(extraAttempts.length) + ' 次后续尝试';
+        dispatchSummary = 'Hub 仅自动接续 1 次；此后记录到 ' + num(extraAttempts.length) + ' 次后续设计尝试（共 ' + num(totalAttempts) + ' 次）。';
+      }
+    } else if (extraAttempts.length === 0) {
+      dispatchBadge = '未重复发起 · 无自动接续';
+      dispatchSummary = '未重复发起：仅存在首轮只读被拒记录（1 次设计尝试），未触发自动接续。';
+    } else {
+      dispatchBadge = '无自动接续 · 另有 ' + num(extraAttempts.length) + ' 次后续尝试';
+      dispatchSummary = '未记录 Hub 自动接续事件；首轮被拒后另有 ' + num(extraAttempts.length) + ' 次设计尝试（共 ' + num(totalAttempts) + ' 次）。';
+    }
+
+    var auto = d.autonomy && d.autonomy.present ? d.autonomy : null;
+    var latestAttempt = laterAttempts.length > 0 ? laterAttempts[laterAttempts.length - 1] : null;
+    var resumeSessionId = resumeAttempt ? ((resumeAttempt.terminalEv && resumeAttempt.terminalEv.sessionId) || resumeAttempt.sessionId || '') : '';
+    var resumeReusedSession = !!(resumeSessionId && firstDenied.sessionId && resumeSessionId === firstDenied.sessionId);
+
+    var resumeStepLabel = '';
+    var resumeStepTone = 'muted';
+    var resumeStepSub = '';
+    var overAutoResumeLimit = autoResumeCount > 1;
+    var resumeRatioText = num(autoResumeCount) + '/1';
+    if (hasAutoResume) {
+      if (resumeReusedSession) {
+        resumeStepLabel = '复用原会话（未采信）';
+        resumeStepTone = 'fail';
+        resumeStepSub = '检测到与首轮相同会话，按规则不采信' + (overAutoResumeLimit ? ' · 且记录到 ' + num(autoResumeCount) + ' 次自动接续事件' : '');
+      } else if (resumeAttempt) {
+        resumeStepLabel = overAutoResumeLimit ? ('自动接续超限（' + resumeRatioText + '）') : '已自动接续（新会话 1/1）';
+        resumeStepTone = overAutoResumeLimit ? 'fail' : 'handoff';
+        resumeStepSub = overAutoResumeLimit
+          ? ('检测到 ' + num(autoResumeCount) + ' 次自动接续事件（上限 1 次）' + (resumeSessionId ? ' · 会话 ' + short(resumeSessionId) : ''))
+          : (resumeSessionId
+            ? ('新会话 ' + short(resumeSessionId) + (resumeAttempt.model ? ' · ' + resumeAttempt.model : ''))
+            : '已启动新会话（最多一次）');
+      } else {
+        resumeStepLabel = overAutoResumeLimit ? ('自动接续超限（' + resumeRatioText + '）') : '已触发自动接续（1/1）';
+        resumeStepTone = overAutoResumeLimit ? 'fail' : 'handoff';
+        resumeStepSub = overAutoResumeLimit
+          ? ('检测到 ' + num(autoResumeCount) + ' 次 Hub 自动接续事件（上限 1 次）')
+          : 'Hub 已发起唯一一次纯文本新会话接续';
+      }
+    } else if (extraAttempts.length > 0) {
+      resumeStepLabel = '未触发自动接续';
+      resumeStepTone = 'muted';
+      resumeStepSub = '无自动接续事件，另有 ' + num(extraAttempts.length) + ' 次后续尝试';
+    } else {
+      resumeStepLabel = '未触发自动接续';
+      resumeStepTone = 'muted';
+      resumeStepSub = '最多允许 1 次，当前未自动重发';
+    }
+
+    var resultLabel = '';
+    var resultTone = 'handoff';
+    var resultNote = '';
+    if (latestAttempt) {
+      var lTerm = latestAttempt.terminalEv;
+      var stageMatches = !!(designStage && stageAttemptId && stageAttemptId === latestAttempt.attemptId);
+      var stageStatus = stageMatches ? String(designStage.status || '').toLowerCase() : '';
+      var stageDone = !!(stageMatches && isDoneState(stageStatus));
+      var stageRunning = !!(stageMatches && isRunningState(stageStatus));
+      var stagePaused = !!(stageMatches && stageStatus === 'paused');
+      var stageNonDone = !!(stageMatches && stageStatus && !stageDone);
+      var stageReasonCode = (stageMatches && !stageDone) ? String(designStage.reasonCode || '').trim() : '';
+      var stageDenied = isDesignReadDenied(stageReasonCode);
+      var stageQuota = isQuota5h(stageReasonCode);
+      var stageFail = !!(stageMatches && !stageDone && (
+        isFailState(stageStatus) ||
+        (designStage.exitCode !== null && designStage.exitCode !== undefined && Number(designStage.exitCode) !== 0) ||
+        (!stagePaused && stageReasonCode !== '' && !stageDenied && !stageQuota)
+      ));
+      var autoDesignPaused = !!(stageMatches && !stageDone && !stageRunning &&
+        auto && auto.currentStage === 'design' && String(auto.status || '').toLowerCase() === 'paused');
+      var stageOrAutoReason = (stageMatches && designStage.reason) ||
+        (autoDesignPaused ? humanizeAutoReason(auto) : '');
+      var latestSessionId = (lTerm && lTerm.sessionId) || latestAttempt.sessionId || '';
+      var lReused = !!(latestSessionId && firstDenied.sessionId && latestSessionId === firstDenied.sessionId);
+      var lTermFail = !!(lTerm && (
+        isExplicitFailTerminal(lTerm) ||
+        lTerm.ok === false ||
+        (lTerm.exitCode !== null && lTerm.exitCode !== undefined && Number(lTerm.exitCode) !== 0) ||
+        (lTerm.status && isFailState(lTerm.status)) ||
+        String(lTerm.title || '').trim() === '阶段未成功：design' ||
+        (lTerm.reasonCode && String(lTerm.reasonCode).trim() !== '')
+      ));
+      var lTermDone = !!(lTerm && !lTermFail && !stageFail && !stageDenied && !stageQuota &&
+        !stagePaused && !stageNonDone && !autoDesignPaused && (
+        stageDone ||
+        lTerm.ok === true ||
+        (lTerm.status && isDoneState(lTerm.status)) ||
+        String(lTerm.title || '').trim() === '阶段完成：design'
+      ));
+      if (lReused) {
+        resultLabel = hasAutoResume ? '接续未采信（复用原会话）' : '后续尝试未采信（复用原会话）';
+        resultTone = 'fail';
+        resultNote = '新尝试复用了首轮失败会话，Hub 已暂停等待核查';
+      } else if (lTerm) {
+        if (isDesignReadDenied(lTerm.reasonCode) || stageDenied) {
+          resultLabel = hasAutoResume ? '接续仍只读被拒' : '后续尝试仍只读被拒';
+          resultTone = 'fail';
+          resultNote = stageOrAutoReason || '设计仍因只读权限被拒（DESIGN_READ_DENIED），已达自动接续上限，暂停待核查';
+        } else if (isQuota5h(lTerm.reasonCode) || stageQuota) {
+          resultLabel = hasAutoResume ? '接续遇 5h 限额' : '后续尝试遇 5h 限额';
+          resultTone = 'quota';
+          resultNote = stageOrAutoReason || (hasAutoResume ? '接续因五小时限额未完成' : '后续尝试因五小时限额未完成');
+        } else if (stageFail || lTermFail) {
+          resultLabel = hasAutoResume ? '接续未成功' : '后续尝试未成功';
+          resultTone = 'fail';
+          resultNote = stageOrAutoReason || '设计最新尝试未成功，已保留全部记录等待核查';
+        } else if (stagePaused || autoDesignPaused) {
+          resultLabel = hasAutoResume ? '接续已暂停' : '后续尝试已暂停';
+          resultTone = 'fail';
+          resultNote = stageOrAutoReason || '设计最新尝试已暂停，等待人工核查';
+        } else if (lTermDone) {
+          resultLabel = '设计已完成';
+          resultTone = 'done';
+          resultNote = hasAutoResume
+            ? '首轮失败已保留为历史终态，当前设计阶段已通过自动接续完成'
+            : '首轮失败已保留为历史终态，当前设计阶段已通过后续尝试完成';
+        } else {
+          resultLabel = stageMatches ? ('设计' + statusText(designStage.status)) : (hasAutoResume ? '已记录接续终态' : '已记录后续终态');
+          resultTone = stageRunning ? 'run' : 'handoff';
+          resultNote = stageOrAutoReason || '已记录新会话终态，请结合阶段状态核对';
+        }
+      } else if (stageDenied) {
+        resultLabel = hasAutoResume ? '接续仍只读被拒' : '后续尝试仍只读被拒';
+        resultTone = 'fail';
+        resultNote = stageOrAutoReason || '设计仍因只读权限被拒（DESIGN_READ_DENIED），已达自动接续上限，暂停待核查';
+      } else if (stageQuota) {
+        resultLabel = hasAutoResume ? '接续遇 5h 限额' : '后续尝试遇 5h 限额';
+        resultTone = 'quota';
+        resultNote = stageOrAutoReason || (hasAutoResume ? '接续因五小时限额未完成' : '后续尝试因五小时限额未完成');
+      } else if (stageRunning ||
+          (!stageDone && !stagePaused && !stageFail && auto && auto.currentStage === 'design' && (auto.status === 'launching' || auto.status === 'running'))) {
+        resultLabel = hasAutoResume ? '自动接续进行中' : '后续尝试进行中';
+        resultTone = 'run';
+        resultNote = '首轮失败为历史终态，当前正在新会话中执行设计';
+      } else if (stageDone) {
+        resultLabel = '设计已完成';
+        resultTone = 'done';
+        resultNote = '首轮失败已保留为历史终态，当前设计阶段已完成';
+      } else if (stagePaused || autoDesignPaused) {
+        resultLabel = hasAutoResume ? '接续已暂停' : '后续尝试已暂停';
+        resultTone = 'fail';
+        resultNote = stageOrAutoReason || '设计最新尝试已暂停，等待人工核查';
+      } else if (stageFail) {
+        resultLabel = '设计' + statusText(designStage.status);
+        resultTone = 'fail';
+        resultNote = stageOrAutoReason || '设计阶段最新尝试未完成';
+      } else {
+        resultLabel = hasAutoResume ? '等待接续结果' : '等待后续结果';
+        resultTone = 'handoff';
+        resultNote = '尚未收到新会话终态回报';
+      }
+    } else if (hasAutoResume) {
+      if (auto && auto.currentStage === 'design' && (auto.status === 'launching' || auto.status === 'running')) {
+        resultLabel = '自动接续启动中';
+        resultTone = 'run';
+        resultNote = '首轮失败为历史终态，Hub 正在启动新会话';
+      } else if (auto && auto.currentStage === 'design' && auto.status === 'paused') {
+        resultLabel = '自动接续已暂停';
+        resultTone = 'fail';
+        resultNote = humanizeAutoReason(auto) || '自动接续未能完成，已暂停等待核查';
+      } else {
+        resultLabel = '等待接续结果';
+        resultTone = 'handoff';
+        resultNote = '已记录自动接续交接，尚无新会话终态';
+      }
+    } else if (auto && auto.currentStage === 'design' && auto.status === 'paused') {
+      resultLabel = '首轮失败 · 已暂停';
+      resultTone = 'fail';
+      resultNote = humanizeAutoReason(auto) || '未触发自动接续，等待人工核查';
+    } else {
+      resultLabel = '首轮' + (designStage ? statusText(designStage.status) : '失败');
+      resultTone = 'fail';
+      resultNote = (designStage && designStage.reason) || '仅存在首轮只读被拒终态，无自动接续';
+    }
+
+    var runProgressText = '';
+    if (sit && sit.stateLabel && (resultTone === 'done' || (d.run && d.run.currentStage && d.run.currentStage !== 'design'))) {
+      runProgressText = '工单当前进度：' + sit.stateLabel + (sit.statusDesc ? '（' + sit.statusDesc + '）' : '');
+    }
+
+    var tokenRows = [
+      {
+        label: firstDeniedByNativeRecheck ? '第 1 次 · 原生补核确认只读被拒' : '第 1 次 · 初次只读被拒（DESIGN_READ_DENIED）',
+        sessionId: firstDenied.sessionId || '',
+        model: firstDenied.model || '',
+        time: firstDenied.time || '',
+        token: tokenRecordInfo(firstDenied, '未上报（非 0）')
+      }
+    ];
+    if (hasAutoResume) {
+      var rToken;
+      if (resumeAttempt && resumeAttempt.terminalEv) {
+        rToken = tokenRecordInfo(resumeAttempt.terminalEv, '未上报（非 0）');
+      } else if (resultTone === 'run' && resumeAttempt === latestAttempt) {
+        rToken = { known: false, shortText: '进行中，尚未回报（非 0）', detailText: '接续进行中，尚未回报（非 0）' };
+      } else {
+        rToken = { known: false, shortText: '未记录（非 0）', detailText: '尚无终态用量记录（非 0）' };
+      }
+      tokenRows.push({
+        label: '第 2 次 · 自动接续（新会话 ' + num(autoResumeCount) + '/1）',
+        sessionId: resumeSessionId,
+        model: (resumeAttempt && resumeAttempt.model) || '',
+        time: (resumeAttempt && resumeAttempt.terminalEv && resumeAttempt.terminalEv.time) ||
+          (resumeAttempt && resumeAttempt.firstTime) || (autoResumeEv && autoResumeEv.time) || '',
+        token: rToken
+      });
+    } else if (extraAttempts.length === 0) {
+      tokenRows.push({
+        label: '自动接续（最多一次）',
+        sessionId: '',
+        model: '',
+        time: '',
+        token: { known: false, notInvoked: true, shortText: '未发起（无调用）', detailText: '未触发自动接续，无二次模型调用' }
+      });
+    }
+    for (var exi = 0; exi < extraAttempts.length; exi += 1) {
+      var exAtt = extraAttempts[exi];
+      var exNo = (hasAutoResume ? 3 : 2) + exi;
+      var exRunning = !exAtt.terminalEv && stageAttemptId && stageAttemptId === exAtt.attemptId && isRunningState(designStage.status);
+      tokenRows.push({
+        label: '第 ' + num(exNo) + ' 次 · 后续设计尝试（非自动接续）',
+        sessionId: (exAtt.terminalEv && exAtt.terminalEv.sessionId) || exAtt.sessionId || '',
+        model: exAtt.model || '',
+        time: (exAtt.terminalEv && exAtt.terminalEv.time) || exAtt.firstTime || '',
+        token: exAtt.terminalEv
+          ? tokenRecordInfo(exAtt.terminalEv, '未上报（非 0）')
+          : { known: false, shortText: exRunning ? '进行中，尚未回报（非 0）' : '未记录（非 0）', detailText: exRunning ? '进行中，尚未回报（非 0）' : '尚无终态用量记录（非 0）' }
+      });
+    }
+
+    return {
+      firstDenied: {
+        attemptId: firstDeniedAttemptId,
+        sessionId: firstDenied.sessionId || '',
+        model: firstDenied.model || '',
+        time: firstDenied.time || '',
+        confirmedByRecheck: firstDeniedByNativeRecheck
+      },
+      hasAutoResume: hasAutoResume,
+      autoResumeCount: autoResumeCount,
+      resume: resumeAttempt ? {
+        attemptId: resumeAttempt.attemptId,
+        sessionId: resumeSessionId,
+        model: resumeAttempt.model || ''
+      } : null,
+      dispatchBadge: dispatchBadge,
+      dispatchSummary: dispatchSummary,
+      steps: [
+        {
+          kicker: '历史首轮 · 已保留',
+          title: firstDeniedByNativeRecheck ? '原生补核确认只读被拒' : '初次只读被拒',
+          status: firstDeniedByNativeRecheck ? '补核确认' : 'DESIGN_READ_DENIED',
+          sub: (firstDeniedByNativeRecheck ? '原终态无原因码 · ' : '') +
+            (firstDenied.sessionId ? '会话 ' + short(firstDenied.sessionId) : '原终态已保留') +
+            (firstDenied.time ? ' · ' + shortTime(firstDenied.time) : ''),
+          tone: 'fail',
+          historical: true
+        },
+        {
+          kicker: '自动接续 · 最多一次',
+          title: resumeStepLabel,
+          status: hasAutoResume ? (num(autoResumeCount) + '/1') : '0/1',
+          sub: resumeStepSub,
+          tone: resumeStepTone,
+          historical: false
+        },
+        {
+          kicker: resultTone === 'run' ? '当前进度' : '最新结果',
+          title: resultLabel,
+          status: resultTone === 'done' ? '已通过' : (resultTone === 'run' ? '进行中' : '需关注'),
+          sub: resultNote,
+          tone: resultTone,
+          historical: false,
+          current: true
+        }
+      ],
+      runProgressText: runProgressText,
+      tokenRows: tokenRows
+    };
+  }
+
+  function renderDesignReadDeniedCard(info) {
+    if (!info) return null;
+    var box = el('div', 'design-resume-card');
+    var head = el('div', 'design-resume-head');
+    head.appendChild(el('strong', 'design-resume-title',
+      info.firstDenied && info.firstDenied.confirmedByRecheck
+        ? '设计阶段：原生补核确认只读被拒 → 自动接续 → 最新结果'
+        : '设计阶段：初次只读被拒 → 自动接续 → 最新结果'));
+    head.appendChild(el('span', 'pill ' + (info.autoResumeCount > 1 ? 'tone-fail' : (info.hasAutoResume ? 'tone-handoff' : 'is-mono')), info.dispatchBadge));
+    box.appendChild(head);
+    box.appendChild(el('p', 'design-resume-sub', info.dispatchSummary));
+
+    var chain = el('div', 'design-resume-chain');
+    for (var i = 0; i < info.steps.length; i += 1) {
+      if (i > 0) chain.appendChild(el('span', 'design-resume-arrow', '→'));
+      var st = info.steps[i];
+      var cls = 'design-resume-step tone-' + st.tone;
+      if (st.historical) cls += ' is-historical';
+      if (st.current) cls += ' is-current';
+      var item = el('div', cls);
+      var top = el('div', 'design-resume-step-top');
+      top.appendChild(el('span', 'design-resume-kicker', st.kicker));
+      top.appendChild(el('span', 'design-resume-code', st.status));
+      item.appendChild(top);
+      item.appendChild(el('div', 'design-resume-step-title', st.title));
+      if (st.sub) item.appendChild(el('div', 'design-resume-step-sub', st.sub));
+      chain.appendChild(item);
+    }
+    box.appendChild(chain);
+
+    if (info.runProgressText) {
+      box.appendChild(el('div', 'design-resume-progress', info.runProgressText));
+    }
+
+    var tokenList = el('div', 'design-resume-tokens');
+    for (var j = 0; j < info.tokenRows.length; j += 1) {
+      var row = info.tokenRows[j];
+      var tr = el('div', 'design-resume-token-row');
+      var metaParts = [];
+      if (row.sessionId) metaParts.push('会话 ' + short(row.sessionId));
+      if (row.model) metaParts.push(row.model);
+      if (row.time) metaParts.push(shortTime(row.time));
+      var left = el('div', 'design-resume-token-label');
+      left.appendChild(el('span', 'design-resume-token-name', row.label));
+      if (metaParts.length) left.appendChild(el('span', 'design-resume-token-meta', metaParts.join(' · ')));
+      tr.appendChild(left);
+      var val = el('div', 'design-resume-token-val' + (row.token.known ? '' : ' is-missing'), row.token.detailText);
+      tr.appendChild(val);
+      tokenList.appendChild(tr);
+    }
+    box.appendChild(tokenList);
+    box.appendChild(el('div', 'design-resume-note', '分次列出各轮真实终态已记录 Token，不重复累计，缺失或未上报均不按 0 计；仅供参考，不代表实际账单。'));
+    return box;
+  }
+
   function normalizeCompare(text) {
     return String(text === null || text === undefined ? '' : text).replace(/\s+/g, ' ').trim();
   }
@@ -1649,6 +2275,7 @@
   function renderSummary(d, aggregate, evList) {
     var body = qs('summary').querySelector('.body');
     var sit = computeSituation(d, aggregate, evList);
+    var designResume = deriveDesignReadDeniedSummary(d, sit);
     var sig = JSON.stringify([
       d.project, d.run, d.brief, d.url, d.eventsTotal, d.waitingOn, d.autonomy,
       d.stages, d.gate, d.review, d.decisions, d.usage && d.usage.agents,
@@ -1656,7 +2283,8 @@
       sit.tone, sit.stateLabel, sit.waiting, sit.hasQuota5h, sit.activeFailNote,
       sit.activeLocal ? [sit.activeLocal.attemptId, sit.activeLocal.agent, sit.activeLocal.stage] : null,
       sit.activeChild ? [sit.activeChild.runId, sit.activeChild.agent, sit.activeChild.stage, sit.activeChild.title, sit.activeChild.count] : null,
-      sit.otherReadyRun && sit.otherReadyRun.run.runId
+      sit.otherReadyRun && sit.otherReadyRun.run.runId,
+      designResume
     ]);
     renderIfChanged('summary', sig, body, function (node) {
       var run = d.run || {};
@@ -1761,13 +2389,18 @@
           var sp = el('span', cls);
           sp.appendChild(el('span', dotClass(st.status)));
           sp.appendChild(el('span', 'st-name', label(STAGE_LABEL, st.stage)));
-          var subParts = [statusText(st.status)];
+          var subParts = [statusText(st.status) + (isDesignReadDenied(st.reasonCode) ? '（只读被拒）' : '')];
           if (st.client) subParts.push(agentName(st.client));
           if (st.model) subParts.push(st.model);
           sp.appendChild(el('span', 'st-sub', subParts.join(' · ')));
           track.appendChild(sp);
         }
         node.appendChild(track);
+      }
+
+      var designResumeCard = renderDesignReadDeniedCard(designResume);
+      if (designResumeCard) {
+        node.appendChild(designResumeCard);
       }
 
       var strip = el('div', 'usage-strip');
@@ -1862,7 +2495,7 @@
     if (ev.exitCode !== null && ev.exitCode !== undefined && Number(ev.exitCode) !== 0) return true;
     if (ev.status && isFailState(ev.status)) return true;
     var code = String(ev.reasonCode || '').toLowerCase();
-    if (isQuota5h(code) || (code && /(fail|err|block|abort|timeout|reject|interrupt|cancel)/.test(code))) return true;
+    if (isQuota5h(code) || isDesignReadDenied(code) || (code && /(fail|err|block|abort|timeout|reject|interrupt|cancel)/.test(code))) return true;
     if (/^阶段(?:未成功|失败|中断|中止|超时)[：:\s]/.test(title)) return true;
     var firstLine = String(ev.body || '').trim().split(/\r?\n/)[0] || '';
     if (/^API Error:/i.test(firstLine)) return true;
@@ -1878,6 +2511,9 @@
     if (ev.exitCode !== null && ev.exitCode !== undefined && Number(ev.exitCode) !== 0) return true;
     if (ev.status && isFailState(ev.status)) return true;
     if (isQuota5h(code)) return false;
+    if (isDesignReadDenied(code)) {
+      return ev.source !== 'codex-dispatch' && ev.source !== 'hub-autonomy' && ev.type !== 'handoff' && ev.type === 'terminal';
+    }
     if (code && /(fail|err|block|abort|timeout|reject|interrupt|cancel)/.test(code)) return true;
     if (ev.ok === true) return false;
     if (ev.exitCode !== null && ev.exitCode !== undefined && Number(ev.exitCode) === 0) return false;
@@ -2063,6 +2699,7 @@
 
   function buildFlowItems(evList, d, aggregate) {
     var curRunId = (d && d.run && d.run.runId) || '';
+    var designResume = deriveDesignReadDeniedSummary(d, null);
     var multiRun = hasAggregate(aggregate);
     var runInfo = Object.create(null);
     if (multiRun) {
@@ -2362,8 +2999,11 @@
           }
         }
 
-        var dTone = 'handoff';
-        var dBadge = dev.type === 'handoff' ? '交接' : (dev.source === 'hub-autonomy' ? 'Hub 调度' : '调度说明');
+        var dAutoResume = isHubDesignAutoResumeEvent(dev);
+        var dSameRun = !it.runId || it.runId === curRunId;
+        var dAutoResumeCount = (dAutoResume && dSameRun && designResume && designResume.autoResumeCount) ? designResume.autoResumeCount : 1;
+        var dTone = (dAutoResume && dAutoResumeCount > 1) ? 'fail' : 'handoff';
+        var dBadge = dev.type === 'handoff' ? '交接' : (dAutoResume ? ('自动接续 ' + num(dAutoResumeCount) + '/1') : (dev.source === 'hub-autonomy' ? 'Hub 调度' : '调度说明'));
         if (dQuota) {
           dTone = 'quota';
           dBadge = '限额切换';
@@ -2462,7 +3102,7 @@
         if (e.type === 'step' && (/error_message/i.test(String(e.title || '')) || isEventFailLike(e))) stepErrEv = e;
       }
 
-      var stMeta = (it.runId === curRunId && it.attemptId) ? stageByAttempt[it.attemptId] : null;
+      var stMeta = ((!it.runId || it.runId === curRunId) && it.attemptId) ? (stageByAttempt[it.attemptId] || stageByAttempt[String(it.attemptId).trim()]) : null;
       if (stMeta) {
         if (!model && stMeta.model) model = stMeta.model;
         if (!agent && stMeta.client) agent = stMeta.client;
@@ -2594,12 +3234,34 @@
           }
         }
       } else if (termEv) {
-        var termFail = isEventFailLike(termEv) ||
+        var sameRun = !it.runId || it.runId === curRunId;
+        var itemAttemptId = String(it.attemptId || '').trim();
+        var isRecheckFirstDenied = !!(sameRun && designResume &&
+          designResume.firstDenied && designResume.firstDenied.confirmedByRecheck &&
+          itemAttemptId && itemAttemptId === designResume.firstDenied.attemptId &&
+          !isDesignReadDenied(termEv.reasonCode));
+        var stDesignActive = !!(stMeta && stMeta.stage === 'design' && !isDoneState(stMeta.status));
+        var stDesignDenied = !!(stDesignActive && isDesignReadDenied(stMeta.reasonCode));
+        var stDesignPaused = !!(stDesignActive && String(stMeta.status || '').toLowerCase() === 'paused');
+        var termFail = isRecheckFirstDenied || stDesignDenied || stDesignPaused || isEventFailLike(termEv) ||
           (stMeta && (isFailState(stMeta.status) || (stMeta.exitCode !== null && stMeta.exitCode !== undefined && stMeta.exitCode !== 0)));
         if (termFail) {
           tone = 'fail';
           var fTxt = String(termEv.title || '') + ' ' + String(stMeta ? stMeta.status : '');
-          if (/中断|interrupted/i.test(fTxt)) badge = '已中断';
+          if (isRecheckFirstDenied) {
+            badge = '原生补核确认只读被拒';
+          } else if (stDesignPaused && !isDesignReadDenied(termEv.reasonCode) && !stDesignDenied) {
+            badge = (sameRun && designResume && designResume.resume && itemAttemptId === designResume.resume.attemptId)
+              ? '接续已暂停' : '设计已暂停';
+          } else if (isDesignReadDenied(termEv.reasonCode) || stDesignDenied) {
+            if (sameRun && designResume && itemAttemptId === designResume.firstDenied.attemptId) {
+              badge = '初次只读被拒（DESIGN_READ_DENIED）';
+            } else if (sameRun && designResume && designResume.resume && itemAttemptId === designResume.resume.attemptId) {
+              badge = '接续仍只读被拒（DESIGN_READ_DENIED）';
+            } else {
+              badge = '只读被拒（DESIGN_READ_DENIED）';
+            }
+          } else if (/中断|interrupted/i.test(fTxt)) badge = '已中断';
           else if (/超时|timeout/i.test(fTxt)) badge = '已超时';
           else if (hasNegativeSuccess(fTxt)) badge = '未成功';
           else badge = '执行失败';
@@ -2676,6 +3338,11 @@
         internal.push(ie);
       }
 
+      var tagSameRun = !it.runId || it.runId === curRunId;
+      var tagAttemptId = String(it.attemptId || '').trim();
+      var extraTag = (tagSameRun && designResume && designResume.hasAutoResume &&
+        designResume.resume && tagAttemptId && tagAttemptId === designResume.resume.attemptId)
+        ? ('自动接续 ' + num(designResume.autoResumeCount || 1) + '/1') : '';
       stepNo += 1;
       cards.push({
         kind: 'step',
@@ -2687,6 +3354,7 @@
         runTitle: (multiRun && it.runId && it.runId !== curRunId) ? it.runTitle : '',
         tone: tone,
         badge: badge,
+        extraTag: extraTag,
         actor: actor,
         agentKey: agentKeyOf(agent),
         avatar: agentBadge(agent),
@@ -2954,6 +3622,7 @@
     if (card.stepNo > 0) head.appendChild(el('span', 'step-no', '#' + card.stepNo));
     head.appendChild(el('span', 'flow-actor', card.actor));
     head.appendChild(el('span', 'pill tone-' + card.tone, card.badge));
+    if (card.extraTag) head.appendChild(el('span', 'pill tone-handoff', card.extraTag));
     if (card.stage) head.appendChild(el('span', 'pill', label(STAGE_LABEL, card.stage)));
     if (card.startTime) head.appendChild(el('span', 'flow-time', shortTime(card.startTime)));
     box.appendChild(head);
@@ -3093,7 +3762,7 @@
     for (var i = 0; i < ordered.length; i += 1) {
       var c = ordered[i];
       sigParts.push([
-        c.id, c.stepNo || 0, c.actor || '', c.tone, c.badge, c.model || '',
+        c.id, c.stepNo || 0, c.actor || '', c.tone, c.badge, c.extraTag || '', c.model || '',
         c.tokenShort || '', c.failureReason || '',
         c.task ? c.task.length : 0,
         c.receipts ? c.receipts.length : 0,
@@ -3309,7 +3978,8 @@
     }
     var body = qs('stages').querySelector('.body');
     var unknownNote = unknownUsageNote(d);
-    var sig = JSON.stringify([d.stages, d.usage, d.eventsTotal, codexSourceText(d), unknownNote]);
+    var designResume = deriveDesignReadDeniedSummary(d, null);
+    var sig = JSON.stringify([d.stages, d.usage, d.eventsTotal, codexSourceText(d), unknownNote, designResume]);
     renderIfChanged('stages', sig, body, function (node) {
       var usage = d.usage;
       if (usage) {
@@ -3342,9 +4012,12 @@
       }
       node.appendChild(el('h3', null, '阶段进展'));
       node.appendChild(table(['阶段', '状态', '参与方', '模型', '来源', '退出码', '阶段累计（含此前尝试）'], d.stages.map(function (s) {
+        var reasonSuffix = isQuota5h(s.reasonCode)
+          ? '（5h 限额）'
+          : (isDesignReadDenied(s.reasonCode) ? '（只读被拒 DESIGN_READ_DENIED）' : '');
         return [
           label(STAGE_LABEL, s.stage),
-          statusText(s.status) + (isQuota5h(s.reasonCode) ? '（5h 限额）' : ''),
+          statusText(s.status) + reasonSuffix,
           s.client ? agentName(s.client) : '-',
           s.model || '-',
           s.source === 'import' ? '导入' : s.source === 'live' ? '实时' : '-',
@@ -3352,6 +4025,13 @@
           tokensText(s.tokens, s.client)
         ];
       })));
+      if (designResume) {
+        node.appendChild(el('p', 'warn',
+          '设计阶段说明：阶段累计已包含' +
+          (designResume.firstDenied && designResume.firstDenied.confirmedByRecheck ? '首轮原生补核确认只读被拒' : '首轮只读被拒（DESIGN_READ_DENIED）') +
+          (designResume.hasAutoResume ? '与自动接续（1/1）' : '') +
+          '各次已知终态，与工单总计一致、不重复累加；分次明细见上方概览区。'));
+      }
       var notes = d.stages.filter(function (s) { return s.reason; });
       for (var n = 0; n < notes.length; n += 1) {
         node.appendChild(el('p', 'warn', label(STAGE_LABEL, notes[n].stage) + '：' + notes[n].reason));
@@ -3514,6 +4194,8 @@
     if (ev.stage) head.appendChild(el('span', 'chip', label(STAGE_LABEL, ev.stage)));
     if (isQuotaFailEvent(ev)) head.appendChild(el('span', 'pill tone-quota', '遇到五小时限额'));
     else if (isQuotaSwitchEvent(ev)) head.appendChild(el('span', 'pill tone-quota', '限额切换'));
+    else if (isHubDesignAutoResumeEvent(ev)) head.appendChild(el('span', 'pill tone-handoff', '自动接续（1/1）'));
+    else if (ev.type === 'terminal' && isDesignReadDenied(ev.reasonCode)) head.appendChild(el('span', 'pill tone-fail', '只读被拒（DESIGN_READ_DENIED）'));
     else if (isEventFailLike(ev)) head.appendChild(el('span', 'pill tone-fail', '未成功'));
     if (ev._runId) {
       var runTitle = ev._runTitle || '未命名任务';

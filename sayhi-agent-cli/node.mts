@@ -9,7 +9,14 @@ export type FsApi = {
   unlinkSync(p: string): void;
   realpathSync(p: string): string;
   readlinkSync(p: string): string;
-  lstatSync(p: string): { isSymbolicLink(): boolean; isDirectory(): boolean; isFile(): boolean; size: number };
+  lstatSync(p: string): {
+    isSymbolicLink(): boolean;
+    isDirectory(): boolean;
+    isFile(): boolean;
+    size: number;
+    mode: number;
+    uid: number;
+  };
   statSync(p: string): { isDirectory(): boolean; isFile(): boolean; size: number };
   chmodSync(p: string, mode: number): void;
   openSync(p: string, flags: string, mode?: number): number;
@@ -65,8 +72,27 @@ export type Proc = {
   stdout: { write(data: string): boolean };
   stderr: { write(data: string): boolean };
   cwd(): string;
+  getuid?: () => number;
   kill(pid: number, signal?: number | string): boolean;
   exit(code: number): never;
+};
+
+export type SqliteStatement = {
+  all(...params: unknown[]): Record<string, unknown>[];
+};
+
+export type SqliteDatabase = {
+  prepare(sql: string): SqliteStatement;
+  close(): void;
+};
+
+export type SqliteDatabaseCtor = new (
+  location: string,
+  options?: { readOnly?: boolean; open?: boolean },
+) => SqliteDatabase;
+
+export type SqliteApi = {
+  DatabaseSync: SqliteDatabaseCtor;
 };
 
 const load = async (spec: string): Promise<unknown> => import(spec);
@@ -77,6 +103,21 @@ export const crypto: CryptoApi = (await load('node:crypto')) as CryptoApi;
 export const os: OsApi = (await load('node:os')) as OsApi;
 export const spawn: SpawnApi['spawn'] = ((await load('node:child_process')) as SpawnApi).spawn;
 export const proc: Proc = (globalThis as unknown as { process: Proc }).process;
+
+let sqlitePromise: Promise<SqliteApi | undefined> | undefined;
+
+// 按需惰性加载内置 node:sqlite：不影响 Claude/Opus/Hook 等无关路径。
+export async function loadSqlite(): Promise<SqliteApi | undefined> {
+  if (!sqlitePromise) {
+    sqlitePromise = load('node:sqlite')
+      .then((mod) => {
+        const api = mod as Partial<SqliteApi> | undefined;
+        return api && typeof api.DatabaseSync === 'function' ? (api as SqliteApi) : undefined;
+      })
+      .catch(() => undefined);
+  }
+  return sqlitePromise;
+}
 
 export function out(text: string): void {
   proc.stdout.write(text + '\n');
@@ -89,6 +130,9 @@ export function errOut(text: string): void {
 const globals = globalThis as unknown as {
   setTimeout(fn: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
+  TextDecoder?: new (label: string, options?: { fatal?: boolean; ignoreBOM?: boolean }) => {
+    decode(input: Uint8Array): string;
+  };
   Buffer: {
     byteLength(text: string, enc: string): number;
     from(chunk: Uint8Array): { toString(enc: string): string };
@@ -110,4 +154,14 @@ export function utf8Bytes(text: string): number {
 
 export function decodeChunk(chunk: string | Uint8Array): string {
   return typeof chunk === 'string' ? chunk : globals.Buffer.from(chunk).toString('utf8');
+}
+
+// 严格 UTF-8 解码：非法字节序列直接失败，不忽略错误字节，也不静默剥离 BOM。
+export function decodeUtf8Strict(bytes: Uint8Array): string | undefined {
+  if (typeof globals.TextDecoder !== 'function') return undefined;
+  try {
+    return new globals.TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return undefined;
+  }
 }

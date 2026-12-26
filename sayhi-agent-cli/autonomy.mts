@@ -34,6 +34,24 @@ export type AutonomyStateSummary = {
   reasonCode: string;
 };
 
+export type AutonomyStateDetail = AutonomyStateSummary & {
+  currentStage: string;
+  route: string;
+  waitingOn: string;
+  confirmRetry: boolean;
+  retryStage: string;
+  lastConsumedPauseId: string;
+  launchInFlight: boolean;
+  lastRequestCreatedAt: string;
+  designReadDeniedRetries: number;
+  designReadDeniedAttemptId: string;
+  designReadDeniedTools: string;
+  designReadDeniedRecheckStatus: string;
+  designReadDeniedRecheckAttemptId: string;
+  designReadDeniedRecheckTargetAttemptId: string;
+  designReadDeniedSessionId: string;
+};
+
 export type WorktreeRecord = {
   version: number;
   projectId: string;
@@ -255,18 +273,137 @@ export function autonomyStateFile(projectId: string, runId: string): string {
 }
 
 export function loadAutonomyState(projectId: string, runId: string): AutonomyStateSummary | undefined {
+  const detail = loadAutonomyStateDetail(projectId, runId);
+  if (!detail) return undefined;
+  return {
+    status: detail.status,
+    pauseId: detail.pauseId,
+    pausedAt: detail.pausedAt,
+    launchAction: detail.launchAction,
+    reasonCode: detail.reasonCode,
+  };
+}
+
+export function loadAutonomyStateDetail(projectId: string, runId: string): AutonomyStateDetail | undefined {
   const text = readText(autonomyStateFile(projectId, runId), 131072);
   if (!text) return undefined;
   try {
-    const v = JSON.parse(text) as Record<string, unknown>;
+    const parsed: unknown = JSON.parse(text);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const v = parsed as Record<string, unknown>;
     if (v.projectId !== projectId || v.runId !== runId) return undefined;
-    const launch = v.launch && typeof v.launch === 'object' ? (v.launch as Record<string, unknown>) : {};
+    if (v.launch !== undefined && v.launch !== null && (typeof v.launch !== 'object' || Array.isArray(v.launch))) {
+      return undefined;
+    }
+    const launch = v.launch ? (v.launch as Record<string, unknown>) : {};
+    if (launch.action !== undefined && launch.action !== null && typeof launch.action !== 'string') return undefined;
+    if (
+      launch.pid !== undefined &&
+      launch.pid !== null &&
+      (typeof launch.pid !== 'number' || !Number.isSafeInteger(launch.pid) || launch.pid < 0)
+    ) {
+      return undefined;
+    }
+    if (v.confirmRetry !== undefined && v.confirmRetry !== null && typeof v.confirmRetry !== 'boolean') {
+      return undefined;
+    }
+    if (v.retryStage !== undefined && v.retryStage !== null && typeof v.retryStage !== 'string') return undefined;
+    if (
+      v.designReadDeniedAttemptId !== undefined &&
+      v.designReadDeniedAttemptId !== null &&
+      typeof v.designReadDeniedAttemptId !== 'string'
+    ) {
+      return undefined;
+    }
+    if (
+      v.designReadDeniedSessionId !== undefined &&
+      v.designReadDeniedSessionId !== null &&
+      typeof v.designReadDeniedSessionId !== 'string'
+    ) {
+      return undefined;
+    }
+    if (
+      v.designReadDeniedTools !== undefined &&
+      v.designReadDeniedTools !== null &&
+      typeof v.designReadDeniedTools !== 'string'
+    ) {
+      return undefined;
+    }
+    if (
+      v.designReadDeniedRecheckTargetAttemptId !== undefined &&
+      v.designReadDeniedRecheckTargetAttemptId !== null &&
+      typeof v.designReadDeniedRecheckTargetAttemptId !== 'string'
+    ) {
+      return undefined;
+    }
+    if (
+      v.designReadDeniedRecheck !== undefined &&
+      v.designReadDeniedRecheck !== null &&
+      (typeof v.designReadDeniedRecheck !== 'object' || Array.isArray(v.designReadDeniedRecheck))
+    ) {
+      return undefined;
+    }
+    const recheck = v.designReadDeniedRecheck ? (v.designReadDeniedRecheck as Record<string, unknown>) : undefined;
+    const hasRecheck = Boolean(recheck && Object.keys(recheck).length > 0);
+    const designReadDeniedRecheckStatus = hasRecheck
+      ? typeof recheck?.status === 'string' && recheck.status !== ''
+        ? recheck.status
+        : 'invalid'
+      : '';
+    const designReadDeniedRecheckAttemptId =
+      hasRecheck && typeof recheck?.attemptId === 'string' ? recheck.attemptId : '';
+    const retriesRaw = v.designReadDeniedRetries;
+    let designReadDeniedRetries = 0;
+    if (retriesRaw !== undefined) {
+      if (typeof retriesRaw !== 'number' || !Number.isSafeInteger(retriesRaw) || retriesRaw < 0) return undefined;
+      designReadDeniedRetries = retriesRaw;
+    }
+    const launchAction = typeof launch.action === 'string' ? launch.action : '';
+    const launchPid = typeof launch.pid === 'number' && Number.isSafeInteger(launch.pid) ? launch.pid : 0;
+    const launchInFlight = launchAction !== '' || (launchPid > 0 && launch.exited !== true);
     return {
       status: typeof v.status === 'string' ? v.status : '',
       pauseId: typeof v.pauseId === 'string' ? v.pauseId : '',
       pausedAt: typeof v.pausedAt === 'string' ? v.pausedAt : '',
-      launchAction: typeof launch.action === 'string' ? launch.action : '',
+      launchAction,
       reasonCode: typeof v.reasonCode === 'string' ? v.reasonCode : '',
+      currentStage: typeof v.currentStage === 'string' ? v.currentStage : '',
+      route: typeof v.route === 'string' ? v.route : '',
+      waitingOn: typeof v.waitingOn === 'string' ? v.waitingOn : '',
+      confirmRetry: v.confirmRetry === true,
+      retryStage: typeof v.retryStage === 'string' ? v.retryStage : '',
+      lastConsumedPauseId: typeof v.lastConsumedPauseId === 'string' ? v.lastConsumedPauseId : '',
+      launchInFlight,
+      lastRequestCreatedAt: typeof v.lastRequestCreatedAt === 'string' ? v.lastRequestCreatedAt : '',
+      designReadDeniedRetries,
+      designReadDeniedAttemptId: typeof v.designReadDeniedAttemptId === 'string' ? v.designReadDeniedAttemptId : '',
+      designReadDeniedTools: typeof v.designReadDeniedTools === 'string' ? v.designReadDeniedTools : '',
+      designReadDeniedRecheckStatus,
+      designReadDeniedRecheckAttemptId,
+      designReadDeniedRecheckTargetAttemptId:
+        typeof v.designReadDeniedRecheckTargetAttemptId === 'string' ? v.designReadDeniedRecheckTargetAttemptId : '',
+      designReadDeniedSessionId: typeof v.designReadDeniedSessionId === 'string' ? v.designReadDeniedSessionId : '',
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export function loadAutonomyRequest(projectId: string, runId: string): AutonomyRequest | undefined {
+  const text = readText(autonomyRequestFile(projectId, runId), 16384);
+  if (!text) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const v = parsed as Record<string, unknown>;
+    if (v.projectId !== projectId || v.runId !== runId || typeof v.createdAt !== 'string') return undefined;
+    return {
+      version: typeof v.version === 'number' ? v.version : VERSION,
+      projectId,
+      runId,
+      confirmRetry: v.confirmRetry === true,
+      ...(typeof v.pauseId === 'string' && v.pauseId ? { pauseId: v.pauseId } : {}),
+      createdAt: v.createdAt,
     };
   } catch {
     return undefined;

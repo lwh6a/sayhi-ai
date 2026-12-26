@@ -2,6 +2,12 @@
 // 固定 argv、禁止 shell、任务简报经 stdin 传入；不落盘原始参数、环境与模型原始流。
 import { clearTimer, path, proc, setTimer, spawn, type Child } from './node.mts';
 import { digest, knownTokens, scrub, unknownTokens, UUID_RE, type DenialEvidence, type Tokens } from './store.mts';
+import {
+  isStrictLowerUuid,
+  matchAgyReadFilePreExecDeny,
+  verifyAgyNativeDesignReadDenial,
+  verifyAgyReadFileDeniedPath,
+} from './agy-design-denial-evidence.mts';
 
 export type ClientName = 'claude' | 'mcode' | 'agy';
 export const CLIENT_NAMES: readonly string[] = ['claude', 'mcode', 'agy'];
@@ -43,8 +49,13 @@ export type Launch = {
   strictReview?: boolean;
   /** Hub 固定状态机使用：设计只读，开发允许在隔离 cwd 内编辑。 */
   autonomous?: boolean;
+  /** 仅自主设计二次纯文本续跑传入：二次尝试绝不再触发 DESIGN_READ_DENIED。 */
+  designPlainRetry?: boolean;
   timeoutMs: number;
   cwd: string;
+  /** 可选：登记的项目根及其迁移入口，用于校验只读拒权目标是否属于当前项目公开文件。 */
+  projectRoot?: string;
+  projectRootAlias?: string;
 };
 
 type Json = Record<string, unknown>;
@@ -143,6 +154,51 @@ const READ_ONLY_TOOL_NAMES = new Set([
   'read_directory',
 ]);
 const TOOL_ID_RE = /^([A-Za-z][A-Za-z0-9_-]*)(?:\([\s\S]*\))?$/;
+const AGY_DESIGN_DENY_READ_FILE_ACTIVE = (() => {
+  try {
+    const parsed: unknown = JSON.parse(REVIEW_SETTINGS);
+    const perms = obj(obj(parsed).permissions);
+    return perms.toolPermission === 'strict' && arr(perms.deny).includes('read_file(*)');
+  } catch {
+    return false;
+  }
+})();
+const AGY_STEP_ERROR_DIRECT_KEYS: readonly string[] = [
+  'error_details',
+  'errorDetails',
+  'error_message',
+  'errorMessage',
+  'error',
+];
+const AGY_STEP_ERROR_NESTED_TEXT_KEYS: readonly string[] = [
+  'error_details',
+  'errorDetails',
+  'error_message',
+  'errorMessage',
+  'details',
+  'detail',
+  'message',
+  'error',
+];
+const AGY_STEP_ERROR_NESTED_OBJ_KEYS: readonly string[] = [
+  'error_details',
+  'errorDetails',
+  'error_message',
+  'errorMessage',
+  'details',
+  'error',
+];
+const AGY_TARGET_PATH_KEYS: readonly string[] = [
+  'file_path',
+  'filePath',
+  'path',
+  'Path',
+  'target_file',
+  'targetFile',
+  'notebook_path',
+  'absolute_path',
+  'AbsolutePath',
+];
 const AGY_DENIED_STATUSES = new Set(['denied', 'permission_denied', 'cortex_step_status_denied']);
 const AGY_PRE_EXEC_STATUSES = new Set([
   '',
@@ -154,22 +210,252 @@ const AGY_PRE_EXEC_STATUSES = new Set([
   'cortex_step_status_pending',
   'cortex_step_status_waiting',
 ]);
-const AGY_EXECUTED_STATUSES = new Set([
+const AGY_ACTIVE_STATUSES = new Set(['active', 'cortex_step_status_active']);
+const AGY_ERROR_STATUSES = new Set(['error', 'cortex_step_status_error']);
+const AGY_SUCCESS_STATUSES = new Set([
   'done',
   'completed',
   'success',
   'succeeded',
   'ok',
   'executed',
-  'failed',
-  'error',
   'cortex_step_status_done',
   'cortex_step_status_completed',
-  'cortex_step_status_error',
 ]);
+const AGY_EXECUTED_STATUSES = new Set([
+  ...AGY_SUCCESS_STATUSES,
+  'failed',
+  ...AGY_ERROR_STATUSES,
+]);
+const AGY_PASSIVE_NON_TOOL_STEP_TYPES = new Set([
+  'user',
+  'user_input',
+  'planner_response',
+  'thought',
+  'thinking',
+  'reasoning',
+  'assistant',
+  'assistant_message',
+  'message',
+  'response',
+  'text',
+  'output',
+  'checkpoint',
+  'ephemeral_message',
+  'conversation_history',
+  'knowledge_artifacts',
+]);
+
+type AgyStepPhase = 'empty' | 'pre_exec' | 'active' | 'error' | 'denied' | 'success' | 'other';
+
+function isAgyAutonomousFirstDesignWithDenyReadFile(l: Launch): boolean {
+  return (
+    l.client === 'agy' &&
+    l.autonomous === true &&
+    l.stage === 'design' &&
+    l.designPlainRetry !== true &&
+    AGY_DESIGN_DENY_READ_FILE_ACTIVE
+  );
+}
 
 function isAgyDeniedStatus(status: string): boolean {
   return AGY_DENIED_STATUSES.has(status.trim().toLowerCase());
+}
+
+function classifyAgyStepPhase(lowState: string): AgyStepPhase {
+  if (!lowState) return 'empty';
+  if (isAgyDeniedStatus(lowState)) return 'denied';
+  if (AGY_PRE_EXEC_STATUSES.has(lowState)) return 'pre_exec';
+  if (AGY_ACTIVE_STATUSES.has(lowState)) return 'active';
+  if (AGY_ERROR_STATUSES.has(lowState)) return 'error';
+  if (AGY_SUCCESS_STATUSES.has(lowState)) return 'success';
+  return 'other';
+}
+
+function canonicalAgyStateToken(lowState: string): string {
+  return lowState.replace(/^cortex_step_status_/, '');
+}
+
+function extractAgyStepState(sources: Json[]): { lowState: string; phase: AgyStepPhase; conflict: boolean } {
+  let chosen = '';
+  let chosenCanon = '';
+  let conflict = false;
+  for (const src of sources) {
+    for (const key of ['status', 'state']) {
+      const val = src[key];
+      if (val === undefined || val === null) continue;
+      if (typeof val !== 'string') {
+        conflict = true;
+        continue;
+      }
+      const low = val.trim().toLowerCase();
+      if (!low) continue;
+      const canon = canonicalAgyStateToken(low);
+      if (!chosen) {
+        chosen = low;
+        chosenCanon = canon;
+      } else if (chosenCanon !== canon) {
+        conflict = true;
+      }
+    }
+  }
+  return { lowState: chosen, phase: classifyAgyStepPhase(chosen), conflict };
+}
+
+function extractAgyStepKey(
+  stepSources: Json[],
+  topEvent?: Json,
+): { key: string; kind: 'id' | 'index' | 'anon'; stepIndex: number | undefined; conflict: boolean } {
+  let strId = '';
+  let strConflict = false;
+  const collectStrId = (val: unknown): void => {
+    if (val === undefined || val === null) return;
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (!trimmed) return;
+      if (!strId) strId = trimmed;
+      else if (strId !== trimmed) strConflict = true;
+    } else {
+      strConflict = true;
+    }
+  };
+
+  let foundIdx: number | undefined;
+  let idxConflict = false;
+  const collectIdx = (val: unknown): void => {
+    if (val === undefined || val === null) return;
+    const n = nonNegInt(val);
+    if (n === undefined) {
+      idxConflict = true;
+      return;
+    }
+    if (foundIdx === undefined) foundIdx = n;
+    else if (foundIdx !== n) idxConflict = true;
+  };
+
+  for (const src of stepSources) {
+    collectStrId(src.step_id);
+    collectStrId(src.id);
+    collectIdx(src.step_index);
+    collectIdx(src.index);
+  }
+  if (topEvent) {
+    collectStrId(topEvent.step_id);
+    collectIdx(topEvent.step_index);
+  }
+
+  const explicitConflict = strConflict || idxConflict;
+  if (strId) return { key: `id:${strId}`, kind: 'id', stepIndex: foundIdx, conflict: explicitConflict };
+  if (foundIdx !== undefined) {
+    return { key: `idx:${String(foundIdx)}`, kind: 'index', stepIndex: foundIdx, conflict: explicitConflict };
+  }
+  if (explicitConflict) return { key: '', kind: 'anon', stepIndex: undefined, conflict: true };
+
+  if (stepSources.length === 0 && topEvent) {
+    collectIdx(topEvent.index);
+    if (foundIdx !== undefined) {
+      return { key: `idx:${String(foundIdx)}`, kind: 'index', stepIndex: foundIdx, conflict: idxConflict };
+    }
+    if (idxConflict) return { key: '', kind: 'anon', stepIndex: undefined, conflict: true };
+    const topId = typeof topEvent.id === 'string' ? topEvent.id.trim() : '';
+    if (topId) return { key: `id:${topId}`, kind: 'id', stepIndex: undefined, conflict: false };
+    return { key: '', kind: 'anon', stepIndex: undefined, conflict: false };
+  }
+
+  return { key: '', kind: 'anon', stepIndex: undefined, conflict: false };
+}
+
+function pathsEquivalent(a: string, b: string, cwd: string): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return path.resolve(cwd, a) === path.resolve(cwd, b);
+}
+
+function extractAgyStepTargetPath(sources: Json[], cwd: string): { targetPath: string; conflict: boolean } {
+  const containers: Json[] = [];
+  const pushObj = (v: unknown): void => {
+    if (v && typeof v === 'object' && !Array.isArray(v)) containers.push(v as Json);
+  };
+  for (const src of sources) {
+    containers.push(src);
+    pushObj(src.parameters);
+    pushObj(src.input);
+    pushObj(src.args);
+    pushObj(src.arguments);
+    for (const infoKey of ['tool_info', 'toolInfo']) {
+      const info = src[infoKey];
+      if (info && typeof info === 'object' && !Array.isArray(info)) {
+        const infoObj = info as Json;
+        containers.push(infoObj);
+        pushObj(infoObj.parameters);
+        pushObj(infoObj.input);
+        pushObj(infoObj.args);
+        pushObj(infoObj.arguments);
+      }
+    }
+  }
+  let found = '';
+  for (const c of containers) {
+    for (const k of AGY_TARGET_PATH_KEYS) {
+      const v = c[k];
+      if (typeof v !== 'string') continue;
+      const trimmed = v.trim();
+      if (!trimmed) continue;
+      if (!found) found = trimmed;
+      else if (!pathsEquivalent(found, trimmed, cwd)) return { targetPath: '', conflict: true };
+    }
+  }
+  return { targetPath: found, conflict: false };
+}
+
+// 仅在工具步骤 ERROR 事件的白名单原生错误字段内提取执行前 read_file 权限规则阻断证据；
+// 绝不读取模型正文、回复、思考、result 文本、tool output/args 或任意非错误字段。
+function extractAgyReadFilePreExecDeny(sources: Json[]): { matchedPath: string; conflict: boolean } {
+  const errorContainers: Json[] = [];
+  for (const src of sources) {
+    errorContainers.push(src);
+    for (const infoKey of ['tool_info', 'toolInfo']) {
+      const info = src[infoKey];
+      if (info && typeof info === 'object' && !Array.isArray(info)) {
+        errorContainers.push(info as Json);
+      }
+    }
+  }
+  const candidates: string[] = [];
+  const seen = new Set<Json>();
+  const collectFromErrorObj = (node: Json, depth: number): void => {
+    if (seen.has(node) || depth > 2) return;
+    seen.add(node);
+    for (const k of AGY_STEP_ERROR_NESTED_TEXT_KEYS) {
+      const v = node[k];
+      if (typeof v === 'string' && v.trim()) candidates.push(v);
+    }
+    if (depth >= 2) return;
+    for (const k of AGY_STEP_ERROR_NESTED_OBJ_KEYS) {
+      const child = node[k];
+      if (child && typeof child === 'object' && !Array.isArray(child)) {
+        collectFromErrorObj(child as Json, depth + 1);
+      }
+    }
+  };
+  for (const container of errorContainers) {
+    for (const key of AGY_STEP_ERROR_DIRECT_KEYS) {
+      const val = container[key];
+      if (typeof val === 'string' && val.trim()) {
+        candidates.push(val);
+      } else if (val && typeof val === 'object' && !Array.isArray(val)) {
+        collectFromErrorObj(val as Json, 1);
+      }
+    }
+  }
+  let matchedPath = '';
+  for (const text of candidates) {
+    const p = matchAgyReadFilePreExecDeny(text.trim());
+    if (!p) continue;
+    if (!matchedPath) matchedPath = p;
+    else if (matchedPath !== p) return { matchedPath: '', conflict: true };
+  }
+  return { matchedPath, conflict: false };
 }
 
 function normalizeToolId(raw: string): string {
@@ -195,28 +481,38 @@ function extractToolIdFromValue(val: unknown): string {
   return found;
 }
 
-function extractAgyStepToolName(step: Json, top: Json, stepType: string): { name: string; conflict: boolean } {
+function extractAgyStepToolName(sources: Json[], stepType: string): { name: string; conflict: boolean } {
   let found = '';
-  for (const src of [step, top]) {
-    for (const key of ['tool_name', 'toolName', 'tool', 'tool_call']) {
+  for (const src of sources) {
+    for (const key of ['tool_name', 'toolName', 'tool', 'tool_call', 'tool_info', 'toolInfo']) {
       const val = src[key];
       if (val === undefined || val === null) continue;
       if (typeof val === 'string') {
-        if (!val.trim()) continue;
-        const parsed = normalizeToolId(val);
+        const trimmed = val.trim();
+        if (!trimmed) {
+          if (key === 'tool_name' || key === 'toolName') return { name: '', conflict: true };
+          continue;
+        }
+        const parsed = normalizeToolId(trimmed);
         if (!parsed) return { name: '', conflict: true };
         if (found && found !== parsed) return { name: '', conflict: true };
         found = parsed;
       } else if (typeof val === 'object' && !Array.isArray(val)) {
         const nested = val as Json;
-        const hasNameField = ['tool_name', 'toolName', 'name'].some(
-          (nk) => typeof nested[nk] === 'string' && (nested[nk] as string).trim() !== '',
-        );
-        if (!hasNameField) continue;
+        const nameKeys = ['tool_name', 'toolName', 'name'];
+        const hasAnyNameProp = nameKeys.some((nk) => nested[nk] !== undefined && nested[nk] !== null);
+        if (!hasAnyNameProp) continue;
+        for (const nk of nameKeys) {
+          const nv = nested[nk];
+          if (nv === undefined || nv === null) continue;
+          if (typeof nv !== 'string' || !nv.trim()) return { name: '', conflict: true };
+        }
         const parsed = extractToolIdFromValue(nested);
         if (!parsed) return { name: '', conflict: true };
         if (found && found !== parsed) return { name: '', conflict: true };
         found = parsed;
+      } else {
+        return { name: '', conflict: true };
       }
     }
   }
@@ -497,12 +793,31 @@ function explicitProviderFiveHourQuota(o: Json): boolean {
 }
 
 type AgyToolStep = {
+  idKind: 'id' | 'index' | 'anon';
+  stepIndex: number | undefined;
+  idConflict: boolean;
   toolName: string;
   toolConflict: boolean;
+  statusConflict: boolean;
+  targetPath: string;
+  targetPathConflict: boolean;
   executed: boolean;
   enteredRunning: boolean;
   denied: boolean;
+  sawActive: boolean;
+  activeHadReadFile: boolean;
+  activeMissingReadFile: boolean;
+  sawError: boolean;
+  errorHadReadFile: boolean;
+  sawSuccess: boolean;
+  sawOtherRunning: boolean;
+  afterTerminalTransition: boolean;
+  preExecReadFileDenyPath: string;
+  preExecDenyConflict: boolean;
   finalStatus: string;
+  finalPhase: AgyStepPhase;
+  eventCount: number;
+  lastStepSeq: number;
 };
 
 type State = {
@@ -539,6 +854,8 @@ type State = {
   stepDenied: number;
   deniedActionsOk: boolean;
   deniedActions: number;
+  agyStepSeq: number;
+  agyUnexpectedStep: boolean;
   agyToolSteps: Map<string, AgyToolStep>;
   agyAnonToolSeq: number;
   agyUnknownDeniedSteps: number;
@@ -582,6 +899,8 @@ function newState(): State {
     stepDenied: 0,
     deniedActionsOk: false,
     deniedActions: 0,
+    agyStepSeq: 0,
+    agyUnexpectedStep: false,
     agyToolSteps: new Map<string, AgyToolStep>(),
     agyAnonToolSeq: 0,
     agyUnknownDeniedSteps: 0,
@@ -876,65 +1195,159 @@ function onAgy(o: Json, st: State, emit: Emit, l: Launch): void {
     return;
   }
   if (event === 'step_update') {
-    const step = obj(o.step_update);
-    const stepType = (str(step.step_type) || str(o.step_type)).toLowerCase();
-    const stateRaw = str(step.status) || str(o.status);
-    const lowState = stateRaw.trim().toLowerCase();
-    const id = str(step.id) || str(step.step_id) || str(o.step_id) || str(o.id);
-    const knownToolStep = Boolean(id && st.agyToolSteps.has(id));
-    const extractedTool = extractAgyStepToolName(step, o, stepType);
-    const tool = str(step.tool_name) || str(o.tool_name) || extractedTool.name;
+    st.agyStepSeq += 1;
+    const outerStep = obj(o.step_update);
+    const hasOuterStep = Object.keys(outerStep).length > 0;
+    const innerStep = obj(outerStep.step_update);
+    const hasInnerStep = Object.keys(innerStep).length > 0;
+    const step = hasInnerStep ? innerStep : outerStep;
+    const stepSources: Json[] = hasInnerStep ? [innerStep, outerStep] : hasOuterStep ? [outerStep] : [];
+    const sources: Json[] = hasInnerStep ? [innerStep, outerStep, o] : [outerStep, o];
+    const stepType =
+      sources.map((src) => str(src.step_type).trim().toLowerCase()).find((v) => v !== '') ??
+      (str(step.type).trim().toLowerCase() || str(outerStep.type).trim().toLowerCase());
+    const stepState = extractAgyStepState(sources);
+    const lowState = stepState.lowState;
+    const stepKeyInfo = extractAgyStepKey(stepSources, o);
+    const knownToolStep = Boolean(stepKeyInfo.key && st.agyToolSteps.has(stepKeyInfo.key));
+    const extractedTool = extractAgyStepToolName(sources, stepType);
+    const rawToolName =
+      sources.map((src) => str(src.tool_name).trim() || str(src.toolName).trim()).find((v) => v !== '') ?? '';
+    const tool = rawToolName || extractedTool.name;
     if (isAgyDeniedStatus(lowState)) st.stepDenied += 1;
-    // step_type 含 tool，或 tool/tool_call/tool_name 非 null，或已知工具步骤更新，或只读工具步型：一律视为工具，必须拦截。
+    // step_type 含 tool，或 tool/tool_call/tool_name/tool_info 非 null，或已知工具步骤更新，或只读工具步型：一律视为工具，必须拦截。
     const isTool =
       knownToolStep ||
       stepType.includes('tool') ||
-      present(step, 'tool') ||
-      present(step, 'tool_call') ||
-      present(step, 'tool_name') ||
-      present(o, 'tool') ||
-      present(o, 'tool_call') ||
-      present(o, 'tool_name') ||
-      Boolean(extractedTool.name);
+      sources.some(
+        (src) =>
+          present(src, 'tool') ||
+          present(src, 'tool_call') ||
+          present(src, 'tool_name') ||
+          present(src, 'toolName') ||
+          present(src, 'tool_info') ||
+          present(src, 'toolInfo'),
+      ) ||
+      Boolean(extractedTool.name) ||
+      extractedTool.conflict;
     if (isTool) {
-      const stepKey = id || `anon#${++st.agyAnonToolSeq}`;
+      const preExecDeny =
+        stepState.phase === 'error' ? extractAgyReadFilePreExecDeny(sources) : { matchedPath: '', conflict: false };
+      const targetPathInfo = extractAgyStepTargetPath(sources, l.cwd);
+      let stepKey = stepKeyInfo.key;
+      if (!stepKey) stepKey = `anon#${++st.agyAnonToolSeq}`;
       let rec = st.agyToolSteps.get(stepKey);
       if (!rec) {
         rec = {
+          idKind: stepKeyInfo.kind,
+          stepIndex: stepKeyInfo.stepIndex,
+          idConflict: stepKeyInfo.conflict,
           toolName: extractedTool.name,
           toolConflict: extractedTool.conflict,
+          statusConflict: stepState.conflict,
+          targetPath: targetPathInfo.targetPath,
+          targetPathConflict: targetPathInfo.conflict,
           executed: false,
           enteredRunning: false,
           denied: false,
+          sawActive: false,
+          activeHadReadFile: false,
+          activeMissingReadFile: false,
+          sawError: false,
+          errorHadReadFile: false,
+          sawSuccess: false,
+          sawOtherRunning: false,
+          afterTerminalTransition: false,
+          preExecReadFileDenyPath: '',
+          preExecDenyConflict: false,
           finalStatus: lowState,
+          finalPhase: stepState.phase,
+          eventCount: 1,
+          lastStepSeq: st.agyStepSeq,
         };
         st.agyToolSteps.set(stepKey, rec);
       } else {
+        if (rec.sawError || rec.sawSuccess || rec.denied) rec.afterTerminalTransition = true;
+        if (stepKeyInfo.conflict) rec.idConflict = true;
+        if (stepKeyInfo.stepIndex !== undefined) {
+          if (rec.stepIndex !== undefined && rec.stepIndex !== stepKeyInfo.stepIndex) rec.idConflict = true;
+          else if (rec.stepIndex === undefined) rec.stepIndex = stepKeyInfo.stepIndex;
+        }
         if (extractedTool.conflict) rec.toolConflict = true;
+        if (stepState.conflict) rec.statusConflict = true;
+        if (targetPathInfo.conflict) rec.targetPathConflict = true;
         if (extractedTool.name) {
           if (rec.toolName && rec.toolName !== extractedTool.name) rec.toolConflict = true;
           else rec.toolName = extractedTool.name;
         }
+        if (targetPathInfo.targetPath) {
+          if (rec.targetPath && !pathsEquivalent(rec.targetPath, targetPathInfo.targetPath, l.cwd)) {
+            rec.targetPathConflict = true;
+          } else if (!rec.targetPath) {
+            rec.targetPath = targetPathInfo.targetPath;
+          }
+        }
         rec.finalStatus = lowState;
+        rec.finalPhase = stepState.phase;
+        rec.eventCount += 1;
+        rec.lastStepSeq = st.agyStepSeq;
       }
       if (isAgyDeniedStatus(lowState)) {
         rec.denied = true;
+      } else if (AGY_SUCCESS_STATUSES.has(lowState)) {
+        rec.executed = true;
+        rec.sawSuccess = true;
+      } else if (AGY_ERROR_STATUSES.has(lowState)) {
+        rec.executed = true;
+        rec.sawError = true;
+        if (extractedTool.name === 'read_file' && !extractedTool.conflict) rec.errorHadReadFile = true;
+        if (preExecDeny.conflict) {
+          rec.preExecDenyConflict = true;
+        } else if (preExecDeny.matchedPath) {
+          if (rec.preExecReadFileDenyPath && rec.preExecReadFileDenyPath !== preExecDeny.matchedPath) {
+            rec.preExecDenyConflict = true;
+          } else {
+            rec.preExecReadFileDenyPath = preExecDeny.matchedPath;
+          }
+          if (rec.targetPath && !pathsEquivalent(rec.targetPath, preExecDeny.matchedPath, l.cwd)) {
+            rec.targetPathConflict = true;
+          }
+        }
       } else if (AGY_EXECUTED_STATUSES.has(lowState)) {
         rec.executed = true;
+        rec.sawOtherRunning = true;
+      } else if (AGY_ACTIVE_STATUSES.has(lowState)) {
+        rec.enteredRunning = true;
+        rec.sawActive = true;
+        if (extractedTool.name === 'read_file' && !extractedTool.conflict) rec.activeHadReadFile = true;
+        else rec.activeMissingReadFile = true;
       } else if (!AGY_PRE_EXEC_STATUSES.has(lowState)) {
         rec.enteredRunning = true;
+        rec.sawOtherRunning = true;
       }
-      const key = id ? `${id}|${tool}|${stepType}` : '';
-      if (!key || !st.toolSeen.has(key)) {
-        if (key) st.toolSeen.add(key);
+      const displayTool = rec.toolName || extractedTool.name || tool;
+      if (!st.toolSeen.has(stepKey)) {
+        st.toolSeen.add(stepKey);
         st.tools += 1;
-        emit({ type: 'tool', title: `工具 ${tool || '未知'}`, body: toolPath(step, l.cwd) || toolPath(o, l.cwd) });
+        emit({
+          type: 'tool',
+          title: `工具 ${displayTool || '未知'}`,
+          body:
+            toolPath(step, l.cwd) ||
+            toolPath(outerStep, l.cwd) ||
+            toolPath(o, l.cwd) ||
+            toolPath(obj(step.tool_info), l.cwd),
+        });
       }
     } else {
       if (isAgyDeniedStatus(lowState)) st.agyUnknownDeniedSteps += 1;
+      const strippedStepType = stepType.replace(/^cortex_step_type_/, '');
+      if (!strippedStepType || !AGY_PASSIVE_NON_TOOL_STEP_TYPES.has(strippedStepType)) {
+        st.agyUnexpectedStep = true;
+      }
       if (stepType) {
         if (isAgyErrorStepType(stepType)) {
-          const stepMeta = inspectAgyErrorMetadata([step], true);
+          const stepMeta = inspectAgyErrorMetadata(hasInnerStep ? [innerStep, outerStep] : [outerStep], true);
           const topMeta = inspectAgyErrorMetadata([o], false);
           if (stepMeta.quota5h || topMeta.quota5h) st.agyStepQuota5h = true;
           const summary = stepMeta.quota5h
@@ -1138,7 +1551,49 @@ type AgyToolExecutionAudit = {
   allDeniedReadOnly: boolean;
 };
 
-function analyzeAgyToolExecution(st: State): AgyToolExecutionAudit {
+function findAgySingleReadFilePreExecCandidate(
+  st: State,
+  l: Launch,
+  status: Outcome['status'],
+  timedOut: boolean,
+  exitCode: number | null,
+): AgyToolStep | undefined {
+  if (!isAgyAutonomousFirstDesignWithDenyReadFile(l)) return undefined;
+  if (timedOut || exitCode !== 0 || status !== 'failed') return undefined;
+  if (st.quota5hSignal || st.agyStepQuota5h) return undefined;
+  if (st.inits !== 1 || st.terminals !== 1 || st.dupTerminal || st.terminal !== 'result') return undefined;
+  if (st.statusText !== 'SUCCESS' || st.turns !== 1) return undefined;
+  if (!st.usageOk || !st.tokens.known) return undefined;
+  if (st.modelConflict || st.sessionConflict) return undefined;
+  if (!l.model || st.initModel !== l.model || st.model !== l.model) return undefined;
+  if (st.resultModel && st.resultModel !== l.model) return undefined;
+  if (!isStrictLowerUuid(st.sessionId)) return undefined;
+  if (st.initSessionId && st.initSessionId !== st.sessionId) return undefined;
+  if (!st.deniedActionsOk || !st.agyDeniedActionsAllReadOnly) return undefined;
+  if (st.agyDeniedActionTools.some((t) => t !== 'read_file')) return undefined;
+  if (st.agyUnknownDeniedSteps !== 0 || st.agyUnexpectedStep) return undefined;
+  if (st.agyToolSteps.size !== 1 || st.tools !== 1) return undefined;
+  const rec = st.agyToolSteps.values().next().value;
+  if (!rec) return undefined;
+  if (rec.idKind === 'anon' || rec.toolName !== 'read_file') return undefined;
+  if (rec.toolConflict || rec.idConflict || rec.statusConflict || rec.targetPathConflict || rec.preExecDenyConflict) {
+    return undefined;
+  }
+  if (rec.sawSuccess || rec.sawOtherRunning || rec.afterTerminalTransition || rec.denied) return undefined;
+  if (rec.finalPhase !== 'error' || !rec.sawError || !rec.errorHadReadFile) return undefined;
+  if (rec.activeMissingReadFile || (rec.sawActive && !rec.activeHadReadFile)) return undefined;
+  return rec;
+}
+
+function analyzeAgyToolExecution(st: State, preExecReadFileDenied = false): AgyToolExecutionAudit {
+  if (preExecReadFileDenied) {
+    return {
+      executedTools: 0,
+      hasSideEffects: false,
+      deniedTools: ['read_file'],
+      allDeniedReadOnly: true,
+    };
+  }
   let executedTools = 0;
   let hasSideEffects = false;
   let allDeniedReadOnly = st.agyDeniedActionsAllReadOnly && st.agyUnknownDeniedSteps === 0;
@@ -1148,7 +1603,7 @@ function analyzeAgyToolExecution(st: State): AgyToolExecutionAudit {
   let unnamedDeniedStepCount = 0;
   let totalDeniedOrPendingSteps = 0;
   for (const rec of st.agyToolSteps.values()) {
-    if (rec.toolConflict) allDeniedReadOnly = false;
+    if (rec.toolConflict || rec.idConflict || rec.statusConflict || rec.targetPathConflict) allDeniedReadOnly = false;
     if (rec.executed) {
       executedTools += 1;
       hasSideEffects = true;
@@ -1211,23 +1666,27 @@ function agyTrustedDesignReadDenied(
   timedOut: boolean,
   exitCode: number | null,
   audit: AgyToolExecutionAudit,
+  preExecReadFileDenied = false,
 ): DenialEvidence | undefined {
-  if (l.client !== 'agy' || l.autonomous !== true || l.stage !== 'design') return undefined;
+  if (l.client !== 'agy' || l.autonomous !== true || l.stage !== 'design' || l.designPlainRetry === true) {
+    return undefined;
+  }
   if (timedOut || exitCode === null || status !== 'failed') return undefined;
   if (st.quota5hSignal || st.agyStepQuota5h) return undefined;
   if (st.inits !== 1 || st.terminals !== 1 || st.dupTerminal || st.terminal !== 'result') return undefined;
-  const terminalStatusAllowed =
-    (st.statusText === 'SUCCESS' && exitCode === 0) ||
-    st.statusText === 'ERROR' ||
-    st.statusText === 'DENIED' ||
-    st.statusText === 'PERMISSION_DENIED';
+  const terminalStatusAllowed = preExecReadFileDenied
+    ? st.statusText === 'SUCCESS' && exitCode === 0 && st.turns === 1 && st.usageOk && st.tokens.known
+    : (st.statusText === 'SUCCESS' && exitCode === 0) ||
+      st.statusText === 'ERROR' ||
+      st.statusText === 'DENIED' ||
+      st.statusText === 'PERMISSION_DENIED';
   if (!terminalStatusAllowed) return undefined;
   if (st.modelConflict || st.sessionConflict) return undefined;
   if (!l.model || st.initModel !== l.model || st.model !== l.model) return undefined;
   if (st.resultModel && st.resultModel !== l.model) return undefined;
   if (!UUID_RE.test(st.sessionId)) return undefined;
   if (st.initSessionId && st.initSessionId !== st.sessionId) return undefined;
-  if (!st.deniedActionsOk || st.denied <= 0) return undefined;
+  if (!st.deniedActionsOk || (!preExecReadFileDenied && st.denied <= 0)) return undefined;
   if (audit.executedTools !== 0 || audit.hasSideEffects || !audit.allDeniedReadOnly || audit.deniedTools.length === 0) {
     return undefined;
   }
@@ -1334,7 +1793,7 @@ export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
       buffer = '';
     };
 
-    const finish = (code: number | null): void => {
+    const finish = async (code: number | null): Promise<void> => {
       if (done) return;
       done = true;
       if (timer !== null) clearTimer(timer); // 定时器必须清理
@@ -1355,10 +1814,44 @@ export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
       }
       else if (exitCode !== 0) reason = `退出码 ${String(exitCode)}`;
       else if (!protocolOk) reason = '终态未通过协议核实（会话/模型/init/唯一终态/单轮/零工具/零拒绝）';
-      const agyAudit = l.client === 'agy' ? analyzeAgyToolExecution(st) : undefined;
-      const permissionDenial = agyAudit
-        ? agyTrustedDesignReadDenied(st, l, status, timedOut, exitCode, agyAudit)
+      // 1) 先保留并执行原有明确拒权规则（denied_actions / 明确 DENIED 步骤状态）。
+      let agyAudit = l.client === 'agy' ? analyzeAgyToolExecution(st, false) : undefined;
+      let permissionDenial = agyAudit
+        ? agyTrustedDesignReadDenied(st, l, status, timedOut, exitCode, agyAudit, false)
         : undefined;
+      // 2) 现有严格判断不足时，仅在子进程已确认退出、首个自主 agy 设计且严格前置全部成立时核验执行前 read_file 拒权：
+      //    优先核验 stream-json 原生错误字段；若无可靠错误文本，则只读核验本机 0600 原生会话 SQLite 元数据。
+      if (!permissionDenial && l.client === 'agy') {
+        const candidate = findAgySingleReadFilePreExecCandidate(st, l, status, timedOut, exitCode);
+        if (candidate) {
+          const projectRoot = l.projectRoot ?? l.cwd;
+          let preExecConfirmed = false;
+          if (candidate.preExecReadFileDenyPath) {
+            preExecConfirmed = verifyAgyReadFileDeniedPath(
+              candidate.preExecReadFileDenyPath,
+              projectRoot,
+              l.projectRootAlias,
+              candidate.targetPath || undefined,
+            ).confirmed;
+          } else if (st.deniedActions === 0 && st.stepDenied === 0 && candidate.stepIndex === 2) {
+            try {
+              const nativeResult = await verifyAgyNativeDesignReadDenial({
+                sessionId: st.sessionId,
+                projectRoot,
+                projectRootAlias: l.projectRootAlias,
+                expectedTargetPath: candidate.targetPath || undefined,
+              });
+              preExecConfirmed = nativeResult.confirmed;
+            } catch {
+              preExecConfirmed = false;
+            }
+          }
+          if (preExecConfirmed) {
+            agyAudit = analyzeAgyToolExecution(st, true);
+            permissionDenial = agyTrustedDesignReadDenied(st, l, status, timedOut, exitCode, agyAudit, true);
+          }
+        }
+      }
       if (permissionDenial) {
         reason = `只读工具权限被拒（${permissionDenial.deniedTools.join(', ')}；零已执行工具、零副作用；终态=${permissionDenial.terminalStatus}）`;
       }
@@ -1375,7 +1868,7 @@ export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
         tools: st.tools,
         executedTools: agyAudit ? agyAudit.executedTools : st.tools,
         hasSideEffects: agyAudit ? agyAudit.hasSideEffects : st.tools > 0,
-        denied: st.denied,
+        denied: permissionDenial ? Math.max(st.denied, 1) : st.denied,
         deniedTools: agyAudit ? agyAudit.deniedTools : [],
         turns: st.turns,
         strict:
@@ -1414,11 +1907,11 @@ export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
 
     child.on('error', () => {
       flush();
-      finish(null);
+      void finish(null);
     });
     child.on('close', (code: number | null) => {
       flush();
-      finish(code);
+      void finish(code);
     });
 
     if (l.timeoutMs > 0) {
