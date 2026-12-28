@@ -28,10 +28,28 @@
     },
     history: {
       title: '已处理 / 历史',
-      sub: '已同意、已驳回、已完成或历史记录',
+      sub: '已同意、已驳回、已完成、已归档异常单或历史记录',
       tone: 'done'
     }
   };
+
+  var MAX_ARCHIVE_REASON = 300;
+
+  function normalizeReason(raw) {
+    return String(raw === null || raw === undefined ? '' : raw)
+      .replace(/[\r\n\t]+/g, ' ')
+      .trim();
+  }
+
+  function hasIllegalControlChars(raw) {
+    var s = String(raw === null || raw === undefined ? '' : raw);
+    for (var i = 0; i < s.length; i += 1) {
+      var code = s.charCodeAt(i);
+      if (code === 9 || code === 10 || code === 13) continue;
+      if (code < 32 || (code >= 127 && code <= 159)) return true;
+    }
+    return false;
+  }
 
   function el(tag, cls, text) {
     var node = document.createElement(tag);
@@ -55,6 +73,8 @@
     var onRefresh = opts.onRefresh;
     var onProjectFilterChange = opts.onProjectFilterChange;
     var onFilterStateChange = opts.onFilterStateChange;
+    var onArchiveAction = opts.onArchiveAction;
+    var onStatus = opts.onStatus;
 
     var ui = {
       bucket: 'all',
@@ -67,7 +87,314 @@
     };
 
     var refs = {};
+    var dlg = null;
+    var activeAction = null;
+    var submitting = false;
     var built = false;
+
+    function ensureDialog() {
+      if (dlg) return dlg;
+      var dialogEl = document.getElementById('inboxArchiveDialog');
+      if (!dialogEl) return null;
+      dlg = {
+        dialog: dialogEl,
+        form: document.getElementById('inboxArchiveForm'),
+        title: document.getElementById('inboxArchiveTitle'),
+        target: document.getElementById('inboxArchiveTarget'),
+        hint: document.getElementById('inboxArchiveHint'),
+        reasonWrap: document.getElementById('inboxArchiveReasonWrap'),
+        reasonInput: document.getElementById('inboxArchiveReason'),
+        reasonMeta: document.getElementById('inboxArchiveReasonMeta'),
+        error: document.getElementById('inboxArchiveError'),
+        cancelBtn: document.getElementById('inboxArchiveCancel'),
+        submitBtn: document.getElementById('inboxArchiveSubmit')
+      };
+      if (dlg.form) {
+        dlg.form.addEventListener('submit', function (e) {
+          e.preventDefault();
+        });
+      }
+      if (dlg.reasonInput) {
+        dlg.reasonInput.addEventListener('input', function () {
+          syncArchiveDialogControls();
+        });
+      }
+      if (dlg.cancelBtn) {
+        dlg.cancelBtn.addEventListener('click', function () {
+          if (submitting) return;
+          closeArchiveDialog();
+        });
+      }
+      if (dlg.submitBtn) {
+        dlg.submitBtn.addEventListener('click', function () {
+          submitArchiveDialog();
+        });
+      }
+      dialogEl.addEventListener('cancel', function (e) {
+        if (submitting) e.preventDefault();
+      });
+      dialogEl.addEventListener('close', function () {
+        activeAction = null;
+        submitting = false;
+        if (dlg && dlg.cancelBtn) dlg.cancelBtn.disabled = false;
+        if (dlg && dlg.submitBtn) dlg.submitBtn.disabled = false;
+      });
+      return dlg;
+    }
+
+    function syncArchiveDialogControls() {
+      var d = ensureDialog();
+      if (!d || !activeAction) return;
+      if (activeAction.mode === 'archive') {
+        var raw = d.reasonInput ? d.reasonInput.value : '';
+        var normalized = normalizeReason(raw);
+        if (d.reasonMeta) {
+          d.reasonMeta.textContent = normalized.length + ' / ' + MAX_ARCHIVE_REASON;
+        }
+        var illegal = hasIllegalControlChars(raw);
+        var tooLong = normalized.length > MAX_ARCHIVE_REASON;
+        if (!activeAction.stale && !submitting) {
+          if (illegal) {
+            d.error.textContent = '归档原因包含非法控制字符，请清理后再提交';
+          } else if (tooLong) {
+            d.error.textContent = '归档原因不能超过 ' + MAX_ARCHIVE_REASON + ' 字';
+          } else if (normalized && d.error.textContent) {
+            d.error.textContent = '';
+          }
+        }
+        d.submitBtn.disabled = submitting || activeAction.stale || !normalized || illegal || tooLong;
+      } else {
+        d.submitBtn.disabled = submitting || activeAction.stale;
+      }
+    }
+
+    function closeArchiveDialog() {
+      activeAction = null;
+      submitting = false;
+      var d = dlg || (document.getElementById('inboxArchiveDialog') ? ensureDialog() : null);
+      if (!d) return;
+      if (d.cancelBtn) d.cancelBtn.disabled = false;
+      if (d.submitBtn) d.submitBtn.disabled = false;
+      if (d.dialog.close && d.dialog.open) d.dialog.close();
+      else d.dialog.removeAttribute('open');
+    }
+
+    function openArchiveDialog(mode, item, statusLabel) {
+      if (!item || !onArchiveAction || submitting) return;
+      var d = ensureDialog();
+      if (!d) return;
+      if (d.dialog.open) return;
+
+      var projLabel = item.projectName && item.projectName !== item.projectId
+        ? item.projectName + ' (' + item.projectId + ')'
+        : item.projectId;
+      activeAction = {
+        mode: mode,
+        projectId: item.projectId,
+        projectLabel: projLabel,
+        runId: item.runId,
+        shortRunId: item.shortRunId || helpers.short(item.runId),
+        title: item.title || '未命名任务',
+        statusLabel: statusLabel || helpers.statusText(item.state),
+        stateVersion: item.stateVersion || '',
+        archiveReason: item.archiveReason || '',
+        archivedAt: item.archivedAt || '',
+        stale: false
+      };
+
+      var isArchive = mode === 'archive';
+      d.title.textContent = isArchive ? '确认归档异常工单' : '确认恢复已归档工单';
+      clear(d.target);
+      var rows = [
+        ['任务标题', activeAction.title],
+        ['所属项目', activeAction.projectLabel],
+        ['工单号', activeAction.shortRunId + (activeAction.runId ? '（完整：' + activeAction.runId + '）' : '')],
+        ['原始状态', activeAction.statusLabel]
+      ];
+      if (isArchive) {
+        rows.push(['当前分类', '异常与待处理 → 将移至「已处理 / 历史」']);
+      } else {
+        rows.push(['当前归档原因', activeAction.archiveReason || '—']);
+        if (activeAction.archivedAt) {
+          rows.push(['归档时间', helpers.timeOf(activeAction.archivedAt)]);
+        }
+        rows.push(['恢复目标', '异常与待处理（仅撤销归档标记）']);
+      }
+      for (var i = 0; i < rows.length; i += 1) {
+        d.target.appendChild(el('dt', null, rows[i][0]));
+        d.target.appendChild(el('dd', null, rows[i][1]));
+      }
+
+      d.hint.textContent = isArchive
+        ? '归档仅保存独立可撤销标记，将工单移入「已处理 / 历史」，不修改原始记录、审批决定、调度状态或原始失败状态；绝不伪装为已审批、不重试也不删除。若工单后续有新尝试、状态变化或新补丁，旧归档会自动失效。'
+        : '恢复仅撤销归档标记，该工单将回到「异常与待处理」，不会触发重试或调度，也不改写任何历史运行、会话或用量记录。';
+
+      d.reasonWrap.hidden = !isArchive;
+      if (d.reasonInput) {
+        d.reasonInput.value = '';
+        d.reasonInput.disabled = false;
+      }
+      d.error.textContent = '';
+      d.cancelBtn.disabled = false;
+      d.submitBtn.textContent = isArchive ? '确认归档' : '确认恢复';
+      syncArchiveDialogControls();
+
+      if (d.dialog.showModal) d.dialog.showModal();
+      else d.dialog.setAttribute('open', '');
+      if (isArchive && d.reasonInput) {
+        try { d.reasonInput.focus(); } catch (e) { /* 忽略 */ }
+      }
+    }
+
+    function checkActiveActionFresh(data) {
+      if (!activeAction || submitting || !data || !Array.isArray(data.items)) return;
+      if (ui.project && ui.project !== activeAction.projectId) return;
+      var found = null;
+      for (var i = 0; i < data.items.length; i += 1) {
+        var it = data.items[i];
+        if (it && it.projectId === activeAction.projectId && it.runId === activeAction.runId) {
+          found = it;
+          break;
+        }
+      }
+      var invalid = !found ||
+        (found.stateVersion || '') !== (activeAction.stateVersion || '') ||
+        (activeAction.mode === 'archive' ? !found.archivable : !found.restorable);
+      if (invalid) {
+        activeAction.stale = true;
+        var d = ensureDialog();
+        if (d) {
+          d.submitBtn.disabled = true;
+          d.error.textContent = '后台刷新检测到该工单状态已变化，已锁定当前弹窗禁止提交。请点击「取消」关闭并核对最新状态。';
+        }
+      }
+    }
+
+    function applyUpdatedItemLocally(updated) {
+      if (!updated || !ui.data || !Array.isArray(ui.data.items)) return;
+      var items = ui.data.items.slice();
+      var replaced = false;
+      for (var i = 0; i < items.length; i += 1) {
+        if (items[i].projectId === updated.projectId && items[i].runId === updated.runId) {
+          items[i] = updated;
+          replaced = true;
+          break;
+        }
+      }
+      if (!replaced) return;
+      var pendingApproval = 0;
+      var running = 0;
+      var attention = 0;
+      var history = 0;
+      var archivedCount = 0;
+      for (var j = 0; j < items.length; j += 1) {
+        var b = items[j].bucket || 'history';
+        if (b === 'pending_approval') pendingApproval += 1;
+        else if (b === 'running') running += 1;
+        else if (b === 'attention') attention += 1;
+        else history += 1;
+        if (items[j].archived) archivedCount += 1;
+      }
+      ui.data = Object.assign({}, ui.data, {
+        items: items,
+        counts: {
+          pendingApproval: pendingApproval,
+          running: running,
+          attention: attention,
+          history: history,
+          total: items.length,
+          archivedCount: archivedCount
+        }
+      });
+      ui.lastRenderSig = '';
+      updateMeta();
+      paintBuckets();
+      paintList();
+    }
+
+    async function submitArchiveDialog() {
+      var d = ensureDialog();
+      if (!d || !activeAction || submitting) return;
+      if (activeAction.stale) {
+        d.submitBtn.disabled = true;
+        d.error.textContent = '工单状态已变化，请取消关闭弹窗并核对最新状态。';
+        return;
+      }
+      var frozen = Object.assign({}, activeAction);
+      var reason = '';
+      if (frozen.mode === 'archive') {
+        var raw = d.reasonInput ? d.reasonInput.value : '';
+        if (hasIllegalControlChars(raw)) {
+          d.error.textContent = '归档原因包含非法控制字符，请清理后再提交';
+          return;
+        }
+        reason = normalizeReason(raw);
+        if (!reason) {
+          d.error.textContent = '请填写非空归档原因';
+          return;
+        }
+        if (reason.length > MAX_ARCHIVE_REASON) {
+          d.error.textContent = '归档原因不能超过 ' + MAX_ARCHIVE_REASON + ' 字';
+          return;
+        }
+      }
+      if (!frozen.stateVersion) {
+        activeAction.stale = true;
+        d.submitBtn.disabled = true;
+        d.error.textContent = '缺少工单状态版本，请关闭弹窗并刷新页面后重试';
+        return;
+      }
+
+      submitting = true;
+      d.error.textContent = '';
+      d.submitBtn.disabled = true;
+      d.submitBtn.textContent = '提交中…';
+      d.cancelBtn.disabled = true;
+      if (d.reasonInput) d.reasonInput.disabled = true;
+
+      try {
+        var updated = await onArchiveAction(frozen.mode, {
+          projectId: frozen.projectId,
+          runId: frozen.runId,
+          stateVersion: frozen.stateVersion,
+          reason: reason
+        });
+        var stillActive = activeAction &&
+          activeAction.projectId === frozen.projectId &&
+          activeAction.runId === frozen.runId;
+        submitting = false;
+        closeArchiveDialog();
+        applyUpdatedItemLocally(updated);
+        if (stillActive) {
+          if (onStatus) {
+            onStatus(
+              frozen.mode === 'archive'
+                ? ('已归档异常工单 ' + frozen.shortRunId + '，已移入「已处理 / 历史」')
+                : ('已恢复工单 ' + frozen.shortRunId + '，已回到「异常与待处理」'),
+              false
+            );
+          }
+          if (onRefresh) onRefresh(true);
+        }
+      } catch (e) {
+        submitting = false;
+        if (!activeAction || activeAction.projectId !== frozen.projectId || activeAction.runId !== frozen.runId) {
+          return;
+        }
+        d.cancelBtn.disabled = false;
+        if (d.reasonInput) d.reasonInput.disabled = false;
+        d.submitBtn.textContent = frozen.mode === 'archive' ? '确认归档' : '确认恢复';
+        if (e && (e.status === 409 || e.status === 403 || e.status === 404)) {
+          activeAction.stale = true;
+          d.submitBtn.disabled = true;
+          d.error.textContent = '提交被服务端拒绝：' + (e.detail || e.message) + '。请点击「取消」关闭并刷新核对最新状态。';
+          if (onRefresh) onRefresh(true);
+        } else {
+          d.error.textContent = '操作失败：' + ((e && (e.detail || e.message)) || '未知错误');
+          syncArchiveDialogControls();
+        }
+      }
+    }
 
     function buildShell() {
       if (built) return;
@@ -183,7 +510,7 @@
         var st = item.currentStage ? helpers.stageLabel(item.currentStage) + '进行中' : '进行中';
         return { text: st, tone: 'run', dot: 'dot run' };
       }
-      if (item.bucket === 'attention') {
+      if (item.bucket === 'attention' || (item.archived && item.originalBucket === 'attention')) {
         if (String(item.reasonCode || '').toUpperCase() === 'QUOTA_5H') {
           return { text: '限额暂停', tone: 'quota', dot: 'dot warn' };
         }
@@ -221,7 +548,9 @@
         item.state,
         stMeta.text,
         item.currentStage ? helpers.stageLabel(item.currentStage) : '',
-        item.reasonCode
+        item.reasonCode,
+        item.archived ? '已归档 archived' : '',
+        item.archiveReason
       ].join(' ').toLowerCase();
       for (var i = 0; i < tokens.length; i += 1) {
         if (hay.indexOf(tokens[i]) < 0) return false;
@@ -329,13 +658,19 @@
 
     function renderItemCard(item) {
       var stMeta = itemStatusMeta(item);
-      var card = el('article', 'inbox-item is-' + (item.bucket || 'history'));
+      var card = el('article', 'inbox-item is-' + (item.bucket || 'history') + (item.archived ? ' is-archived' : ''));
 
       var top = el('div', 'inbox-item-top');
       var pill = el('span', 'pill tone-' + stMeta.tone);
       pill.appendChild(el('span', stMeta.dot));
       pill.appendChild(el('span', null, stMeta.text));
       top.appendChild(pill);
+
+      if (item.archived) {
+        var archBadge = el('span', 'pill tone-archived', '已归档');
+        archBadge.title = '该异常工单已由人工填写原因归档，原始状态仍保留，可随时恢复';
+        top.appendChild(archBadge);
+      }
 
       var titleLink = makeRunLink(
         item,
@@ -417,6 +752,22 @@
         if (noteText) card.appendChild(el('div', 'inbox-item-note', noteText));
       }
 
+      if (item.archived) {
+        var archBox = el('div', 'inbox-archive-box');
+        var archHead = el('div', 'inbox-archive-head');
+        archHead.appendChild(el('span', null, '已归档异常单 · 原分类：异常与待处理'));
+        if (item.archivedAt) {
+          var archTime = el('span', 'inbox-archive-time', '归档于 ' + helpers.shortTime(item.archivedAt));
+          archTime.title = '归档时间：' + helpers.timeOf(item.archivedAt);
+          archHead.appendChild(archTime);
+        }
+        archBox.appendChild(archHead);
+        if (item.archiveReason) {
+          archBox.appendChild(el('div', 'inbox-archive-reason', '归档原因：' + item.archiveReason));
+        }
+        card.appendChild(archBox);
+      }
+
       var act = el('div', 'inbox-item-actions');
       if (item.canApprove) {
         act.appendChild(makeRunLink(item, '#approval', 'btn-approval inbox-action-link', '进入核对与审批 →'));
@@ -430,6 +781,27 @@
           act.appendChild(makeRunLink(item, '#approval', 'jump', '审批记录'));
         }
         act.appendChild(makeRunLink(item, '#timeline', 'jump', '执行经过'));
+        if (item.archivable && !item.archived && onArchiveAction) {
+          var archiveBtn = el('button', 'btn-ghost inbox-archive-btn', '归档');
+          archiveBtn.type = 'button';
+          archiveBtn.title = '填写原因将此已解决的异常工单归档至历史（可撤销）';
+          (function (targetItem, statusTextVal) {
+            archiveBtn.addEventListener('click', function () {
+              openArchiveDialog('archive', targetItem, statusTextVal);
+            });
+          })(item, stMeta.text);
+          act.appendChild(archiveBtn);
+        } else if (item.restorable && item.archived && onArchiveAction) {
+          var restoreBtn = el('button', 'btn-ghost inbox-restore-btn', '恢复原分类');
+          restoreBtn.type = 'button';
+          restoreBtn.title = '撤销归档标记，恢复回异常与待处理（不重试、不调度）';
+          (function (targetItem, statusTextVal) {
+            restoreBtn.addEventListener('click', function () {
+              openArchiveDialog('unarchive', targetItem, statusTextVal);
+            });
+          })(item, stMeta.text);
+          act.appendChild(restoreBtn);
+        }
       }
       card.appendChild(act);
       return card;
@@ -473,7 +845,11 @@
         ui.query,
         ui.data ? ui.data.generatedAt : '',
         shown.map(function (it) {
-          return [it.projectId, it.runId, it.state, it.bucket, it.canApprove, it.approvalState, it.updatedAt, it.patchSha256, it.reviewSha256, it.approvalSummary];
+          return [
+            it.projectId, it.runId, it.state, it.bucket, it.canApprove, it.approvalState,
+            it.updatedAt, it.patchSha256, it.reviewSha256, it.approvalSummary,
+            it.archived, it.archivable, it.restorable, it.archiveReason, it.archivedAt, it.stateVersion
+          ];
         })
       ]);
       if (ui.lastRenderSig === sig && refs.list.firstChild) return;
@@ -561,6 +937,9 @@
       if (counts.pendingApproval > 0) {
         parts.push('待我审批 ' + helpers.num(counts.pendingApproval));
       }
+      if (counts.archivedCount > 0) {
+        parts.push('已归档 ' + helpers.num(counts.archivedCount));
+      }
       if (ui.data.generatedAt) {
         parts.push('更新于 ' + helpers.shortTime(ui.data.generatedAt));
       }
@@ -580,7 +959,10 @@
         }
         if (patch.loading !== undefined) ui.loading = !!patch.loading;
         if (patch.error !== undefined) ui.error = patch.error || '';
-        if (patch.data !== undefined) ui.data = patch.data;
+        if (patch.data !== undefined) {
+          ui.data = patch.data;
+          checkActiveActionFresh(ui.data);
+        }
         syncProjectSelect();
         updateMeta();
         updateBanner();
@@ -589,7 +971,8 @@
       },
       getFilters: function () {
         return { bucket: ui.bucket, project: ui.project, query: ui.query };
-      }
+      },
+      closeDialog: closeArchiveDialog
     };
   }
 

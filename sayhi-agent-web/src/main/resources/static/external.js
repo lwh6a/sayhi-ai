@@ -1469,6 +1469,9 @@
     if (qs('detailNav')) qs('detailNav').hidden = !isDetail;
     if (qs('detailToolbar')) qs('detailToolbar').hidden = !isDetail;
     if (qs('backToInbox')) qs('backToInbox').hidden = isInbox;
+    if (!isInbox && state.inbox && state.inbox.closeDialog) {
+      state.inbox.closeDialog();
+    }
   }
 
   function buildInboxUrl(project, bucket, query) {
@@ -1524,6 +1527,22 @@
         state.inboxBucket = (filters && filters.bucket) || 'all';
         state.inboxQuery = (filters && filters.query) || '';
         syncInboxUrl(true);
+      },
+      onArchiveAction: async function (mode, payload) {
+        var endpoint = '/api/external/projects/' + encodeURIComponent(payload.projectId) +
+          '/runs/' + encodeURIComponent(payload.runId) +
+          (mode === 'archive' ? '/archive' : '/unarchive');
+        var body = mode === 'archive'
+          ? { reason: payload.reason, stateVersion: payload.stateVersion }
+          : { stateVersion: payload.stateVersion };
+        return api(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        });
+      },
+      onStatus: function (text, isError) {
+        if (state.viewMode === 'inbox') setStatus(text, isError);
       }
     });
     return state.inbox;
@@ -1608,7 +1627,8 @@
       }
       var c = (data && data.counts) || {};
       var pendingNote = c.pendingApproval > 0 ? (' · 待我审批 ' + num(c.pendingApproval)) : '';
-      setStatus('统一收件箱' + pendingNote + ' · 更新于 ' + clock(), false);
+      var archivedNote = c.archivedCount > 0 ? (' · 已归档 ' + num(c.archivedCount)) : '';
+      setStatus('统一收件箱' + pendingNote + archivedNote + ' · 更新于 ' + clock(), false);
     } catch (e) {
       if (gen !== state.gen || viewKey !== state.activeViewKey || state.viewMode !== 'inbox') {
         return;

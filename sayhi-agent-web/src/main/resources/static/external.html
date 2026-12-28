@@ -170,6 +170,23 @@
   </form>
 </dialog>
 
+<dialog id="inboxArchiveDialog">
+  <form method="dialog" id="inboxArchiveForm">
+    <h3 id="inboxArchiveTitle">确认归档异常工单</h3>
+    <dl id="inboxArchiveTarget" class="kv confirm-target"></dl>
+    <p id="inboxArchiveHint" class="warn"></p>
+    <div id="inboxArchiveReasonWrap">
+      <label class="field" for="inboxArchiveReason">归档原因（必填，最多 300 字）<textarea id="inboxArchiveReason" maxlength="300" rows="3" placeholder="请说明解决依据，例如：已由后续工单修复并合入"></textarea></label>
+      <div id="inboxArchiveReasonMeta" class="inbox-archive-count">0 / 300</div>
+    </div>
+    <p id="inboxArchiveError" class="error" role="alert"></p>
+    <div class="actions">
+      <button type="button" id="inboxArchiveCancel">取消</button>
+      <button type="button" id="inboxArchiveSubmit" class="btn-primary">确认归档</button>
+    </div>
+  </form>
+</dialog>
+
 <script src="/external-inbox.js" defer></script>
 <script src="/external.js" defer></script>
 </body>

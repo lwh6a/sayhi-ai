@@ -22,6 +22,7 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.Map;
 import java.util.UUID;
@@ -46,6 +47,7 @@ public class ExternalHubService {
   private static final Pattern EVENT_FILE = Pattern.compile("^[a-f0-9]{32}\\.json$");
   private static final Pattern ARTIFACT_FILE = Pattern.compile("^[a-f0-9]{64}\\.(diff|json|md)$");
   private static final Pattern DECISION_FILE = Pattern.compile("^[0-9a-f]{64}\\.json$");
+  private static final int MAX_ARCHIVE_REASON_LENGTH = 300;
   private static final List<String> STAGES = List.of("design", "develop", "review");
   private static final List<String> CLIENTS =
       List.of("Codex", "Claude Code", "MiniMax Code", "Antigravity");
@@ -65,6 +67,7 @@ public class ExternalHubService {
   private final int maxEvents;
   private final int maxDiffLines;
   private final Path root;
+  private final ExternalInboxArchiveStore archiveStore;
   private final Map<String, Map<String, ExternalHubModels.EventView>> eventCache = new ConcurrentHashMap<>();
   private final Map<String, PatchStat> patchStatCache = new ConcurrentHashMap<>();
   private final ThreadLocal<Boolean> eventsTruncated = new ThreadLocal<>();
@@ -112,6 +115,7 @@ public class ExternalHubService {
       }
     }
     this.root = resolved;
+    this.archiveStore = new ExternalInboxArchiveStore(this.root, this.mapper, this.maxFileBytes);
   }
 
   private static Set<String> parseExtraProjects(String raw) {
@@ -421,6 +425,7 @@ public class ExternalHubService {
     int runningCount = 0;
     int attentionCount = 0;
     int historyCount = 0;
+    int archivedCount = 0;
 
     for (ExternalHubModels.ProjectView project : targets) {
       String pid = project.projectId();
@@ -448,6 +453,9 @@ public class ExternalHubService {
               case "attention" -> attentionCount += 1;
               default -> historyCount += 1;
             }
+            if (item.archived()) {
+              archivedCount += 1;
+            }
           } catch (RuntimeException ignored) {
             // 单个损坏 run 不影响收件箱其它项
           }
@@ -466,12 +474,34 @@ public class ExternalHubService {
 
     ExternalHubModels.InboxCounts counts =
         new ExternalHubModels.InboxCounts(
-            pendingCount, runningCount, attentionCount, historyCount, items.size());
+            pendingCount, runningCount, attentionCount, historyCount, items.size(), archivedCount);
     return new ExternalHubModels.InboxView(
         Instant.now().toString(), projectId, projects, counts, items);
   }
 
+  private record InboxEvaluation(
+      ExternalHubModels.InboxItem baseItem,
+      String rawBucket,
+      String decidedState,
+      boolean activeOrQueued,
+      boolean eligibleForArchive,
+      String stateVersion) {}
+
   private ExternalHubModels.InboxItem buildInboxItem(
+      ExternalHubModels.ProjectView project, String rid, Path runDir) {
+    InboxEvaluation eval = evaluateInboxItem(project, rid, runDir);
+    ExternalInboxArchiveStore.ArchiveRecord activeArchive = null;
+    if (eval.eligibleForArchive()) {
+      Optional<ExternalInboxArchiveStore.ArchiveRecord> loaded =
+          archiveStore.read(project.projectId(), rid);
+      if (loaded.isPresent() && eval.stateVersion().equals(loaded.get().stateVersion())) {
+        activeArchive = loaded.get();
+      }
+    }
+    return applyArchiveToItem(eval, activeArchive);
+  }
+
+  private InboxEvaluation evaluateInboxItem(
       ExternalHubModels.ProjectView project, String rid, Path runDir) {
     String pid = project.projectId();
     JsonNode m = readJson(safeChild(runDir, "manifest.json"));
@@ -491,9 +521,11 @@ public class ExternalHubService {
     List<ExternalHubModels.StageView> stages =
         deriveStages(m, List.of(), List.of(), reviewPassed, reviewChanges);
     String currentStage = text(m, "currentStage");
+    String manifestState = text(m, "state");
     String state = runState(m, bundle, decidedState, stages, null);
 
     AutonomyState autonomyState = autonomyState(pid, rid);
+    String requestCreatedAt = readAutonomyRequestCreatedAt(pid, rid);
     ExternalHubModels.AutonomyView autonomy = autonomyState.view();
     if (!decidedState.isEmpty()) {
       if (autonomy.present()) {
@@ -538,16 +570,28 @@ public class ExternalHubService {
     }
 
     boolean stageRunning = false;
+    boolean stageQueued = false;
     boolean stageAttention = false;
     for (ExternalHubModels.StageView sv : stages) {
       String st = sv.status() == null ? "" : sv.status().trim().toLowerCase();
       if ("running".equals(st)) {
         stageRunning = true;
+      } else if ("queued".equals(st)) {
+        stageQueued = true;
       } else if (explicitFailureStatus(st)
           || "changes-requested".equals(st)
           || "changes_requested".equals(st)
           || "needs_changes".equals(st)) {
         stageAttention = true;
+      }
+    }
+    JsonNode manifestStages = m.path("stages");
+    for (String stageName : STAGES) {
+      String mst = text(manifestStages.path(stageName), "status").trim().toLowerCase();
+      if ("running".equals(mst)) {
+        stageRunning = true;
+      } else if ("queued".equals(mst)) {
+        stageQueued = true;
       }
     }
     boolean activeAttempt = !text(m, "activeAttemptId").isBlank();
@@ -557,14 +601,17 @@ public class ExternalHubService {
                 || "launching".equals(autonomy.status())
                 || "running".equals(autonomy.status()));
     boolean autonomyPaused = autonomy.present() && "paused".equals(autonomy.status());
+    boolean pendingAutonomyRequest =
+        !requestCreatedAt.isBlank()
+            && !requestCreatedAt.equals(autonomyState.lastRequestCreatedAt());
 
-    String bucket;
+    String rawBucket;
     if (canApprove) {
-      bucket = "pending_approval";
+      rawBucket = "pending_approval";
     } else if (!decidedState.isEmpty()) {
-      bucket = "history";
+      rawBucket = "history";
     } else if ("running".equalsIgnoreCase(state) || activeAttempt || autonomyRunning || stageRunning) {
-      bucket = "running";
+      rawBucket = "running";
     } else if ("failed".equalsIgnoreCase(state)
         || "changes-requested".equalsIgnoreCase(state)
         || "changes_requested".equalsIgnoreCase(state)
@@ -574,10 +621,48 @@ public class ExternalHubService {
         || "changes_requested".equals(approvalState)
         || autonomyPaused
         || stageAttention) {
-      bucket = "attention";
+      rawBucket = "attention";
     } else {
-      bucket = "history";
+      rawBucket = "history";
     }
+
+    boolean activeOrQueued =
+        activeAttempt
+            || autonomyRunning
+            || stageRunning
+            || stageQueued
+            || pendingAutonomyRequest
+            || "running".equalsIgnoreCase(state)
+            || "queued".equalsIgnoreCase(state)
+            || "running".equalsIgnoreCase(manifestState)
+            || "queued".equalsIgnoreCase(manifestState);
+    boolean eligibleForArchive =
+        "attention".equals(rawBucket)
+            && !canApprove
+            && decidedState.isEmpty()
+            && validDecision == null
+            && !activeOrQueued
+            && !"awaiting-approval".equalsIgnoreCase(state)
+            && !"awaiting_user".equalsIgnoreCase(state)
+            && (!autonomy.present() || !"awaiting_user".equals(autonomy.status()));
+
+    String stateVersion =
+        computeInboxStateVersion(
+            pid,
+            rid,
+            m,
+            rawBucket,
+            state,
+            currentStage,
+            canApprove,
+            approvalState,
+            decidedState,
+            stages,
+            bundle,
+            decisionViews,
+            autonomy,
+            autonomyState,
+            requestCreatedAt);
 
     String patchSha = bundle.gate().patchSha256();
     String shortPatch = patchSha.isBlank() ? "" : shortSha(patchSha);
@@ -587,36 +672,401 @@ public class ExternalHubService {
     String updatedAt = text(m, "updatedAt");
     String createdAt = text(m, "createdAt");
 
+    ExternalHubModels.InboxItem baseItem =
+        new ExternalHubModels.InboxItem(
+            pid,
+            projectName,
+            rid,
+            shortSha(rid),
+            text(m, "title"),
+            state,
+            currentStage,
+            createdAt,
+            updatedAt,
+            text(m, "parentRunId"),
+            rawBucket,
+            canApprove,
+            approvalState,
+            buildApprovalSummary(validDecision),
+            validDecision == null ? "" : validDecision.createdAt(),
+            patchSha,
+            shortPatch,
+            buildPatchSummary(bundle),
+            bundle.files(),
+            bundle.adds(),
+            bundle.dels(),
+            buildChangeStat(bundle),
+            reviewSha,
+            bundle.review().present() ? bundle.review().verdict() : "",
+            bundle.review().present() ? bundle.review().blocking() : 0,
+            bundle.review().present() ? bundle.review().model() : "",
+            autonomy.present() ? autonomy.status() : "",
+            autonomy.present() ? autonomy.reasonCode() : "",
+            "/external.html?project=" + pid + "&run=" + rid,
+            false,
+            eligibleForArchive,
+            false,
+            "",
+            "",
+            "",
+            stateVersion);
+    return new InboxEvaluation(
+        baseItem, rawBucket, decidedState, activeOrQueued, eligibleForArchive, stateVersion);
+  }
+
+  private static boolean isValidArchive(
+      InboxEvaluation eval, ExternalInboxArchiveStore.ArchiveRecord activeArchive) {
+    ExternalHubModels.InboxItem base = eval.baseItem();
+    return activeArchive != null
+        && eval.eligibleForArchive()
+        && eval.stateVersion().equals(activeArchive.stateVersion())
+        && base.projectId().equals(activeArchive.projectId())
+        && base.runId().equals(activeArchive.runId())
+        && "attention".equals(activeArchive.originalBucket());
+  }
+
+  private static String archivedStateVersion(
+      String baseStateVersion, ExternalInboxArchiveStore.ArchiveRecord activeArchive) {
+    StringBuilder sb = new StringBuilder(256);
+    appendField(sb, "archived-v1");
+    appendField(sb, baseStateVersion);
+    appendField(sb, activeArchive.projectId());
+    appendField(sb, activeArchive.runId());
+    appendField(sb, activeArchive.originalBucket());
+    appendField(sb, activeArchive.originalStatus());
+    appendField(sb, activeArchive.reason());
+    appendField(sb, activeArchive.archivedAt());
+    return sha256(sb.toString().getBytes(StandardCharsets.UTF_8));
+  }
+
+  private static ExternalHubModels.InboxItem applyArchiveToItem(
+      InboxEvaluation eval, ExternalInboxArchiveStore.ArchiveRecord activeArchive) {
+    ExternalHubModels.InboxItem base = eval.baseItem();
+    if (!isValidArchive(eval, activeArchive)) {
+      return base;
+    }
     return new ExternalHubModels.InboxItem(
+        base.projectId(),
+        base.projectName(),
+        base.runId(),
+        base.shortRunId(),
+        base.title(),
+        base.state(),
+        base.currentStage(),
+        base.createdAt(),
+        base.updatedAt(),
+        base.parentRunId(),
+        "history",
+        base.canApprove(),
+        base.approvalState(),
+        base.approvalSummary(),
+        base.decidedAt(),
+        base.patchSha256(),
+        base.shortPatchSha(),
+        base.patchSummary(),
+        base.changedFileCount(),
+        base.linesAdded(),
+        base.linesDeleted(),
+        base.changeStat(),
+        base.reviewSha256(),
+        base.reviewVerdict(),
+        base.reviewBlocking(),
+        base.reviewModel(),
+        base.autonomyStatus(),
+        base.reasonCode(),
+        base.url(),
+        true,
+        false,
+        true,
+        activeArchive.reason(),
+        activeArchive.archivedAt(),
+        eval.rawBucket(),
+        archivedStateVersion(eval.stateVersion(), activeArchive));
+  }
+
+  /**
+   * 仅基于 buildInboxItem 已有轻量元数据计算确定性版本指纹（不扫描事件目录），
+   * 任何新尝试、状态变更、补丁/回执更新、决定变化或调度变化都会使旧指纹失效。
+   */
+  private static String computeInboxStateVersion(
+      String pid,
+      String rid,
+      JsonNode manifest,
+      String rawBucket,
+      String state,
+      String currentStage,
+      boolean canApprove,
+      String approvalState,
+      String decidedState,
+      List<ExternalHubModels.StageView> stages,
+      Bundle bundle,
+      List<ExternalHubModels.DecisionView> decisionViews,
+      ExternalHubModels.AutonomyView autonomy,
+      AutonomyState autonomyState,
+      String requestCreatedAt) {
+    StringBuilder sb = new StringBuilder(512);
+    appendField(sb, "v1");
+    appendField(sb, pid);
+    appendField(sb, rid);
+    appendField(sb, rawBucket);
+    appendField(sb, state);
+    appendField(sb, text(manifest, "state"));
+    appendField(sb, currentStage);
+    appendField(sb, text(manifest, "activeAttemptId"));
+    appendField(sb, text(manifest, "updatedAt"));
+    appendField(sb, text(manifest, "createdAt"));
+    appendField(sb, text(manifest, "parentRunId"));
+    appendField(sb, Boolean.toString(canApprove));
+    appendField(sb, approvalState);
+    appendField(sb, decidedState);
+
+    JsonNode manifestStages = manifest.path("stages");
+    for (String stageName : STAGES) {
+      JsonNode s = manifestStages.path(stageName);
+      appendField(sb, stageName);
+      appendField(sb, text(s, "status"));
+      appendField(sb, text(s, "attemptId"));
+      appendField(sb, text(s, "sessionId"));
+      appendField(sb, text(s, "client"));
+      appendField(sb, text(s, "model"));
+      appendField(sb, text(s, "startedAt"));
+      appendField(sb, text(s, "endedAt"));
+      appendField(sb, s.path("exitCode").isMissingNode() || s.path("exitCode").isNull() ? "" : s.path("exitCode").asText(""));
+      appendField(sb, text(s, "terminal"));
+      appendField(sb, text(s, "reasonCode"));
+    }
+    for (ExternalHubModels.StageView sv : stages) {
+      appendField(sb, sv.stage());
+      appendField(sb, sv.status());
+      appendField(sb, sv.attemptId());
+    }
+
+    appendField(sb, Integer.toString(manifest.path("artifacts").size()));
+    for (String kind : List.of("design", "patch", "summary", "review", "receipt")) {
+      ArtifactRef ref = latest(manifest, kind);
+      appendField(sb, kind);
+      appendField(sb, ref == null ? "" : ref.sha256());
+      appendField(sb, ref == null ? "" : ref.file());
+      appendField(sb, ref == null ? "" : ref.createdAt());
+    }
+
+    appendField(sb, Boolean.toString(bundle.gate().ready()));
+    appendField(sb, Boolean.toString(bundle.gate().blocked()));
+    appendField(sb, bundle.gate().patchSha256());
+    appendField(sb, bundle.gate().reviewSha256());
+    appendField(sb, Boolean.toString(bundle.review().present()));
+    appendField(sb, bundle.review().verdict());
+    appendField(sb, Integer.toString(bundle.review().blocking()));
+    appendField(sb, bundle.review().receivedAt());
+
+    appendField(sb, Integer.toString(decisionViews.size()));
+    for (ExternalHubModels.DecisionView dv : decisionViews) {
+      appendField(sb, dv.decisionId());
+      appendField(sb, dv.decision());
+      appendField(sb, dv.patchSha256());
+      appendField(sb, dv.reviewSha256());
+      appendField(sb, Boolean.toString(dv.valid()));
+      appendField(sb, dv.createdAt());
+    }
+
+    appendField(sb, Boolean.toString(autonomy.present()));
+    appendField(sb, autonomy.status());
+    appendField(sb, autonomy.waitingOn());
+    appendField(sb, autonomy.currentStage());
+    appendField(sb, autonomy.action());
+    appendField(sb, autonomy.reasonCode());
+    appendField(sb, autonomy.updatedAt());
+    appendField(sb, autonomyState.lastPatchSha256());
+    appendField(sb, autonomyState.lastRequestCreatedAt());
+    appendField(sb, autonomyState.pauseId());
+    appendField(sb, requestCreatedAt);
+
+    return sha256(sb.toString().getBytes(StandardCharsets.UTF_8));
+  }
+
+  private static void appendField(StringBuilder sb, String value) {
+    String s = value == null ? "" : value;
+    sb.append(s.length()).append(':').append(s).append('\n');
+  }
+
+  private ExternalHubModels.ProjectView findProjectView(String pid) {
+    try {
+      JsonNode n = readJson(safeResolve("projects", pid + ".json"));
+      return new ExternalHubModels.ProjectView(pid, text(n, "name"), text(n, "externalId"));
+    } catch (RuntimeException ignored) {
+      return new ExternalHubModels.ProjectView(pid, pid, "");
+    }
+  }
+
+  private String readAutonomyRequestCreatedAt(String pid, String rid) {
+    if (root == null) {
+      return "";
+    }
+    try {
+      Path reqPath = safeResolve("autonomy", "requests", pid, rid + ".json");
+      JsonNode n = readJson(reqPath);
+      if (!pid.equals(text(n, "projectId")) || !rid.equals(text(n, "runId"))) {
+        return "";
+      }
+      return text(n, "createdAt");
+    } catch (RuntimeException ignored) {
+      return "";
+    }
+  }
+
+  private static String normalizeArchiveReason(String raw) {
+    if (raw == null) {
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请填写归档原因");
+    }
+    StringBuilder cleaned = new StringBuilder(raw.length());
+    boolean inBreak = false;
+    for (int i = 0; i < raw.length(); i++) {
+      char c = raw.charAt(i);
+      if (c == '\r' || c == '\n' || c == '\t') {
+        if (!inBreak) {
+          cleaned.append(' ');
+          inBreak = true;
+        }
+      } else if (Character.isISOControl(c)) {
+        throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "归档原因包含非法控制字符");
+      } else {
+        cleaned.append(c);
+        inBreak = false;
+      }
+    }
+    String normalized = cleaned.toString().trim();
+    if (normalized.isEmpty()) {
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "归档原因不能为空");
+    }
+    if (normalized.length() > MAX_ARCHIVE_REASON_LENGTH) {
+      throw new ResponseStatusException(
+          HttpStatus.BAD_REQUEST, "归档原因不能超过 " + MAX_ARCHIVE_REASON_LENGTH + " 字");
+    }
+    return normalized;
+  }
+
+  /** 单张已停机的异常工单归档：项目+工单双重绑定、乐观锁校验、独立原子落盘。 */
+  public ExternalHubModels.InboxItem archiveInboxItem(
+      String pid, String rid, ExternalHubModels.ArchiveRequest req) {
+    requireEnabled();
+    checkProjectAccess(pid);
+    if (rid == null || !ID.matcher(rid).matches()) {
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "非法工单标识");
+    }
+    if (req == null) {
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "缺少归档请求内容");
+    }
+    String reason = normalizeArchiveReason(req.reason());
+    String expectedVersion = req.stateVersion() == null ? "" : req.stateVersion().trim();
+    if (expectedVersion.isEmpty()) {
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "缺少工单状态版本，请刷新页面后重试");
+    }
+
+    return archiveStore.withRunLock(
         pid,
-        projectName,
         rid,
-        shortSha(rid),
-        text(m, "title"),
-        state,
-        currentStage,
-        createdAt,
-        updatedAt,
-        text(m, "parentRunId"),
-        bucket,
-        canApprove,
-        approvalState,
-        buildApprovalSummary(validDecision),
-        validDecision == null ? "" : validDecision.createdAt(),
-        patchSha,
-        shortPatch,
-        buildPatchSummary(bundle),
-        bundle.files(),
-        bundle.adds(),
-        bundle.dels(),
-        buildChangeStat(bundle),
-        reviewSha,
-        bundle.review().present() ? bundle.review().verdict() : "",
-        bundle.review().present() ? bundle.review().blocking() : 0,
-        bundle.review().present() ? bundle.review().model() : "",
-        autonomy.present() ? autonomy.status() : "",
-        autonomy.present() ? autonomy.reasonCode() : "",
-        "/external.html?project=" + pid + "&run=" + rid);
+        () -> {
+          Path runDir;
+          try {
+            runDir = safeResolve("projects", pid, "runs", rid);
+          } catch (ResponseStatusException e) {
+            if (e.getStatusCode() == HttpStatus.NOT_FOUND) {
+              throw new ResponseStatusException(
+                  HttpStatus.NOT_FOUND, "工单不存在或不属于项目 " + pid);
+            }
+            throw e;
+          }
+          InboxEvaluation eval = evaluateInboxItem(findProjectView(pid), rid, runDir);
+          if (!eval.stateVersion().equals(expectedVersion)) {
+            throw new ResponseStatusException(
+                HttpStatus.CONFLICT, "工单状态已变化，请刷新页面后重试");
+          }
+          if (!eval.eligibleForArchive()) {
+            if ("pending_approval".equals(eval.rawBucket()) || eval.baseItem().canApprove()) {
+              throw new ResponseStatusException(HttpStatus.CONFLICT, "待审批工单不允许归档");
+            }
+            if (!eval.decidedState().isEmpty()) {
+              throw new ResponseStatusException(HttpStatus.CONFLICT, "已有有效审批决定的工单不允许归档");
+            }
+            if ("running".equals(eval.rawBucket()) || eval.activeOrQueued()) {
+              throw new ResponseStatusException(HttpStatus.CONFLICT, "正在运行或排队中的工单不允许归档");
+            }
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "仅允许归档已停止的异常或待处理工单");
+          }
+
+          Optional<ExternalInboxArchiveStore.ArchiveRecord> existing =
+              archiveStore.readForWrite(pid, rid);
+          if (existing.isPresent() && isValidArchive(eval, existing.get())) {
+            if (reason.equals(existing.get().reason())) {
+              return applyArchiveToItem(eval, existing.get());
+            }
+            throw new ResponseStatusException(
+                HttpStatus.CONFLICT, "工单已归档，请刷新页面后重试");
+          }
+          ExternalInboxArchiveStore.ArchiveRecord record =
+              new ExternalInboxArchiveStore.ArchiveRecord(
+                  1,
+                  pid,
+                  rid,
+                  eval.stateVersion(),
+                  eval.rawBucket(),
+                  eval.baseItem().state(),
+                  reason,
+                  Instant.now().toString());
+          ExternalInboxArchiveStore.ArchiveRecord saved = archiveStore.write(record);
+          return applyArchiveToItem(eval, saved);
+        });
+  }
+
+  /** 单张已归档工单恢复：仅移除独立归档标记，不重试、不调度、不改原始记录。 */
+  public ExternalHubModels.InboxItem unarchiveInboxItem(
+      String pid, String rid, ExternalHubModels.UnarchiveRequest req) {
+    requireEnabled();
+    checkProjectAccess(pid);
+    if (rid == null || !ID.matcher(rid).matches()) {
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "非法工单标识");
+    }
+    if (req == null) {
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "缺少恢复请求内容");
+    }
+    String expectedVersion = req.stateVersion() == null ? "" : req.stateVersion().trim();
+    if (expectedVersion.isEmpty()) {
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "缺少工单状态版本，请刷新页面后重试");
+    }
+
+    return archiveStore.withRunLock(
+        pid,
+        rid,
+        () -> {
+          Path runDir;
+          try {
+            runDir = safeResolve("projects", pid, "runs", rid);
+          } catch (ResponseStatusException e) {
+            if (e.getStatusCode() == HttpStatus.NOT_FOUND) {
+              throw new ResponseStatusException(
+                  HttpStatus.NOT_FOUND, "工单不存在或不属于项目 " + pid);
+            }
+            throw e;
+          }
+          InboxEvaluation eval = evaluateInboxItem(findProjectView(pid), rid, runDir);
+          Optional<ExternalInboxArchiveStore.ArchiveRecord> existing =
+              archiveStore.readForWrite(pid, rid);
+          if (existing.isEmpty() || !isValidArchive(eval, existing.get())) {
+            if (!eval.eligibleForArchive()) {
+              throw new ResponseStatusException(
+                  HttpStatus.CONFLICT, "当前工单未处于可恢复的已归档状态");
+            }
+            throw new ResponseStatusException(
+                HttpStatus.CONFLICT, "工单状态已变化，请刷新页面后重试");
+          }
+          String currentArchiveVersion = archivedStateVersion(eval.stateVersion(), existing.get());
+          if (!currentArchiveVersion.equals(expectedVersion)) {
+            throw new ResponseStatusException(
+                HttpStatus.CONFLICT, "工单状态已变化，请刷新页面后重试");
+          }
+          archiveStore.delete(pid, rid);
+          return applyArchiveToItem(eval, null);
+        });
   }
 
   private static int bucketRank(String bucket) {
@@ -2193,7 +2643,11 @@ public class ExternalHubService {
     return out;
   }
 
-  private record AutonomyState(ExternalHubModels.AutonomyView view, String lastPatchSha256) {}
+  private record AutonomyState(
+      ExternalHubModels.AutonomyView view,
+      String lastPatchSha256,
+      String lastRequestCreatedAt,
+      String pauseId) {}
 
   private ExternalHubModels.AutonomyView autonomy(String pid, String rid) {
     return autonomyState(pid, rid).view();
@@ -2216,10 +2670,12 @@ public class ExternalHubService {
               text(n, "route"),
               text(n, "pauseReason"),
               text(n, "updatedAt")),
-          text(n, "lastPatchSha256"));
+          text(n, "lastPatchSha256"),
+          text(n, "lastRequestCreatedAt"),
+          text(n, "pauseId"));
     } catch (ResponseStatusException e) {
       return new AutonomyState(
-          new ExternalHubModels.AutonomyView(false, "", "", "", "", "", "", "", ""), "");
+          new ExternalHubModels.AutonomyView(false, "", "", "", "", "", "", "", ""), "", "", "");
     }
   }
 

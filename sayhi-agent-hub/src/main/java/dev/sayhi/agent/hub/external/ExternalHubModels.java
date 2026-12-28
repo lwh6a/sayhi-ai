@@ -175,9 +175,22 @@ public final class ExternalHubModels {
   public record DecisionRequest(
       String decision, String note, String patchSha256, String reviewSha256, Boolean acknowledged) {}
 
+  public record ArchiveRequest(String reason, String stateVersion) {}
+
+  public record UnarchiveRequest(String stateVersion) {}
+
   /** 统一收件箱状态分桶计数。 */
   public record InboxCounts(
-      int pendingApproval, int running, int attention, int history, int total) {}
+      int pendingApproval,
+      int running,
+      int attention,
+      int history,
+      int total,
+      int archivedCount) {
+    public InboxCounts(int pendingApproval, int running, int attention, int history, int total) {
+      this(pendingApproval, running, attention, history, total, 0);
+    }
+  }
 
   /** 跨项目收件箱轻量工单行；不含全量事件或完整差异正文。 */
   public record InboxItem(
@@ -209,7 +222,83 @@ public final class ExternalHubModels {
       String reviewModel,
       String autonomyStatus,
       String reasonCode,
-      String url) {}
+      String url,
+      boolean archived,
+      boolean archivable,
+      boolean restorable,
+      String archiveReason,
+      String archivedAt,
+      String originalBucket,
+      String stateVersion) {
+    public InboxItem(
+        String projectId,
+        String projectName,
+        String runId,
+        String shortRunId,
+        String title,
+        String state,
+        String currentStage,
+        String createdAt,
+        String updatedAt,
+        String parentRunId,
+        String bucket,
+        boolean canApprove,
+        String approvalState,
+        String approvalSummary,
+        String decidedAt,
+        String patchSha256,
+        String shortPatchSha,
+        String patchSummary,
+        int changedFileCount,
+        int linesAdded,
+        int linesDeleted,
+        String changeStat,
+        String reviewSha256,
+        String reviewVerdict,
+        int reviewBlocking,
+        String reviewModel,
+        String autonomyStatus,
+        String reasonCode,
+        String url) {
+      this(
+          projectId,
+          projectName,
+          runId,
+          shortRunId,
+          title,
+          state,
+          currentStage,
+          createdAt,
+          updatedAt,
+          parentRunId,
+          bucket,
+          canApprove,
+          approvalState,
+          approvalSummary,
+          decidedAt,
+          patchSha256,
+          shortPatchSha,
+          patchSummary,
+          changedFileCount,
+          linesAdded,
+          linesDeleted,
+          changeStat,
+          reviewSha256,
+          reviewVerdict,
+          reviewBlocking,
+          reviewModel,
+          autonomyStatus,
+          reasonCode,
+          url,
+          false,
+          false,
+          false,
+          "",
+          "",
+          "",
+          "");
+    }
+  }
 
   /** 跨已授权项目的统一收件箱响应。 */
   public record InboxView(

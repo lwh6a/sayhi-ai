@@ -126,6 +126,28 @@ public class ExternalHubController {
     return service.decide(projectId, runId, body);
   }
 
+  /** 单张异常工单可撤销归档：复用同源与 JSON 防护，仅写独立归档标记。 */
+  @PostMapping("/api/external/projects/{projectId}/runs/{runId}/archive")
+  public ExternalHubModels.InboxItem archive(
+      HttpServletRequest request,
+      @PathVariable String projectId,
+      @PathVariable String runId,
+      @RequestBody ExternalHubModels.ArchiveRequest body) {
+    guardDecision(request);
+    return service.archiveInboxItem(projectId, runId, body);
+  }
+
+  /** 单张已归档工单恢复：复用同源与 JSON 防护，仅移除归档标记，不重试不调度。 */
+  @PostMapping("/api/external/projects/{projectId}/runs/{runId}/unarchive")
+  public ExternalHubModels.InboxItem unarchive(
+      HttpServletRequest request,
+      @PathVariable String projectId,
+      @PathVariable String runId,
+      @RequestBody ExternalHubModels.UnarchiveRequest body) {
+    guardDecision(request);
+    return service.unarchiveInboxItem(projectId, runId, body);
+  }
+
   /** 让设计文档里的 /projects/P/runs/R 链接可直接打开静态页面。 */
   @GetMapping("/projects/{projectId}/runs/{runId}")
   public ResponseEntity<Void> redirect(

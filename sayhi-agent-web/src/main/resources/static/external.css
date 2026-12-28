@@ -28,6 +28,9 @@
   --tone-approval: #6d28d9;
   --tone-approval-bg: #f5f3ff;
   --tone-approval-bd: #ddd6fe;
+  --tone-archived: #475569;
+  --tone-archived-bg: #f1f5f9;
+  --tone-archived-bd: #cbd5e1;
   --add: #e8f7ec;
   --del: #fdecec;
   --hunk: #eef2fa;
@@ -65,6 +68,9 @@
     --tone-approval: #c084fc;
     --tone-approval-bg: rgba(168, 85, 247, 0.15);
     --tone-approval-bd: rgba(192, 132, 252, 0.38);
+    --tone-archived: #cbd5e1;
+    --tone-archived-bg: rgba(148, 163, 184, 0.16);
+    --tone-archived-bd: rgba(148, 163, 184, 0.42);
     --add: #153520;
     --del: #3c1b1d;
     --hunk: #1e2736;
@@ -596,6 +602,7 @@ main {
 .pill.tone-quota { color: var(--tone-quota); border-color: var(--tone-quota-bd); background: var(--tone-quota-bg); }
 .pill.tone-fail { color: var(--tone-fail); border-color: var(--tone-fail-bd); background: var(--tone-fail-bg); }
 .pill.tone-approval { color: var(--tone-approval); border-color: var(--tone-approval-bd); background: var(--tone-approval-bg); }
+.pill.tone-archived { color: var(--tone-archived); border-color: var(--tone-archived-bd); background: var(--tone-archived-bg); border-style: dashed; }
 .pill.is-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 450; font-size: 11.5px; color: var(--muted); background: var(--soft); }
 
 .chip {
@@ -1344,6 +1351,51 @@ dialog h3 { margin: 0 0 8px; font-size: 16px; }
 .inbox-item.is-running { border-left-color: var(--tone-run); }
 .inbox-item.is-attention { border-left-color: var(--tone-quota); }
 .inbox-item.is-history { border-left-color: var(--line-strong); }
+.inbox-item.is-archived {
+  border-left-color: var(--tone-archived);
+  background: color-mix(in srgb, var(--tone-archived-bg) 42%, var(--card));
+}
+
+.inbox-archive-box {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--tone-archived-bd);
+  background: var(--tone-archived-bg);
+  display: grid;
+  gap: 4px;
+  font-size: 12.5px;
+  min-width: 0;
+}
+.inbox-archive-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 10px;
+  color: var(--tone-archived);
+  font-weight: 600;
+}
+.inbox-archive-time {
+  font-size: 11.5px;
+  font-weight: 450;
+  color: var(--muted);
+}
+.inbox-archive-reason {
+  color: var(--fg);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.inbox-archive-btn,
+.inbox-restore-btn {
+  margin-left: auto;
+}
+.inbox-archive-count {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--muted);
+  text-align: right;
+}
 
 .inbox-item-top {
   display: flex;
@@ -1512,4 +1564,7 @@ dialog h3 { margin: 0 0 8px; font-size: 16px; }
   .inbox-control,
   .inbox-control-search { flex: 1 1 100%; }
   .inbox-item-time { margin-left: 0; width: 100%; }
+  .inbox-archive-btn,
+  .inbox-restore-btn { margin-left: 0; min-height: 34px; }
+  #inboxArchiveDialog .actions button { flex: 1 1 120px; min-height: 36px; }
 }
