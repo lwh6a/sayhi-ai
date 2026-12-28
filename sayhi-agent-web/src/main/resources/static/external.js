@@ -1560,6 +1560,7 @@
     state.queued = false;
     state.pendingHash = '';
     closeConfirm();
+    if (window.SayHiExternalAtlas) window.SayHiExternalAtlas.destroy();
     setViewMode('inbox');
     var validBuckets = { all: true, pending_approval: true, running: true, attention: true, history: true };
     state.inboxProjectFilter = projectFilter || '';
@@ -1669,6 +1670,7 @@
     state.queued = false;
     state.pendingHash = '';
     closeConfirm();
+    if (window.SayHiExternalAtlas) window.SayHiExternalAtlas.destroy();
     setViewMode('error');
     document.title = (info.title || '目标不可用') + ' · 外部执行';
 
@@ -1952,6 +1954,10 @@
     qs('aggregate').hidden = true;
     qs('aggregateJump').hidden = true;
     qs('approval').classList.remove('needs-attention');
+    if (window.SayHiExternalAtlas) {
+      if (key) window.SayHiExternalAtlas.resetScope('detail:' + key);
+      else window.SayHiExternalAtlas.destroy();
+    }
     resetSectionDrawers();
   }
 
@@ -2163,6 +2169,38 @@
     a.events = events;
   }
 
+  function renderAtlas(d, aggregate, evList) {
+    if (!window.SayHiExternalAtlas || !detailFresh(d)) return;
+    var pid = (d.project && d.project.projectId) || '';
+    var rid = (d.run && d.run.runId) || '';
+    var extId = (d.project && d.project.externalId) || '';
+    var parentId = (d.run && d.run.parentRunId) || '';
+    var scopeKey = [pid, rid, extId, parentId, state.activeViewKey].join('::');
+    var sit = computeSituation(d, aggregate, evList);
+    window.SayHiExternalAtlas.update({
+      scopeKey: scopeKey,
+      detail: d,
+      aggregate: aggregate,
+      events: evList,
+      situation: sit,
+      designResume: deriveDesignReadDeniedSummary(d, sit),
+      targetInfo: describeTargetIdentity(d),
+      bridges: {
+        openDiff: function () { revealSection('#diff', true); },
+        openApproval: function () { revealSection('#approval', true); },
+        openReview: function () { revealSection('#review', true); },
+        openStages: function () { revealSection('#stages', true); },
+        openTimeline: function () { revealSection('#timeline', true); },
+        openAggregate: function () { revealSection('#aggregate', true); },
+        openRun: function (targetProjectId, targetRunId, hash) {
+          if (targetProjectId && targetRunId) {
+            navigateToDetail(targetProjectId, targetRunId, hash || '', false);
+          }
+        }
+      }
+    });
+  }
+
   function render(d, aggregate) {
     if (arguments.length < 2) {
       aggregate = state.aggregate; // 审批后的局部刷新不改变当前汇总模式
@@ -2183,6 +2221,7 @@
     renderDiff(d);
     renderReview(d);
     renderFiles(d);
+    renderAtlas(d, aggregate, evList);
   }
 
   function dl(pairs) {

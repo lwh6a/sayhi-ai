@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>外部执行 · 协作工作台</title>
 <link rel="stylesheet" href="/external.css">
+<link rel="stylesheet" href="/external-atlas.css">
 </head>
 <body>
 <header class="top">
@@ -25,6 +26,7 @@
 
 <nav id="detailNav" class="quick" aria-label="分区跳转" hidden>
   <div class="quick-inner">
+    <a href="#externalAtlasMount">运行图</a>
     <a href="#summary">概览</a>
     <a href="#timeline">执行经过</a>
     <a href="#approval">人工审批</a>
@@ -42,6 +44,8 @@
   <section id="detailError" class="card target-error-card" aria-label="目标工单不可用" hidden></section>
 
   <div id="detailView" class="detail-view" hidden>
+  <section id="externalAtlasMount" class="atlas-root" aria-label="动态运行图" hidden></section>
+
   <section class="card hero" id="summary" aria-label="当前任务概览">
     <div class="body"></div>
   </section>
@@ -188,6 +192,8 @@
 </dialog>
 
 <script src="/external-inbox.js" defer></script>
+<script src="/external-atlas-data.js" defer></script>
+<script src="/external-atlas.js" defer></script>
 <script src="/external.js" defer></script>
 </body>
 </html>

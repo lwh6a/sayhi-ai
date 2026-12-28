@@ -1,0 +1,1453 @@
+/* 外部工作台动态运行图样式表：严格限定在 .atlas-root 作用域，三套主题（深蓝泳道 / 暖白架构 / 深青八图），零污染原工作台。 */
+
+.atlas-root {
+  /* 默认视图「执行泳道」：深蓝色主题 */
+  --at-base: #071a30;
+  --at-deep: #091e38;
+  --at-plate: #0d2943;
+  --at-ink: #f4f9ff;
+  --at-sub: #adc5dd;
+  --at-mut: #86a5c0;
+  --at-line: #26415c;
+  --at-aqua: #54e4f5;
+  --at-blue: #6fbaff;
+  --at-lilac: #c2a5ff;
+  --at-amber: #ffbe6b;
+  --at-gold: #ffd46a;
+  --at-mint: #5de4b0;
+  --at-bad: #ff7a66;
+  --at-purple: #9daeff;
+  --at-darkink: #071b30;
+  --at-mist: #79dbea;
+  --at-sans: "PingFang SC", "Microsoft YaHei", Inter, system-ui, -apple-system, sans-serif;
+  --at-mono: "SFMono-Regular", "Cascadia Code", ui-monospace, Menlo, monospace;
+
+  color: var(--at-ink);
+  font: 13.5px/1.45 var(--at-sans);
+  -webkit-font-smoothing: antialiased;
+  isolation: isolate;
+  width: 100%;
+  min-width: 0;
+  scroll-margin-top: 64px;
+}
+
+/* 视图二「协作架构」：暖白底、柔和彩色块 */
+.atlas-root[data-mode="map"] {
+  --at-base: #faf8f3;
+  --at-deep: #f4efe6;
+  --at-plate: #fffefa;
+  --at-ink: #162938;
+  --at-sub: #405565;
+  --at-mut: #5b7180;
+  --at-line: #d4dad4;
+  --at-aqua: #0b7c80;
+  --at-blue: #2965af;
+  --at-lilac: #7252a6;
+  --at-amber: #b46a0d;
+  --at-gold: #b87c00;
+  --at-mint: #127a5c;
+  --at-bad: #c24231;
+  --at-purple: #5754ad;
+  --at-darkink: #ffffff;
+  --at-mist: #3b828a;
+}
+
+/* 视图三「八图总览」：深青色主题 */
+.atlas-root[data-mode="scope"] {
+  --at-base: #051e2c;
+  --at-deep: #092535;
+  --at-plate: #0b3042;
+  --at-line: #254d60;
+  --at-blue: #7cc8ff;
+  --at-mist: #5ce6dc;
+}
+
+.atlas-root * {
+  box-sizing: border-box;
+}
+
+.atlas-root [hidden] {
+  display: none !important;
+}
+
+.atlas-root button,
+.atlas-root input {
+  font: inherit;
+  margin: 0;
+  color: inherit;
+}
+
+.atlas-root button {
+  background: none;
+  border: 0;
+  padding: 0;
+  text-align: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.atlas-root button:disabled,
+.atlas-root input:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.atlas-root :is(button, input, summary):focus-visible {
+  outline: 2px solid var(--at-aqua);
+  outline-offset: 2px;
+}
+
+.atlas-root svg {
+  display: block;
+}
+
+.atlas-root .at-ico {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.atlas-root .at-mono {
+  font-family: var(--at-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- 外部容器 ---------- */
+.atlas-root .at-board {
+  background:
+    radial-gradient(ellipse at 10% 0%, color-mix(in srgb, var(--at-mist) 11%, transparent), transparent 46%),
+    linear-gradient(155deg, var(--at-base), var(--at-deep) 74%, var(--at-base));
+  border-radius: 16px;
+  border: 1px solid var(--at-line);
+  overflow: clip;
+  box-shadow: 0 8px 28px rgba(4, 16, 30, 0.16);
+}
+
+.atlas-root[data-mode="map"] .at-board {
+  box-shadow: 0 6px 22px rgba(22, 41, 56, 0.08);
+}
+
+/* ---------- 顶部摘要栏 ---------- */
+.atlas-root .at-top {
+  padding: 15px 16px 8px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px 16px;
+}
+
+.atlas-root .at-top-left {
+  flex: 1 1 380px;
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.atlas-root .at-brand {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.atlas-root .at-brand-svg {
+  width: 24px;
+  height: 16px;
+  color: var(--at-aqua);
+  flex: none;
+}
+
+.atlas-root .at-brand-name {
+  font: 700 11px/1.2 var(--at-mono);
+  letter-spacing: 0.12em;
+  color: var(--at-aqua);
+}
+
+.atlas-root .at-brand-mode {
+  color: var(--at-sub);
+  font-size: 11px;
+  border-left: 1px solid var(--at-line);
+  padding-left: 8px;
+}
+
+.atlas-root .at-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 550;
+  border: 1px solid var(--at-line);
+  background: color-mix(in srgb, var(--at-plate) 85%, transparent);
+  color: var(--at-sub);
+  white-space: nowrap;
+}
+
+.atlas-root .at-pill.is-run {
+  color: var(--at-aqua);
+  border-color: color-mix(in srgb, var(--at-aqua) 45%, var(--at-line));
+  background: color-mix(in srgb, var(--at-aqua) 12%, var(--at-plate));
+}
+
+.atlas-root .at-pill.is-done {
+  color: var(--at-mint);
+  border-color: color-mix(in srgb, var(--at-mint) 45%, var(--at-line));
+  background: color-mix(in srgb, var(--at-mint) 12%, var(--at-plate));
+}
+
+.atlas-root .at-pill.is-gold {
+  color: var(--at-gold);
+  border-color: color-mix(in srgb, var(--at-gold) 52%, var(--at-line));
+  background: color-mix(in srgb, var(--at-gold) 14%, var(--at-plate));
+}
+
+.atlas-root .at-pill.is-bad {
+  color: var(--at-bad);
+  border-color: color-mix(in srgb, var(--at-bad) 50%, var(--at-line));
+  background: color-mix(in srgb, var(--at-bad) 13%, var(--at-plate));
+}
+
+.atlas-root .at-pill.is-info {
+  color: var(--at-blue);
+  border-color: color-mix(in srgb, var(--at-blue) 45%, var(--at-line));
+}
+
+.atlas-root .at-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  display: inline-block;
+}
+
+.atlas-root .at-status-badge.is-run .at-dot {
+  animation: atPulse 1.8s ease-in-out infinite;
+}
+
+@keyframes atPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.75); }
+}
+
+.atlas-root .at-goal-block {
+  display: grid;
+  gap: 3px;
+}
+
+.atlas-root .at-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.3;
+  color: var(--at-ink);
+  overflow-wrap: anywhere;
+}
+
+.atlas-root .at-goal {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--at-sub);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.atlas-root .at-link-btn {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--at-aqua);
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+
+.atlas-root .at-link-btn:hover {
+  background: color-mix(in srgb, var(--at-aqua) 12%, transparent);
+}
+
+.atlas-root .at-top-meta {
+  display: grid;
+  gap: 5px;
+  justify-items: end;
+  flex: none;
+}
+
+.atlas-root .at-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+}
+
+.atlas-root .at-meta-k {
+  color: var(--at-mut);
+}
+
+.atlas-root .at-meta-v {
+  color: var(--at-ink);
+}
+
+/* ---------- 视图切换栏 ---------- */
+.atlas-root .at-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 4px 16px 0;
+  border-bottom: 1px solid var(--at-line);
+}
+
+.atlas-root .at-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 18px;
+}
+
+.atlas-root .at-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 2px 11px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--at-sub);
+  white-space: nowrap;
+}
+
+.atlas-root .at-tab:hover {
+  color: var(--at-ink);
+}
+
+.atlas-root .at-tab[aria-selected="true"] {
+  color: var(--at-aqua);
+}
+
+.atlas-root .at-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  background: var(--at-aqua);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--at-aqua) 45%, transparent);
+}
+
+.atlas-root .at-nav-hint {
+  font-size: 11.5px;
+  color: var(--at-mut);
+  white-space: nowrap;
+}
+
+/* ---------- 共用时间轴 ---------- */
+.atlas-root .at-player {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px 9px;
+  padding: 10px 16px 8px;
+}
+
+.atlas-root .at-play-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--at-aqua);
+  color: var(--at-darkink);
+  flex: none;
+  box-shadow: 0 0 12px color-mix(in srgb, var(--at-aqua) 28%, transparent);
+}
+
+.atlas-root .at-ctrl-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  color: var(--at-sub);
+  border: 1px solid transparent;
+  flex: none;
+}
+
+.atlas-root .at-ctrl-btn:hover:not(:disabled) {
+  color: var(--at-ink);
+  border-color: var(--at-line);
+  background: color-mix(in srgb, var(--at-plate) 75%, transparent);
+}
+
+.atlas-root .at-counter {
+  font-size: 12px;
+  color: var(--at-sub);
+  white-space: nowrap;
+}
+
+.atlas-root .at-counter strong {
+  color: var(--at-aqua);
+  font-size: 14px;
+}
+
+.atlas-root .at-seek {
+  flex: 1 1 160px;
+  min-width: 90px;
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 28px;
+}
+
+.atlas-root .at-notches {
+  position: absolute;
+  inset: 0 6px;
+  pointer-events: none;
+}
+
+.atlas-root .at-notch {
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 2.5px;
+  height: 10px;
+  border-radius: 2px;
+  opacity: 0.9;
+}
+
+.atlas-root .at-notch.is-bad {
+  background: var(--at-bad);
+  height: 15px;
+  width: 3px;
+}
+
+.atlas-root .at-notch.is-gold {
+  background: var(--at-gold);
+  height: 15px;
+  width: 3px;
+}
+
+.atlas-root .at-notch.is-mint {
+  background: var(--at-mint);
+}
+
+.atlas-root .at-slider {
+  position: relative;
+  appearance: none;
+  width: 100%;
+  height: 24px;
+  background:
+    linear-gradient(
+      to right,
+      var(--at-aqua) var(--at-pos, 0%),
+      color-mix(in srgb, var(--at-sub) 25%, transparent) var(--at-pos, 0%)
+    ) 50% 50% / 100% 3px no-repeat;
+  cursor: pointer;
+}
+
+.atlas-root .at-slider::-webkit-slider-thumb {
+  appearance: none;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--at-ink);
+  border: 3px solid var(--at-aqua);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--at-aqua) 45%, transparent);
+}
+
+.atlas-root .at-slider::-moz-range-thumb {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--at-ink);
+  border: 3px solid var(--at-aqua);
+}
+
+.atlas-root .at-speed-btn {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--at-line);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--at-sub);
+}
+
+.atlas-root .at-speed-btn:hover {
+  color: var(--at-ink);
+  border-color: var(--at-aqua);
+}
+
+.atlas-root .at-anom-btn {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--at-bad);
+  border: 1px solid color-mix(in srgb, var(--at-bad) 36%, var(--at-line));
+  background: color-mix(in srgb, var(--at-bad) 10%, var(--at-base));
+}
+
+.atlas-root .at-live-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--at-darkink);
+  background: var(--at-aqua);
+  box-shadow: 0 0 12px color-mix(in srgb, var(--at-aqua) 34%, transparent);
+}
+
+.atlas-root .at-live-btn .at-ico {
+  width: 11px;
+  height: 11px;
+}
+
+/* ---------- 公共画布容器 ---------- */
+.atlas-root .at-scene {
+  position: relative;
+  padding: 6px 16px 10px;
+  min-width: 0;
+}
+
+.atlas-root .at-scene::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image: radial-gradient(circle, color-mix(in srgb, var(--at-mist) 12%, transparent) 0.7px, transparent 1px);
+  background-size: 16px 16px;
+  pointer-events: none;
+}
+
+.atlas-root .at-empty-stage {
+  position: relative;
+  padding: 34px 16px;
+  text-align: center;
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  border: 1px dashed var(--at-line);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--at-plate) 55%, transparent);
+}
+
+.atlas-root .at-empty-ico {
+  width: 34px;
+  height: 34px;
+  color: var(--at-mut);
+}
+
+.atlas-root .at-empty-stage strong {
+  font-size: 14px;
+  color: var(--at-ink);
+}
+
+.atlas-root .at-empty-stage p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--at-sub);
+  max-width: 480px;
+}
+
+/* ---------- 视图一：执行泳道 ---------- */
+.atlas-root .at-sticky-heads {
+  position: sticky;
+  top: 42px;
+  z-index: 4;
+  padding: 4px 0 6px;
+  background: linear-gradient(180deg, var(--at-base) 82%, transparent);
+}
+
+.atlas-root .at-head-grid {
+  display: grid;
+  gap: 5px;
+}
+
+.atlas-root .at-col-head {
+  display: grid;
+  justify-items: center;
+  gap: 2px;
+  padding: 7px 4px;
+  border-radius: 9px;
+  color: var(--tone);
+  background: linear-gradient(145deg, color-mix(in srgb, var(--tone) 20%, var(--at-base)), color-mix(in srgb, var(--tone) 9%, var(--at-base)));
+  border: 1px solid color-mix(in srgb, var(--tone) 42%, var(--at-base));
+}
+
+.atlas-root .at-col-head.is-active {
+  border-color: var(--tone);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--tone) 20%, transparent);
+}
+
+.atlas-root .at-col-head-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 13px;
+}
+
+.atlas-root .at-col-cnt {
+  font-size: 10.5px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--tone) 18%, var(--at-base));
+  color: var(--at-ink);
+}
+
+.atlas-root .at-col-head small {
+  font-size: 10.5px;
+  color: color-mix(in srgb, var(--tone) 38%, var(--at-ink));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.atlas-root .at-narrow-head {
+  display: flex;
+  align-items: center;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--at-line);
+}
+
+.atlas-root .at-narrow-tracks {
+  display: flex;
+  flex: none;
+}
+
+.atlas-root .at-tiny-head {
+  text-align: center;
+  font-size: 10.5px;
+  font-weight: 650;
+  color: var(--tone);
+}
+
+.atlas-root .at-narrow-label {
+  font-size: 11px;
+  color: var(--at-mut);
+  padding-left: 8px;
+}
+
+.atlas-root .at-flow-stage {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+}
+
+.atlas-root .at-lane-bg {
+  position: absolute;
+  border-radius: 9px;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--tone) 8%, var(--at-base)), color-mix(in srgb, var(--tone) 4%, var(--at-base)));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone) 12%, transparent);
+  pointer-events: none;
+}
+
+.atlas-root .at-lane-bg.is-active {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--tone) 14%, var(--at-base)), color-mix(in srgb, var(--tone) 6%, var(--at-base)));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone) 32%, transparent);
+}
+
+.atlas-root .at-flow-svg {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.atlas-root .at-node {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 3px 6px;
+  border-radius: 8px;
+  white-space: nowrap;
+  background: linear-gradient(145deg, color-mix(in srgb, var(--tone) 18%, var(--at-base)), color-mix(in srgb, var(--tone) 9%, var(--at-base)));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone) 56%, var(--at-base));
+  transition: box-shadow 0.2s ease, transform 0.15s ease;
+}
+
+.atlas-root .at-node b {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--at-ink);
+  line-height: 1.2;
+}
+
+.atlas-root .at-node em {
+  font-style: normal;
+  font-size: 10.5px;
+  color: color-mix(in srgb, var(--tone) 45%, var(--at-ink));
+  line-height: 1.15;
+}
+.atlas-root .at-node b, .atlas-root .at-node em { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+
+.atlas-root .at-node-ord {
+  position: absolute;
+  top: -7px;
+  left: -6px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  font-size: 10.5px;
+  font-weight: 750;
+  color: var(--at-darkink);
+  background: var(--tone);
+  box-shadow: 0 0 0 2px var(--at-base);
+}
+
+.atlas-root .at-node-sub {
+  position: absolute;
+  top: -6px;
+  right: -5px;
+  padding: 0 4px;
+  height: 15px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 700;
+  background: var(--at-blue);
+  color: var(--at-darkink);
+  box-shadow: 0 0 0 1.5px var(--at-base);
+}
+
+.atlas-root .at-node.is-after {
+  opacity: 0.56;
+}
+
+.atlas-root .at-node.is-after .at-node-ord {
+  background: var(--at-plate);
+  color: var(--tone);
+  box-shadow: inset 0 0 0 1px var(--tone), 0 0 0 2px var(--at-base);
+}
+
+.atlas-root .at-node.is-live {
+  box-shadow: inset 0 0 0 1.8px var(--tone), 0 0 0 4px color-mix(in srgb, var(--tone) 24%, transparent);
+}
+
+.atlas-root .at-node.is-group {
+  border: 1.5px dashed color-mix(in srgb, var(--tone) 68%, var(--at-base));
+  box-shadow: none;
+}
+
+.atlas-root .at-node[aria-pressed="true"],
+.atlas-root .at-node:hover {
+  z-index: 3;
+  box-shadow:
+    inset 0 0 0 2px var(--tone),
+    0 0 0 3px color-mix(in srgb, var(--tone) 22%, transparent),
+    0 0 18px color-mix(in srgb, var(--tone) 32%, transparent);
+  background: linear-gradient(135deg, color-mix(in srgb, var(--tone) 36%, var(--at-base)), color-mix(in srgb, var(--tone) 16%, var(--at-base)));
+}
+
+.atlas-root .at-collapse-tag {
+  position: absolute;
+  z-index: 3;
+  font-size: 10.5px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--at-plate);
+  border: 1px solid var(--at-line);
+  color: var(--at-sub);
+  white-space: nowrap;
+}
+
+.atlas-root .at-collapse-tag:hover {
+  color: var(--at-aqua);
+  border-color: var(--at-aqua);
+}
+
+/* 窄屏双轨节点 */
+.atlas-root .at-dot-node {
+  position: absolute;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font: 700 10.5px/1 var(--at-mono);
+  background: var(--tone);
+  color: var(--at-darkink);
+  box-shadow: 0 0 0 2px var(--at-base);
+}
+
+.atlas-root .at-dot-node.is-after {
+  background: var(--at-plate);
+  color: var(--tone);
+  box-shadow: inset 0 0 0 1.4px var(--tone), 0 0 0 2px var(--at-base);
+}
+
+.atlas-root .at-dot-node[aria-pressed="true"] {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--tone) 32%, transparent), 0 0 14px color-mix(in srgb, var(--tone) 45%, transparent);
+}
+
+.atlas-root .at-narrow-note {
+  position: absolute;
+  height: 46px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  display: grid;
+  align-content: center;
+  gap: 2px;
+  border: 1px solid color-mix(in srgb, var(--tone) 26%, var(--at-line));
+  background: color-mix(in srgb, var(--tone) 7%, var(--at-plate));
+}
+
+.atlas-root .at-narrow-note[aria-pressed="true"] {
+  border-color: var(--tone);
+  background: color-mix(in srgb, var(--tone) 18%, var(--at-plate));
+}
+
+.atlas-root .at-narrow-note b {
+  font-size: 12px;
+  color: var(--at-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.atlas-root .at-narrow-note small {
+  font-size: 10.5px;
+  color: var(--at-sub);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 分页栏与图例 */
+.atlas-root .at-pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px 12px;
+  padding: 10px 0 4px;
+  font-size: 12px;
+  color: var(--at-sub);
+}
+
+.atlas-root .at-pager-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--at-line);
+  background: var(--at-plate);
+  color: var(--at-ink);
+}
+
+.atlas-root .at-pager-btn.is-accent {
+  border-color: var(--at-aqua);
+  color: var(--at-aqua);
+}
+
+.atlas-root .at-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  padding: 10px 2px 2px;
+  font-size: 11.5px;
+  color: var(--at-sub);
+}
+
+.atlas-root .at-leg-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.atlas-root .at-leg-item i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+.atlas-root .at-leg-right {
+  margin-left: auto;
+  color: var(--at-mut);
+}
+
+/* ---------- 视图二：协作架构（暖白主题） ---------- */
+.atlas-root .at-map-grid {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(155px, 0.85fr) 56px minmax(260px, 1.45fr) 56px minmax(155px, 0.85fr);
+  align-items: start;
+  gap: 6px;
+  padding: 8px 0 6px;
+}
+
+.atlas-root .at-map-grid.is-slim {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+.atlas-root .at-map-wing,
+.atlas-root .at-map-spine {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.atlas-root .at-map-bridge {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.atlas-root .at-bridge-item {
+  display: grid;
+  justify-items: center;
+  gap: 2px;
+}
+
+.atlas-root .at-bridge-label {
+  font-size: 10.5px;
+  color: var(--at-sub);
+  white-space: nowrap;
+}
+
+.atlas-root .at-map-panel {
+  border-radius: 12px;
+  padding: 10px 10px 11px;
+  border: 1px solid color-mix(in srgb, var(--tone) 38%, var(--at-line));
+  background: color-mix(in srgb, var(--tone) 6%, var(--at-plate));
+  display: grid;
+  gap: 7px;
+}
+
+.atlas-root .at-map-panel.is-current {
+  border-color: var(--tone);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--tone) 16%, transparent);
+}
+
+.atlas-root .at-map-panel-title {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--tone);
+}
+
+.atlas-root .at-map-panel-title em {
+  margin-left: auto;
+  font-style: normal;
+  font-size: 11px;
+  color: var(--at-sub);
+}
+
+.atlas-root .at-map-chip {
+  display: grid;
+  gap: 3px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--tone) 24%, var(--at-line));
+  background: var(--at-plate);
+  text-align: left;
+}
+
+.atlas-root .at-map-chip:hover {
+  border-color: var(--tone);
+}
+
+.atlas-root .at-map-chip.is-warn {
+  border-color: color-mix(in srgb, var(--at-bad) 50%, var(--at-line));
+  background: color-mix(in srgb, var(--at-bad) 6%, var(--at-plate));
+}
+
+.atlas-root .at-map-chip b {
+  font-size: 12px;
+  color: var(--at-ink);
+  overflow-wrap: anywhere;
+}
+
+.atlas-root .at-map-chip small {
+  font-size: 11px;
+  color: var(--at-sub);
+}
+
+.atlas-root .at-map-chip-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+
+.atlas-root .at-mini-bar {
+  display: block;
+  width: 100%;
+  height: 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--tone) 15%, var(--at-deep));
+  overflow: hidden;
+}
+
+.atlas-root .at-mini-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: 4px;
+  background: var(--tone);
+}
+
+.atlas-root .at-map-empty {
+  padding: 10px 8px;
+  border-radius: 8px;
+  border: 1px dashed var(--at-line);
+  font-size: 11.5px;
+  color: var(--at-mut);
+  text-align: center;
+}
+
+.atlas-root .at-map-note {
+  font-size: 11px;
+  color: var(--at-mut);
+  text-align: center;
+}
+
+.atlas-root .at-map-action {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--tone);
+  text-align: center;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--tone) 38%, var(--at-line));
+  background: var(--at-plate);
+}
+
+.atlas-root .at-map-node {
+  position: relative;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  border: 1px solid color-mix(in srgb, var(--tone) 46%, var(--at-line));
+  background: linear-gradient(135deg, color-mix(in srgb, var(--tone) 11%, var(--at-plate)), var(--at-plate));
+  color: var(--tone);
+}
+
+.atlas-root .at-map-node.is-current {
+  border-color: var(--tone);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--tone) 18%, transparent);
+}
+
+.atlas-root .at-map-node.is-inactive {
+  opacity: 0.65;
+}
+
+.atlas-root .at-map-node-ico {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+  background: color-mix(in srgb, var(--tone) 14%, var(--at-plate));
+  border: 1px solid color-mix(in srgb, var(--tone) 30%, transparent);
+  flex: none;
+}
+
+.atlas-root .at-map-node-txt {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.atlas-root .at-map-node-txt b {
+  font-size: 13.5px;
+  color: var(--at-ink);
+}
+
+.atlas-root .at-map-node-txt small {
+  font-size: 11.5px;
+  color: var(--at-sub);
+  overflow-wrap: anywhere;
+}
+
+.atlas-root .at-map-pin {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--tone);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--tone) 18%, transparent);
+}
+
+.atlas-root .at-spine-arrow {
+  display: grid;
+  justify-items: center;
+  position: relative;
+}
+
+.atlas-root .at-spine-arrow-label {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(16px, -50%);
+  font-size: 11px;
+  color: var(--at-sub);
+  white-space: nowrap;
+}
+
+.atlas-root .at-map-roles-box {
+  padding: 12px;
+  border-radius: 13px;
+  border: 1px solid color-mix(in srgb, var(--at-blue) 32%, var(--at-line));
+  background: color-mix(in srgb, var(--at-blue) 4%, var(--at-plate));
+  display: grid;
+  gap: 8px;
+}
+
+.atlas-root .at-map-roles-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--at-ink);
+}
+
+.atlas-root .at-map-roles-list {
+  display: grid;
+  gap: 4px;
+}
+
+.atlas-root .at-map-loops {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px dashed color-mix(in srgb, var(--at-bad) 35%, var(--at-line));
+}
+
+.atlas-root .at-loop-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--at-bad);
+  border: 1px solid color-mix(in srgb, var(--at-bad) 45%, var(--at-line));
+  background: color-mix(in srgb, var(--at-bad) 9%, var(--at-plate));
+}
+
+.atlas-root .at-map-bottom-split {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+/* ---------- 视图三：八图总览（深青主题 · 宽屏 2×4） ---------- */
+.atlas-root .at-scope-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 4px 0 10px;
+}
+
+.atlas-root .at-scope-note {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--at-mut);
+}
+
+.atlas-root .at-wall {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.atlas-root .at-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 11px 12px 10px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--hue) 32%, var(--at-line));
+  background: linear-gradient(150deg, color-mix(in srgb, var(--hue) 8%, var(--at-plate)), var(--at-plate) 76%);
+  min-width: 0;
+}
+
+.atlas-root .at-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.atlas-root .at-card-idx {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--hue);
+  border: 1px solid color-mix(in srgb, var(--hue) 44%, var(--at-plate));
+  background: color-mix(in srgb, var(--hue) 10%, var(--at-plate));
+  flex: none;
+}
+
+.atlas-root .at-card-titles {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+.atlas-root .at-card-titles b {
+  font-size: 14px;
+  color: var(--at-ink);
+  line-height: 1.2;
+}
+
+.atlas-root .at-card-titles em {
+  font-style: normal;
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--at-sub);
+}
+
+.atlas-root .at-card-badge {
+  margin-left: auto;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--at-gold);
+  white-space: nowrap;
+}
+
+.atlas-root .at-card-viz {
+  width: 100%;
+  border-radius: 8px;
+  padding: 2px 0;
+}
+
+.atlas-root .at-card-viz:hover {
+  background: color-mix(in srgb, var(--hue) 7%, transparent);
+}
+
+.atlas-root .at-mini-svg {
+  width: 100%;
+  height: auto;
+  max-height: 126px;
+}
+
+.atlas-root .at-card-headline {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--hue);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.atlas-root .at-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed color-mix(in srgb, var(--hue) 26%, var(--at-plate));
+  font-size: 11.5px;
+  color: var(--at-sub);
+}
+
+.atlas-root .at-card-link {
+  color: var(--at-aqua);
+  font-weight: 600;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+/* ---------- 节点详情抽屉 ---------- */
+.atlas-root .at-detail {
+  padding: 12px 16px 14px;
+  border-top: 1px solid color-mix(in srgb, var(--focus, var(--at-aqua)) 30%, var(--at-line));
+  background: color-mix(in srgb, var(--focus, var(--at-aqua)) 5%, var(--at-deep));
+  box-shadow: inset 3px 0 0 var(--focus, var(--at-aqua));
+  display: grid;
+  gap: 7px;
+}
+
+.atlas-root .at-detail-empty {
+  font-size: 12.5px;
+  color: var(--at-sub);
+}
+
+.atlas-root .at-detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.atlas-root .at-detail-head strong {
+  font-size: 14px;
+  color: var(--focus, var(--at-aqua));
+}
+
+.atlas-root .at-detail-actor {
+  font-size: 12.5px;
+  color: var(--at-ink);
+  font-weight: 550;
+}
+
+.atlas-root .at-detail-time {
+  font-size: 11.5px;
+  color: var(--at-sub);
+}
+
+.atlas-root .at-detail-usage {
+  margin-left: auto;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--at-ink);
+}
+
+.atlas-root .at-detail-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--at-ink);
+  overflow-wrap: anywhere;
+}
+
+.atlas-root .at-detail-summary {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--at-sub);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+.atlas-root .at-detail-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding-top: 6px;
+  border-top: 1px solid var(--at-line);
+}
+
+.atlas-root .at-detail-totals {
+  font-size: 11.5px;
+  color: var(--at-sub);
+}
+
+.atlas-root .at-detail-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.atlas-root .at-tech-fold {
+  border-top: 1px dashed var(--at-line);
+  padding-top: 6px;
+}
+
+.atlas-root .at-tech-fold summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  color: var(--at-mut);
+  user-select: none;
+}
+
+.atlas-root .at-tech-dl {
+  margin: 7px 0 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 12px;
+  font-size: 11.5px;
+}
+
+.atlas-root .at-tech-dl dt {
+  color: var(--at-mut);
+}
+
+.atlas-root .at-tech-dl dd {
+  margin: 0;
+  color: var(--at-ink);
+  overflow-wrap: anywhere;
+}
+
+/* ---------- 响应式与窄屏适配 ---------- */
+@media (max-width: 720px) {
+  .atlas-root .at-wall {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .atlas-root .at-map-bottom-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .atlas-root .at-top-meta {
+    justify-items: start;
+  }
+  .atlas-root .at-nav-hint {
+    display: none;
+  }
+  .atlas-root .at-scope-note {
+    margin-left: 0;
+    width: 100%;
+  }
+  .atlas-root .at-detail-usage {
+    margin-left: 0;
+    width: 100%;
+  }
+}
+
+@media (max-width: 520px) {
+  .atlas-root .at-top,
+  .atlas-root .at-player,
+  .atlas-root .at-scene,
+  .atlas-root .at-detail {
+    padding-inline: 11px;
+  }
+  .atlas-root .at-nav {
+    margin-inline: 11px;
+  }
+  .atlas-root .at-tabs {
+    gap: 12px;
+  }
+  .atlas-root .at-tab {
+    font-size: 12.5px;
+  }
+}
+
+/* ---------- 尊重减少动效偏好 ---------- */
+@media (prefers-reduced-motion: reduce) {
+  .atlas-root *,
+  .atlas-root *::before,
+  .atlas-root *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
