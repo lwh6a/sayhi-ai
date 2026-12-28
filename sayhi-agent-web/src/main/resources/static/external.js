@@ -3,6 +3,10 @@
   'use strict';
 
   var state = {
+    viewMode: 'inbox',
+    activeViewKey: '',
+    enabledReady: false,
+    bound: false,
     projectId: '',
     runId: '',
     runKey: '',
@@ -24,8 +28,16 @@
     stageFilter: 'all',
     agentFilter: 'all',
     timer: null,
+    pollTick: 0,
     loading: false,
     queued: false,
+    inbox: null,
+    inboxData: null,
+    inboxLoading: false,
+    inboxQueued: false,
+    inboxProjectFilter: '',
+    inboxBucket: 'all',
+    inboxQuery: '',
     gen: 0
   };
 
@@ -322,10 +334,12 @@
   }
 
   function detailFresh(d) {
-    return !!d && d === state.detail &&
+    return state.viewMode === 'detail' &&
+      !!d && d === state.detail &&
       !!d.project && d.project.projectId === state.projectId &&
       !!d.run && d.run.runId === state.runId &&
-      state.runKey === state.projectId + '/' + state.runId;
+      state.runKey === state.projectId + '/' + state.runId &&
+      state.activeViewKey === 'detail:' + state.projectId + '/' + state.runId;
   }
 
   function isFinal(ev) {
@@ -1413,82 +1427,436 @@
     opts.headers = Object.assign({ Accept: 'application/json' }, opts.headers || {});
     var res = await fetch(path, opts);
     if (!res.ok) {
-      var msg = 'HTTP ' + res.status;
+      var detail = '';
       try {
         var text = await res.text();
-        if (text) msg += '：' + text.slice(0, 200);
+        if (text) {
+          try {
+            var parsed = JSON.parse(text);
+            detail = (parsed && (parsed.detail || parsed.message || parsed.error))
+              ? String(parsed.detail || parsed.message || parsed.error)
+              : text.slice(0, 200);
+          } catch (jsonErr) {
+            detail = text.slice(0, 200);
+          }
+        }
       } catch (e) {
         /* 忽略 */
       }
-      throw new Error(msg);
+      var err = new Error('HTTP ' + res.status + (detail ? '：' + detail : ''));
+      err.status = res.status;
+      err.detail = detail;
+      throw err;
     }
     return res.json();
   }
 
-  // ---------- 选择器 ----------
+  // ---------- 视图模式、统一收件箱与严格路由 ----------
 
-  function fillSelect(select, items, valueKey, labelFn, current) {
-    clear(select);
-    for (var i = 0; i < items.length; i += 1) {
-      var opt = el('option', null, labelFn(items[i]));
-      opt.value = items[i][valueKey];
-      select.appendChild(opt);
-    }
-    if (current) select.value = current;
-    if (!select.value && items.length) select.value = items[0][valueKey];
+  function isPlainClick(e) {
+    return e && e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey;
   }
 
-  async function loadProjects() {
-    try {
-      var projects = await api('/api/external/projects');
-      if (!projects.length) {
-        setStatus('尚未登记项目', true);
-        return;
-      }
-      fillSelect(qs('project'), projects, 'projectId', function (p) {
-        return p.projectId + (p.name && p.name !== p.projectId ? ' · ' + p.name : '');
-      }, state.projectId);
-      state.projectId = qs('project').value;
-      await loadRuns();
-    } catch (e) {
-      setStatus('读取项目失败：' + e.message, true);
-    }
+  function setViewMode(mode) {
+    state.viewMode = mode;
+    var isInbox = mode === 'inbox';
+    var isDetail = mode === 'detail';
+    var isResolving = mode === 'resolving';
+    var isError = mode === 'error';
+    if (qs('inboxView')) qs('inboxView').hidden = !isInbox;
+    if (qs('detailView')) qs('detailView').hidden = !(isDetail || isResolving);
+    if (qs('detailError')) qs('detailError').hidden = !isError;
+    if (qs('detailNav')) qs('detailNav').hidden = !isDetail;
+    if (qs('detailToolbar')) qs('detailToolbar').hidden = !isDetail;
+    if (qs('backToInbox')) qs('backToInbox').hidden = isInbox;
   }
 
-  function syncUrl(keepHash) {
-    var hash = keepHash && location.hash ? location.hash : '';
-    var url = '/external.html?project=' + encodeURIComponent(state.projectId) +
-      '&run=' + encodeURIComponent(state.runId) + hash;
+  function buildInboxUrl(project, bucket, query) {
+    var p = new URLSearchParams();
+    if (project) p.set('project', project);
+    if (bucket && bucket !== 'all') p.set('bucket', bucket);
+    if (query && String(query).trim()) p.set('q', String(query).trim());
+    var qsText = p.toString();
+    return qsText ? ('/external.html?' + qsText) : '/external.html';
+  }
+
+  function syncInboxUrl(replace) {
+    var url = buildInboxUrl(state.inboxProjectFilter, state.inboxBucket, state.inboxQuery);
     try {
-      history.replaceState(null, '', url);
+      if (replace) history.replaceState(null, '', url);
+      else history.pushState(null, '', url);
     } catch (e) {
       /* 忽略 */
     }
   }
 
-  async function loadRuns(keepHash) {
-    var projectId = state.projectId;
-    var gen = state.gen;
-    var preserve = arguments.length === 0 ? true : !!keepHash;
+  function ensureInboxController() {
+    if (state.inbox || !window.SayHiExternalInbox) return state.inbox;
+    state.inbox = window.SayHiExternalInbox.create({
+      container: qs('inboxView'),
+      helpers: {
+        num: num,
+        short: short,
+        shortTime: shortTime,
+        timeOf: timeOf,
+        statusText: statusText,
+        dotClass: dotClass,
+        stageLabel: function (s) { return label(STAGE_LABEL, s); },
+        verdictLabel: function (v) { return label(VERDICT_LABEL, v); }
+      },
+      onOpenRun: function (item, hash) {
+        if (!item || !item.projectId || !item.runId) return;
+        navigateToDetail(item.projectId, item.runId, hash || '', false);
+      },
+      onRefresh: function () {
+        loadInbox(true);
+      },
+      onProjectFilterChange: function (pid, filters) {
+        state.inboxProjectFilter = pid || '';
+        if (filters) {
+          if (typeof filters.bucket === 'string') state.inboxBucket = filters.bucket || 'all';
+          if (typeof filters.query === 'string') state.inboxQuery = filters.query;
+        }
+        syncInboxUrl(true);
+        loadInbox(true);
+      },
+      onFilterStateChange: function (filters) {
+        state.inboxBucket = (filters && filters.bucket) || 'all';
+        state.inboxQuery = (filters && filters.query) || '';
+        syncInboxUrl(true);
+      }
+    });
+    return state.inbox;
+  }
+
+  function enterInboxMode(projectFilter, bucket, query) {
+    state.gen += 1;
+    state.activeViewKey = 'inbox';
+    state.projectId = '';
+    state.runId = '';
+    state.runKey = '';
+    state.detail = null;
+    state.aggregate = null;
+    state.frozen = null;
+    state.queued = false;
+    state.pendingHash = '';
+    closeConfirm();
+    setViewMode('inbox');
+    var validBuckets = { all: true, pending_approval: true, running: true, attention: true, history: true };
+    state.inboxProjectFilter = projectFilter || '';
+    state.inboxBucket = validBuckets[bucket] ? bucket : 'all';
+    state.inboxQuery = query || '';
+    document.title = '统一收件箱 · 外部执行';
+    var ctrl = ensureInboxController();
+    if (ctrl) {
+      ctrl.setState({
+        bucket: state.inboxBucket,
+        project: state.inboxProjectFilter,
+        query: state.inboxQuery,
+        loading: true,
+        error: ''
+      });
+    }
+    setStatus('正在加载跨项目统一收件箱…', false);
+    loadInbox(true);
+  }
+
+  function navigateToInbox(projectFilter, bucket, query, replace) {
+    var url = buildInboxUrl(projectFilter || '', bucket || 'all', query || '');
     try {
-      var runs = await api('/api/external/projects/' + encodeURIComponent(projectId) + '/runs');
-      if (projectId !== state.projectId || gen !== state.gen) return;
-      if (!runs.length) {
-        clear(qs('run'));
-        setStatus('该项目还没有运行记录', true);
+      if (replace) history.replaceState(null, '', url);
+      else history.pushState(null, '', url);
+    } catch (e) {
+      /* 忽略 */
+    }
+    enterInboxMode(projectFilter || '', bucket || 'all', query || '');
+  }
+
+  async function loadInbox(manual) {
+    if (state.viewMode !== 'inbox' || state.activeViewKey !== 'inbox') return;
+    if (state.inboxLoading) {
+      if (manual) state.inboxQueued = true;
+      return;
+    }
+    state.inboxLoading = true;
+    var gen = state.gen;
+    var viewKey = state.activeViewKey;
+    var filterProj = state.inboxProjectFilter;
+    try {
+      var endpoint = filterProj
+        ? ('/api/external/inbox?project=' + encodeURIComponent(filterProj))
+        : '/api/external/inbox';
+      var data = await api(endpoint);
+      if (gen !== state.gen || viewKey !== state.activeViewKey || state.viewMode !== 'inbox') {
         return;
       }
-      fillSelect(qs('run'), runs, 'runId', function (r) {
-        return (r.title || '未命名') + ' · ' + label(STATUS_LABEL, r.state) + ' · ' + short(r.runId);
-      }, state.runId);
-      state.runId = qs('run').value;
-      syncUrl(preserve);
-      await loadDetail(true);
+      if (filterProj !== state.inboxProjectFilter) {
+        state.inboxQueued = true;
+        return;
+      }
+      state.inboxData = data;
+      var ctrl = ensureInboxController();
+      if (ctrl) {
+        ctrl.setState({
+          data: data,
+          loading: false,
+          error: '',
+          project: state.inboxProjectFilter,
+          bucket: state.inboxBucket,
+          query: state.inboxQuery
+        });
+      }
+      var c = (data && data.counts) || {};
+      var pendingNote = c.pendingApproval > 0 ? (' · 待我审批 ' + num(c.pendingApproval)) : '';
+      setStatus('统一收件箱' + pendingNote + ' · 更新于 ' + clock(), false);
     } catch (e) {
-      if (projectId === state.projectId && gen === state.gen) {
-        setStatus('读取运行列表失败：' + e.message, true);
+      if (gen !== state.gen || viewKey !== state.activeViewKey || state.viewMode !== 'inbox') {
+        return;
+      }
+      var errMsg = (e.status === 403 || e.status === 400) && filterProj
+        ? ('项目「' + filterProj + '」不可访问：' + (e.detail || e.message))
+        : ('读取统一收件箱失败：' + (e.detail || e.message));
+      var ctrlErr = ensureInboxController();
+      if (ctrlErr) {
+        ctrlErr.setState({
+          data: (e.status === 403 || e.status === 400) ? null : state.inboxData,
+          loading: false,
+          error: errMsg,
+          project: state.inboxProjectFilter
+        });
+      }
+      setStatus(errMsg, true);
+    } finally {
+      state.inboxLoading = false;
+      if (state.inboxQueued) {
+        state.inboxQueued = false;
+        if (state.viewMode === 'inbox' && state.activeViewKey === 'inbox') {
+          loadInbox(false);
+        }
       }
     }
+  }
+
+  function showTargetError(info) {
+    state.gen += 1;
+    state.activeViewKey = 'error';
+    state.projectId = '';
+    state.runId = '';
+    state.runKey = '';
+    state.detail = null;
+    state.aggregate = null;
+    state.frozen = null;
+    state.queued = false;
+    state.pendingHash = '';
+    closeConfirm();
+    setViewMode('error');
+    document.title = (info.title || '目标不可用') + ' · 外部执行';
+
+    var box = qs('detailError');
+    clear(box);
+    box.appendChild(el('h2', null, info.title || '无法打开目标工单'));
+    box.appendChild(el('p', 'summary', info.reason || '请求的工单不存在、已过期或不在当前授权范围内。'));
+
+    var rows = [];
+    if (info.projectId) rows.push(['请求项目', info.projectId]);
+    if (info.runId) rows.push(['请求工单号', info.runId]);
+    if (info.status) rows.push(['服务端状态', 'HTTP ' + info.status]);
+    if (rows.length) box.appendChild(dl(rows));
+
+    if (info.candidates && info.candidates.length) {
+      var list = el('div', 'target-error-candidates');
+      for (var i = 0; i < info.candidates.length; i += 1) {
+        var it = info.candidates[i];
+        var itemBox = el('div', 'inbox-item is-' + (it.bucket || 'history'));
+        var top = el('div', 'inbox-item-top');
+        var a = el('a', 'inbox-item-title', (it.title || '未命名任务') + ' · 项目 ' + (it.projectName || it.projectId));
+        var targetHash = info.hash || '';
+        a.href = '/external.html?project=' + encodeURIComponent(it.projectId) +
+          '&run=' + encodeURIComponent(it.runId) + targetHash;
+        (function (cand, h) {
+          a.addEventListener('click', function (e) {
+            if (!isPlainClick(e)) return;
+            e.preventDefault();
+            navigateToDetail(cand.projectId, cand.runId, h, false);
+          });
+        })(it, targetHash);
+        top.appendChild(a);
+        top.appendChild(el('span', 'pill is-mono', '工单 ' + (it.shortRunId || short(it.runId))));
+        itemBox.appendChild(top);
+        var meta = [
+          '项目 ID：' + it.projectId,
+          '状态：' + statusText(it.state),
+          it.patchSummary ? ('补丁：' + it.patchSummary) : '',
+          it.changeStat || ''
+        ].filter(Boolean).join(' · ');
+        itemBox.appendChild(el('div', 'inbox-item-note', meta));
+        list.appendChild(itemBox);
+      }
+      box.appendChild(list);
+    }
+
+    var actions = el('div', 'actions');
+    if (info.hideBack !== true) {
+      var backLink = el('a', 'btn-primary inbox-action-link', '← 返回统一收件箱');
+      backLink.href = '/external.html';
+      backLink.addEventListener('click', function (e) {
+        if (!isPlainClick(e)) return;
+        e.preventDefault();
+        if (state.enabledReady) navigateToInbox('', 'all', '', false);
+        else connectAndStart();
+      });
+      actions.appendChild(backLink);
+    }
+    if (info.retryFn) {
+      var retryBtn = el('button', 'btn-ghost', '重试加载');
+      retryBtn.type = 'button';
+      retryBtn.addEventListener('click', info.retryFn);
+      actions.appendChild(retryBtn);
+    }
+    if (actions.childNodes.length) box.appendChild(actions);
+    if (info.hideBack === true && qs('backToInbox')) qs('backToInbox').hidden = true;
+    setStatus(info.statusText || info.title || '目标工单不可用', true);
+  }
+
+  function fillSelectExact(select, items, valueKey, labelFn, current, fallbackLabel) {
+    clear(select);
+    var matched = false;
+    for (var i = 0; i < items.length; i += 1) {
+      var opt = el('option', null, labelFn(items[i]));
+      opt.value = items[i][valueKey];
+      select.appendChild(opt);
+      if (items[i][valueKey] === current) matched = true;
+    }
+    if (current && !matched) {
+      var curOpt = el('option', null, fallbackLabel || current);
+      curOpt.value = current;
+      select.insertBefore(curOpt, select.firstChild);
+    }
+    if (current) select.value = current;
+  }
+
+  /** 仅用于详情页顶部快捷选择器展示，绝不改写当前选中的 projectId/runId 或自动跳单。 */
+  async function loadDetailSwitchers(projectId, runId, gen, viewKey) {
+    try {
+      var results = await Promise.all([
+        api('/api/external/projects').catch(function () { return null; }),
+        api('/api/external/projects/' + encodeURIComponent(projectId) + '/runs').catch(function () { return null; })
+      ]);
+      if (gen !== state.gen || viewKey !== state.activeViewKey || state.viewMode !== 'detail') return;
+      if (results[0]) {
+        fillSelectExact(qs('project'), results[0], 'projectId', function (p) {
+          return p.projectId + (p.name && p.name !== p.projectId ? ' · ' + p.name : '');
+        }, projectId, projectId);
+      }
+      if (results[1]) {
+        fillSelectExact(qs('run'), results[1], 'runId', function (r) {
+          return (r.title || '未命名') + ' · ' + label(STATUS_LABEL, r.state) + ' · ' + short(r.runId);
+        }, runId, short(runId));
+      }
+    } catch (e) {
+      /* 顶部快捷选择器加载失败不影响当前工单详情 */
+    }
+  }
+
+  function enterDetailMode(projectId, runId, hash) {
+    var key = projectId + '/' + runId;
+    var viewKey = 'detail:' + key;
+    resetRun(key);
+    state.projectId = projectId;
+    state.runId = runId;
+    state.activeViewKey = viewKey;
+    state.pendingHash = hash || '';
+    setViewMode('detail');
+    showLoading();
+    document.title = '工单 ' + short(runId) + ' · 外部执行';
+    setStatus('正在读取工单 ' + short(runId) + '…', false);
+    fillSelectExact(qs('project'), [], 'projectId', function (x) { return x.projectId; }, projectId, projectId);
+    fillSelectExact(qs('run'), [], 'runId', function (x) { return x.runId; }, runId, short(runId));
+    loadDetailSwitchers(projectId, runId, state.gen, viewKey);
+    loadDetail(true);
+  }
+
+  function navigateToDetail(projectId, runId, hash, replace) {
+    var url = '/external.html?project=' + encodeURIComponent(projectId) +
+      '&run=' + encodeURIComponent(runId) + (hash || '');
+    try {
+      if (replace) history.replaceState(null, '', url);
+      else history.pushState(null, '', url);
+    } catch (e) {
+      /* 忽略 */
+    }
+    enterDetailMode(projectId, runId, hash || '');
+  }
+
+  async function resolveLegacyRunLink(runId, hash) {
+    resetRun('');
+    state.projectId = '';
+    state.runId = '';
+    state.pendingHash = '';
+    var gen = state.gen;
+    var viewKey = 'resolve:' + runId;
+    state.activeViewKey = viewKey;
+    setViewMode('resolving');
+    showLoading();
+    document.title = '核对工单 ' + short(runId) + ' · 外部执行';
+    setStatus('正在核对历史工单链接…', false);
+    try {
+      var data = await api('/api/external/inbox');
+      if (gen !== state.gen || viewKey !== state.activeViewKey || state.viewMode !== 'resolving') return;
+      var items = (data && data.items) || [];
+      var matches = [];
+      for (var i = 0; i < items.length; i += 1) {
+        if (items[i] && items[i].runId === runId) matches.push(items[i]);
+      }
+      if (matches.length === 1) {
+        navigateToDetail(matches[0].projectId, runId, hash || '', true);
+      } else if (matches.length === 0) {
+        showTargetError({
+          title: '未找到指定工单',
+          runId: runId,
+          reason: '该历史链接未携带项目标识，且在当前已授权项目中未找到此工单（可能无效、已过期，或所属项目未在外部白名单中授权）。为防止误审，系统不会自动跳转到其他工单。'
+        });
+      } else {
+        showTargetError({
+          title: '工单号命中多个项目，请明确选择',
+          runId: runId,
+          hash: hash || '',
+          reason: '该历史链接未携带项目标识，且多个已授权项目中均存在该工单号。为防止打开错项目或误批，请从下方明确点选目标工单：',
+          candidates: matches
+        });
+      }
+    } catch (e) {
+      if (gen !== state.gen || viewKey !== state.activeViewKey || state.viewMode !== 'resolving') return;
+      showTargetError({
+        title: '无法核对历史工单链接',
+        runId: runId,
+        status: e.status || '',
+        reason: e.detail || e.message,
+        retryFn: function () { resolveLegacyRunLink(runId, hash); }
+      });
+    }
+  }
+
+  function routeFromLocation() {
+    var params = new URLSearchParams(location.search);
+    var p = (params.get('project') || '').trim();
+    var r = (params.get('run') || '').trim();
+    var h = location.hash || '';
+    if (!r) {
+      enterInboxMode(p, (params.get('bucket') || '').trim(), (params.get('q') || '').trim());
+      return;
+    }
+    if (!p) {
+      resolveLegacyRunLink(r, h);
+      return;
+    }
+    if (state.viewMode === 'detail' && state.projectId === p && state.runId === r &&
+        state.activeViewKey === 'detail:' + p + '/' + r) {
+      state.pendingHash = h;
+      if (h) revealSection(h, true);
+      return;
+    }
+    enterDetailMode(p, r, h);
   }
 
   // ---------- 详情与锚点 ----------
@@ -1591,18 +1959,13 @@
     }
   }
 
-  function beginSwitch() {
-    state.pendingHash = '';
-    resetRun('');
-    showLoading();
-    setStatus('正在切换工单…', false);
-  }
-
   async function loadDetail(full) {
-    if (!state.projectId || !state.runId) return;
+    if (state.viewMode !== 'detail' || !state.projectId || !state.runId) return;
     var key = state.projectId + '/' + state.runId;
+    var viewKey = 'detail:' + key;
     if (key !== state.runKey) {
       resetRun(key);
+      state.activeViewKey = viewKey;
       showLoading();
       full = true;
     }
@@ -1621,12 +1984,25 @@
       ]);
       var d = responses[0];
       var aggregate = responses[1];
-      if (gen !== state.gen || key !== state.runKey) {
-        state.queued = true; // 切换任务后丢弃旧响应，避免串线
+      if (gen !== state.gen || key !== state.runKey || viewKey !== state.activeViewKey || state.viewMode !== 'detail') {
+        if (state.viewMode === 'detail' && state.projectId && state.runId &&
+            state.activeViewKey === 'detail:' + state.projectId + '/' + state.runId) {
+          state.queued = true; // 切换任务后丢弃旧响应，避免串线
+        }
+        return;
+      }
+      if (!d || !d.project || !d.run || d.project.projectId !== state.projectId || d.run.runId !== state.runId) {
+        showTargetError({
+          title: '返回工单身份与请求不匹配',
+          projectId: state.projectId,
+          runId: state.runId,
+          reason: '服务端返回的工单归属与当前请求不一致，已阻止渲染以防串单误批。'
+        });
         return;
       }
       state.detail = d;
       if (d.cursor) state.cursor = d.cursor;
+      document.title = (d.run.title || ('工单 ' + short(d.run.runId))) + ' · 外部执行';
       render(d, aggregate);
       checkFrozen(d);
       if (state.pendingHash) {
@@ -1636,16 +2012,53 @@
       }
       setStatus('已连接 · 更新于 ' + clock(), false);
     } catch (e) {
-      if (gen === state.gen && key === state.runKey) {
-        setStatus('连接失败，稍后自动重试：' + e.message, true);
+      if (gen !== state.gen || key !== state.runKey || viewKey !== state.activeViewKey || state.viewMode !== 'detail') {
+        if (state.viewMode === 'detail' && state.projectId && state.runId) {
+          state.queued = true;
+        }
+        return;
+      }
+      if (e.status === 400 || e.status === 403 || e.status === 404) {
+        var errTitle = e.status === 403
+          ? '无权访问该外部项目或工单'
+          : (e.status === 404 ? '工单不存在、已过期或不属于该项目' : '工单链接参数无效');
+        var errReason = e.detail || (
+          e.status === 403
+            ? '该项目未在当前 Hub 外部白名单授权范围内，或目标清单不属于该项目。'
+            : (e.status === 404
+              ? '未在所选项目下找到该工单；请确认项目与工单号是否正确。系统不会自动跳转到其他工单。'
+              : '项目或工单标识格式不合法。')
+        );
+        showTargetError({
+          title: errTitle,
+          projectId: state.projectId,
+          runId: state.runId,
+          status: e.status,
+          reason: errReason
+        });
+      } else if (!state.detail) {
+        var retryPid = state.projectId;
+        var retryRid = state.runId;
+        var retryHash = state.pendingHash || location.hash || '';
+        showTargetError({
+          title: '读取工单详情失败',
+          projectId: retryPid,
+          runId: retryRid,
+          status: e.status || '',
+          reason: e.detail || e.message,
+          retryFn: function () { enterDetailMode(retryPid, retryRid, retryHash); }
+        });
       } else {
-        state.queued = true;
+        setStatus('连接失败，稍后自动重试：' + e.message, true);
       }
     } finally {
       state.loading = false;
       if (state.queued) {
         state.queued = false;
-        loadDetail(true);
+        if (state.viewMode === 'detail' && state.projectId && state.runId &&
+            state.activeViewKey === 'detail:' + state.projectId + '/' + state.runId) {
+          loadDetail(true);
+        }
       }
     }
   }
@@ -2272,10 +2685,111 @@
     };
   }
 
+  function shortBaseName(pathText) {
+    var s = String(pathText || '').replace(/\\/g, '/').trim();
+    if (!s) return '';
+    var idx = s.lastIndexOf('/');
+    var base = idx >= 0 && idx + 1 < s.length ? s.slice(idx + 1) : s;
+    return base.length > 48 ? base.slice(0, 45) + '…' : base;
+  }
+
+  function describeTargetIdentity(d) {
+    var run = (d && d.run) || {};
+    var project = (d && d.project) || {};
+    var gate = (d && d.gate) || {};
+    var review = (d && d.review) || {};
+    var lines = (d && d.diff) || [];
+    var files = 0;
+    var adds = 0;
+    var dels = 0;
+    var sample = [];
+    var seen = Object.create(null);
+    for (var i = 0; i < lines.length; i += 1) {
+      var l = lines[i];
+      if (l.kind === 'meta' && String(l.text || '').indexOf('diff --git ') === 0) {
+        files += 1;
+        var base = shortBaseName(fileName(l.text));
+        if (base && !seen[base] && sample.length < 3) {
+          seen[base] = true;
+          sample.push(base);
+        }
+      } else if (l.kind === 'add') {
+        adds += 1;
+      } else if (l.kind === 'del') {
+        dels += 1;
+      }
+    }
+    var patchLabel = '';
+    var arts = (d && d.artifacts) || [];
+    for (var a = arts.length - 1; a >= 0; a -= 1) {
+      if (arts[a] && arts[a].kind === 'patch' && arts[a].label) {
+        patchLabel = String(arts[a].label).trim();
+        break;
+      }
+    }
+    var genericLabel = !patchLabel || patchLabel === '开发补丁' || patchLabel === '补丁' ||
+      /^patch$|^diff$|^git diff$/i.test(patchLabel);
+    var hasPatch = !!gate.patchSha256;
+    var filesText = sample.length
+      ? (sample.join('、') + (files > sample.length ? (' 等 ' + num(files) + ' 个文件') : ''))
+      : '';
+    var patchSummary = !hasPatch
+      ? '无代码补丁'
+      : ((!genericLabel && filesText)
+        ? (patchLabel + ' · ' + filesText)
+        : (filesText || (!genericLabel ? patchLabel : ('补丁 ' + short(gate.patchSha256)))));
+    var changeScope = !hasPatch
+      ? '无代码改动'
+      : (files > 0 || adds > 0 || dels > 0
+        ? (num(files) + ' 个文件 · +' + num(adds) + ' / −' + num(dels))
+        : (gate.summary || ('补丁 ' + short(gate.patchSha256))));
+    var projectLabel = project.name && project.name !== project.projectId
+      ? (project.name + ' (' + project.projectId + ')')
+      : (project.projectId || '未命名项目');
+    var reviewText = review && review.present
+      ? (label(VERDICT_LABEL, review.verdict) +
+        (review.model ? ' · ' + review.model : '') +
+        (review.blocking > 0 ? ' · 阻断 ' + num(review.blocking) + ' 条' : ''))
+      : '无有效复核回执';
+    return {
+      title: run.title || '未命名任务',
+      projectId: project.projectId || '',
+      projectLabel: projectLabel,
+      runId: run.runId || '',
+      shortRunId: short(run.runId),
+      hasPatch: hasPatch,
+      patchSha256: gate.patchSha256 || '',
+      shortPatch: short(gate.patchSha256),
+      patchSummary: patchSummary,
+      changeScope: changeScope,
+      reviewSha256: gate.reviewSha256 || '',
+      shortReview: short(gate.reviewSha256),
+      reviewText: reviewText
+    };
+  }
+
+  function buildDecisionBanner(decided, info) {
+    var approved = decided && decided.decision === 'approve';
+    var box = el('div', 'decision-banner ' + (approved ? 'is-approved' : 'is-rejected'));
+    box.appendChild(el('div', 'decision-banner-title',
+      (approved ? '已同意该工单当前版本' : '已驳回该工单当前版本') +
+      (decided.createdAt ? (' · 审批于 ' + timeOf(decided.createdAt)) : '')));
+    box.appendChild(el('div', 'decision-banner-detail',
+      '审批对象：' + info.title + ' · 项目 ' + info.projectLabel + ' · 短工单号 ' + info.shortRunId));
+    box.appendChild(el('div', 'decision-banner-detail',
+      '补丁摘要：' + info.patchSummary + '（' + info.changeScope + '） · 补丁 ' +
+      short(decided.patchSha256) + ' · 复核 ' + short(decided.reviewSha256)));
+    if (decided.note) {
+      box.appendChild(el('div', 'decision-banner-detail', '审批意见：' + decided.note));
+    }
+    return box;
+  }
+
   function renderSummary(d, aggregate, evList) {
     var body = qs('summary').querySelector('.body');
     var sit = computeSituation(d, aggregate, evList);
     var designResume = deriveDesignReadDeniedSummary(d, sit);
+    var targetInfo = describeTargetIdentity(d);
     var sig = JSON.stringify([
       d.project, d.run, d.brief, d.url, d.eventsTotal, d.waitingOn, d.autonomy,
       d.stages, d.gate, d.review, d.decisions, d.usage && d.usage.agents,
@@ -2284,15 +2798,18 @@
       sit.activeLocal ? [sit.activeLocal.attemptId, sit.activeLocal.agent, sit.activeLocal.stage] : null,
       sit.activeChild ? [sit.activeChild.runId, sit.activeChild.agent, sit.activeChild.stage, sit.activeChild.title, sit.activeChild.count] : null,
       sit.otherReadyRun && sit.otherReadyRun.run.runId,
-      designResume
+      designResume,
+      targetInfo
     ]);
     renderIfChanged('summary', sig, body, function (node) {
       var run = d.run || {};
       var project = d.project || {};
 
       var eyebrow = el('div', 'hero-eyebrow');
-      eyebrow.appendChild(el('span', null, (project.name || project.projectId || '未命名项目')));
-      eyebrow.appendChild(el('span', null, '·'));
+      eyebrow.appendChild(el('span', 'pill', '项目 ' + targetInfo.projectLabel));
+      var runPill = el('span', 'pill is-mono', '工单 ' + targetInfo.shortRunId);
+      runPill.title = '完整工单号：' + targetInfo.runId;
+      eyebrow.appendChild(runPill);
       eyebrow.appendChild(el('span', null, '阶段 ' + label(STAGE_LABEL, run.currentStage)));
       if (run.parentRunId) {
         var parentLink = el('a', 'jump', '← 返回主工单与汇总');
@@ -2372,6 +2889,25 @@
       }
       if (cta.childNodes.length) bar.appendChild(cta);
       node.appendChild(bar);
+
+      if (targetInfo.hasPatch) {
+        var idStrip = el('div', 'target-identity-strip');
+        idStrip.appendChild(el('span', 'ti-k', '补丁摘要'));
+        idStrip.appendChild(el('span', 'ti-v', targetInfo.patchSummary));
+        idStrip.appendChild(el('span', 'ti-k', '· 改动范围'));
+        idStrip.appendChild(el('span', 'ti-v', targetInfo.changeScope));
+        if (targetInfo.shortPatch) {
+          var pPill = el('span', 'pill is-mono', '补丁 ' + targetInfo.shortPatch);
+          pPill.title = '完整补丁 sha256：' + targetInfo.patchSha256;
+          idStrip.appendChild(pPill);
+        }
+        idStrip.appendChild(el('span', 'chip', '复核 ' + targetInfo.reviewText));
+        node.appendChild(idStrip);
+      }
+
+      if (sit.decided) {
+        node.appendChild(buildDecisionBanner(sit.decided, targetInfo));
+      }
 
       if (sit.activeFailNote) {
         node.appendChild(el('div', 'hero-alert', '停下原因：' + sit.activeFailNote));
@@ -4418,10 +4954,21 @@
         meta.className = 'drawer-meta';
       }
     }
-    var sig = JSON.stringify([d.gate, d.decisions]);
+    var info = describeTargetIdentity(d);
+    var sig = JSON.stringify([d.gate, d.decisions, info]);
     renderIfChanged('approval', sig, body, function (node) {
       var gate = d.gate;
-      node.appendChild(el('p', 'summary', '摘要：' + gate.summary));
+      var targetBox = dl([
+        ['任务标题', info.title],
+        ['所属项目', info.projectLabel],
+        ['短工单号', info.shortRunId + (info.runId ? '（完整：' + info.runId + '）' : '')],
+        ['补丁摘要', info.patchSummary],
+        ['改动范围', info.changeScope],
+        ['补丁校验', info.patchSha256 || '无'],
+        ['复核版本', info.reviewText + (info.reviewSha256 ? ' · ' + info.shortReview : '')]
+      ]);
+      targetBox.className = 'kv approval-target';
+      node.appendChild(targetBox);
       node.appendChild(el('p', 'warn', '审批只记录外部意见，不合并、不推送、不发布，也不授予内部执行权。'));
 
       if (gate.problems && gate.problems.length) {
@@ -4432,7 +4979,8 @@
       }
 
       if (decided) {
-        node.appendChild(el('p', 'summary', decisionText(decided) + '（当前摘要），不可重复提交。'));
+        node.appendChild(buildDecisionBanner(decided, info));
+        node.appendChild(el('p', 'warn', '当前补丁与复核版本已记录决定，不可重复提交。'));
       }
       if (gate.ready && !decided) {
         var actions = el('div', 'actions');
@@ -4478,6 +5026,7 @@
     var dlg = qs('confirm');
     state.frozen = null; // 关闭即作废，提交必须重新发起确认
     if (!dlg) return;
+    if (qs('confirmSubmit')) qs('confirmSubmit').disabled = false;
     if (dlg.close && dlg.open) dlg.close();
     else dlg.removeAttribute('open');
   }
@@ -4488,59 +5037,95 @@
     if (!d.gate || !d.gate.ready || currentDecision(d)) return;
     var dlg = qs('confirm');
     if (dlg.open) return; // 已有确认弹窗时不叠加，避免误批
-    // 冻结确认时的切换代次、项目、运行与两项完整摘要：提交只针对这一版。
+    var info = describeTargetIdentity(d);
+    // 冻结确认时的切换代次、视图键、项目、运行与两项完整摘要：提交只针对这一版。
     state.frozen = {
       gen: state.gen,
+      viewKey: state.activeViewKey,
       projectId: state.projectId,
       runId: state.runId,
       decision: decision,
       patchSha256: d.gate.patchSha256,
-      reviewSha256: d.gate.reviewSha256
+      reviewSha256: d.gate.reviewSha256,
+      title: info.title
     };
-    qs('confirmTitle').textContent = decision === 'approve' ? '确认同意' : '确认驳回';
-    qs('confirmSummary').textContent =
-      d.gate.summary + ' · 补丁 ' + d.gate.patchSha256 + ' · 复核 ' + d.gate.reviewSha256;
+    qs('confirmTitle').textContent = decision === 'approve' ? '确认同意该工单补丁' : '确认驳回该工单补丁';
+    var targetEl = qs('confirmTarget');
+    if (targetEl) {
+      clear(targetEl);
+      var rows = [
+        ['审批操作', decision === 'approve' ? '同意（approve）' : '驳回（reject）'],
+        ['任务标题', info.title],
+        ['所属项目', info.projectLabel],
+        ['短工单号', info.shortRunId + (info.runId ? '（完整：' + info.runId + '）' : '')],
+        ['补丁摘要', info.patchSummary],
+        ['改动范围', info.changeScope],
+        ['补丁校验', d.gate.patchSha256],
+        ['复核版本', info.reviewText + ' · ' + d.gate.reviewSha256]
+      ];
+      for (var i = 0; i < rows.length; i += 1) {
+        targetEl.appendChild(el('dt', null, rows[i][0]));
+        targetEl.appendChild(el('dd', null, rows[i][1]));
+      }
+    }
+    qs('confirmSummary').textContent = d.gate.summary || '';
     qs('confirmNote').value = '';
     qs('confirmAck').checked = false;
     qs('confirmError').textContent = '';
+    qs('confirmSubmit').disabled = false;
     showDialog();
   }
 
   function checkFrozen(d) {
     var f = state.frozen;
     if (!f) return;
-    var g = d.gate || {};
-    if (f.gen !== state.gen || !detailFresh(d) ||
+    var dlg = qs('confirm');
+    if (f.gen !== state.gen || f.viewKey !== state.activeViewKey || state.viewMode !== 'detail') {
+      state.frozen = null;
+      closeConfirm();
+      setStatus('视图或目标工单已切换，审批弹窗已关闭', true);
+      return;
+    }
+    var g = (d && d.gate) || {};
+    if (!detailFresh(d) ||
         f.projectId !== state.projectId || f.runId !== state.runId ||
         f.patchSha256 !== g.patchSha256 || f.reviewSha256 !== g.reviewSha256 || !g.ready || currentDecision(d)) {
       state.frozen = null;
-      closeConfirm();
-      setStatus('任务、补丁、复核或决定状态已变化，审批弹窗已关闭，请重新核对后再提交', true);
+      if (dlg && dlg.open) {
+        qs('confirmSubmit').disabled = true;
+        qs('confirmError').textContent = '后台刷新检测到补丁、复核或审批状态已变化，已锁定当前弹窗禁止提交。请点击「取消」关闭并重新核对最新状态。';
+      } else {
+        closeConfirm();
+      }
+      setStatus('补丁、复核或决定状态已变化，已阻止旧版本提交，请重新核对', true);
     }
   }
 
   async function submitDecision() {
     var f = state.frozen;
     if (!f) {
-      qs('confirmError').textContent = '确认信息已失效，请关闭后重新发起';
+      qs('confirmError').textContent = '确认信息已失效，请取消关闭后重新核对最新状态';
       return;
     }
     var d = state.detail;
     var g = (d && d.gate) || {};
-    if (f.gen !== state.gen || !detailFresh(d) || !g.ready || currentDecision(d) ||
+    if (f.gen !== state.gen || f.viewKey !== state.activeViewKey || !detailFresh(d) || !g.ready || currentDecision(d) ||
         f.projectId !== state.projectId || f.runId !== state.runId ||
         f.patchSha256 !== g.patchSha256 || f.reviewSha256 !== g.reviewSha256) {
       state.frozen = null;
-      closeConfirm();
+      qs('confirmSubmit').disabled = true;
+      qs('confirmError').textContent = '任务、补丁、复核或决定状态已变化，已阻止旧版本提交。请取消关闭后重新核对。';
       setStatus('任务、补丁、复核或决定状态已变化，请重新核对后再提交', true);
       return;
     }
     if (!qs('confirmAck').checked) {
-      qs('confirmError').textContent = '请先勾选“我已核对上面的摘要与差异”';
+      qs('confirmError').textContent = '请先勾选“我已核对上面的项目、工单号、补丁摘要与代码改动”';
       return;
     }
     var submit = qs('confirmSubmit');
     submit.disabled = true;
+    var capturedGen = f.gen;
+    var capturedViewKey = f.viewKey;
     try {
       var base = '/api/external/projects/' + encodeURIComponent(f.projectId) + '/runs/' + encodeURIComponent(f.runId);
       var saved = await api(base + '/decisions', {
@@ -4556,38 +5141,59 @@
       });
       state.frozen = null;
       closeConfirm();
-      if (saved && detailFresh(d) && g.patchSha256 === f.patchSha256 && g.reviewSha256 === f.reviewSha256) {
+      if (capturedGen === state.gen && capturedViewKey === state.activeViewKey &&
+          saved && detailFresh(d) && g.patchSha256 === f.patchSha256 && g.reviewSha256 === f.reviewSha256) {
         d.decisions = (d.decisions || []).concat(saved);
         d.run = d.run || {};
         d.run.state = saved.decision === 'approve' ? 'approved' : 'rejected';
         render(d);
+        setStatus('已记录决定（' + (saved.decision === 'approve' ? '同意' : '驳回') + ' · 工单 ' + short(f.runId) + '）', false);
+        await loadDetail(true);
       }
-      setStatus('已记录决定', false);
-      await loadDetail(true);
     } catch (e) {
-      qs('confirmError').textContent = '提交失败：' + e.message;
+      if (capturedGen !== state.gen || capturedViewKey !== state.activeViewKey) return;
+      if (e.status === 409 || e.status === 403 || e.status === 404) {
+        state.frozen = null;
+        submit.disabled = true;
+        qs('confirmError').textContent = '提交被服务端拒绝：' + (e.detail || e.message) + '。请取消关闭弹窗并重新核对最新状态。';
+        loadDetail(true);
+      } else {
+        qs('confirmError').textContent = '提交失败：' + (e.detail || e.message);
+      }
     } finally {
-      submit.disabled = false;
+      if (state.frozen && capturedGen === state.gen && capturedViewKey === state.activeViewKey) {
+        submit.disabled = false;
+      }
     }
   }
 
   // ---------- 启动 ----------
 
   function bind() {
+    if (state.bound) return;
+    state.bound = true;
+    var backInbox = qs('backToInbox');
+    if (backInbox) {
+      backInbox.addEventListener('click', function (e) {
+        if (!isPlainClick(e)) return;
+        e.preventDefault();
+        navigateToInbox('', 'all', '', false);
+      });
+    }
     qs('project').addEventListener('change', function () {
-      state.projectId = qs('project').value;
-      state.runId = '';
-      beginSwitch(); // 切换任务立即清空旧详情并作废确认，避免误批
-      loadRuns(false);
+      var nextProject = qs('project').value || '';
+      if (nextProject === state.projectId) return;
+      // 跨项目切换先回到该项目收件箱，由人明确点选工单，绝不自动跳到第一条工单。
+      navigateToInbox(nextProject, 'all', '', false);
     });
     qs('run').addEventListener('change', function () {
-      state.runId = qs('run').value;
-      beginSwitch();
-      syncUrl(false);
-      loadDetail(true);
+      var nextRun = qs('run').value || '';
+      if (!nextRun || !state.projectId || nextRun === state.runId) return;
+      navigateToDetail(state.projectId, nextRun, '', false);
     });
     qs('refresh').addEventListener('click', function () {
-      loadDetail(true);
+      if (state.viewMode === 'inbox') loadInbox(true);
+      else if (state.viewMode === 'detail') loadDetail(true);
     });
     qs('sortToggle').addEventListener('click', function () {
       state.sortOrder = state.sortOrder === 'asc' ? 'desc' : 'asc';
@@ -4643,6 +5249,7 @@
     document.addEventListener('click', function (e) {
       var a = e.target && e.target.closest ? e.target.closest('a[href^="#"]') : null;
       if (!a) return;
+      if (state.viewMode !== 'detail') return;
       var href = a.getAttribute('href');
       if (!href || href.length < 2) return;
       if (revealSection(href, true)) {
@@ -4655,7 +5262,11 @@
       }
     });
     window.addEventListener('hashchange', function () {
-      revealSection(location.hash, true);
+      if (state.viewMode === 'detail') revealSection(location.hash, true);
+    });
+    window.addEventListener('popstate', function () {
+      if (!state.enabledReady) return;
+      routeFromLocation();
     });
     qs('confirm').addEventListener('close', function () {
       state.frozen = null;
@@ -4667,29 +5278,50 @@
     });
   }
 
-  async function init() {
-    var params = new URLSearchParams(location.search);
-    state.projectId = params.get('project') || '';
-    state.runId = params.get('run') || '';
-    state.pendingHash = location.hash || '';
-    bind();
-    showLoading();
+  async function connectAndStart() {
+    setStatus('正在连接本机 Hub…', false);
     try {
       var en = await api('/api/external/enabled');
       if (!en || en.enabled !== true) {
-        setStatus('外部执行未启用：' + ((en && en.reason) || '未知'), true);
+        state.enabledReady = false;
+        showTargetError({
+          title: '外部执行工作台未启用',
+          reason: '当前本机 Hub 未启用外部工作台：' + ((en && en.reason) || '未知原因'),
+          hideBack: true,
+          retryFn: function () { connectAndStart(); }
+        });
         return;
       }
     } catch (e) {
-      setStatus('无法连接本机 Hub：' + e.message, true);
+      state.enabledReady = false;
+      showTargetError({
+        title: '无法连接本机 Hub',
+        status: e.status || '',
+        reason: e.detail || e.message,
+        hideBack: true,
+        retryFn: function () { connectAndStart(); }
+      });
       return;
     }
-    await loadProjects();
+    state.enabledReady = true;
+    routeFromLocation();
     if (state.timer) clearInterval(state.timer);
     state.timer = setInterval(function () {
       if (document.hidden) return;
-      loadDetail(false); // 轮询只补数据，不重置展开、筛选、滚动与二次确认
+      if (state.viewMode === 'detail') {
+        loadDetail(false); // 轮询只补数据，不重置展开、筛选、滚动与二次确认
+      } else if (state.viewMode === 'inbox') {
+        state.pollTick += 1;
+        if (state.pollTick % 2 === 0) {
+          loadInbox(false);
+        }
+      }
     }, 2500);
+  }
+
+  function init() {
+    bind();
+    connectAndStart();
   }
 
   init();

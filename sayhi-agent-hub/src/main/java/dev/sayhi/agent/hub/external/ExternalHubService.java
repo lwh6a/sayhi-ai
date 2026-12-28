@@ -20,12 +20,14 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -57,18 +59,38 @@ public class ExternalHubService {
   private final String mode;
   private final String dir;
   private final String projectId;
+  private final boolean extraProjectsConfigured;
+  private final Set<String> extraProjectIds;
   private final long maxFileBytes;
   private final int maxEvents;
   private final int maxDiffLines;
   private final Path root;
   private final Map<String, Map<String, ExternalHubModels.EventView>> eventCache = new ConcurrentHashMap<>();
+  private final Map<String, PatchStat> patchStatCache = new ConcurrentHashMap<>();
   private final ThreadLocal<Boolean> eventsTruncated = new ThreadLocal<>();
 
+  private record PatchStat(
+      String sha256, int files, int adds, int dels, boolean truncated, List<String> sampleFiles) {}
+
+  public ExternalHubService(
+      ObjectMapper mapper,
+      String mode,
+      String dir,
+      String projectId,
+      long maxFileBytes,
+      int maxEvents,
+      int maxDiffLines) {
+    this(mapper, mode, dir, projectId, "", maxFileBytes, maxEvents, maxDiffLines);
+  }
+
+  @Autowired
   public ExternalHubService(
       ObjectMapper mapper,
       @Value("${sayhi.hub.mode:off}") String mode,
       @Value("${SAYHI_EXTERNAL_DIR:}") String dir,
       @Value("${sayhi.hub.project-id:}") String projectId,
+      @Value("${sayhi.hub.external.extra-projects:${SAYHI_EXTERNAL_EXTRA_PROJECTS:}}")
+          String extraProjects,
       @Value("${sayhi.hub.max-file-bytes:2097152}") long maxFileBytes,
       @Value("${sayhi.hub.max-events:5000}") int maxEvents,
       @Value("${sayhi.hub.max-diff-lines:200000}") int maxDiffLines) {
@@ -76,6 +98,8 @@ public class ExternalHubService {
     this.mode = mode == null ? "off" : mode.trim();
     this.dir = dir == null ? "" : dir.trim();
     this.projectId = projectId == null ? "" : projectId.trim();
+    this.extraProjectsConfigured = extraProjects != null && !extraProjects.isBlank();
+    this.extraProjectIds = parseExtraProjects(extraProjects);
     this.maxFileBytes = maxFileBytes;
     this.maxEvents = maxEvents;
     this.maxDiffLines = maxDiffLines;
@@ -88,6 +112,30 @@ public class ExternalHubService {
       }
     }
     this.root = resolved;
+  }
+
+  private static Set<String> parseExtraProjects(String raw) {
+    if (raw == null || raw.isBlank()) {
+      return Set.of();
+    }
+    Set<String> out = new LinkedHashSet<>();
+    for (String part : raw.split(",")) {
+      String id = part == null ? "" : part.trim();
+      if (!id.isEmpty() && ID.matcher(id).matches()) {
+        out.add(id);
+      }
+    }
+    return Set.copyOf(out);
+  }
+
+  private boolean isProjectAllowed(String pid) {
+    if (pid == null || !ID.matcher(pid).matches()) {
+      return false;
+    }
+    if (projectId.isEmpty() && !extraProjectsConfigured) {
+      return true;
+    }
+    return (!projectId.isEmpty() && projectId.equals(pid)) || extraProjectIds.contains(pid);
   }
 
   public boolean isEnabled() {
@@ -114,11 +162,11 @@ public class ExternalHubService {
   }
 
   private void checkProjectAccess(String pid) {
-    if (!ID.matcher(pid).matches()) {
+    if (pid == null || !ID.matcher(pid).matches()) {
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "非法项目标识");
     }
-    if (!projectId.isEmpty() && !projectId.equals(pid)) {
-      throw new ResponseStatusException(HttpStatus.FORBIDDEN, "不提供该项目");
+    if (!isProjectAllowed(pid)) {
+      throw new ResponseStatusException(HttpStatus.FORBIDDEN, "该项目未在当前外部工作台授权范围内");
     }
   }
 
@@ -283,11 +331,11 @@ public class ExternalHubService {
         if (!Files.isRegularFile(f, LinkOption.NOFOLLOW_LINKS)) {
           continue;
         }
-        if (!ID.matcher(id).matches() || (!projectId.isEmpty() && !projectId.equals(id))) {
+        if (!isProjectAllowed(id)) {
           continue;
         }
         try {
-          JsonNode n = readJson(f);
+          JsonNode n = readJson(safeChild(dirPath, fileName));
           out.add(new ExternalHubModels.ProjectView(id, text(n, "name"), text(n, "externalId")));
         } catch (RuntimeException ignored) {
           // 单个损坏文件不影响其它项目
@@ -319,7 +367,7 @@ public class ExternalHubService {
         try {
           JsonNode m = readJson(safeChild(f, "manifest.json"));
           checkOwnership(m, pid, rid);
-          Bundle bundle = review(f, m);
+          Bundle bundle = review(f, m, null, false, true);
           List<ExternalHubModels.DecisionView> decisionViews =
               decisions(
                   pid,
@@ -348,6 +396,344 @@ public class ExternalHubService {
     return out;
   }
 
+  /** 跨已授权项目的轻量统一收件箱：不加载全量事件或完整 diff 行。 */
+  public ExternalHubModels.InboxView inbox(String filterProjectId) {
+    requireEnabled();
+    String filterPid = filterProjectId == null ? "" : filterProjectId.trim();
+    if (!filterPid.isEmpty()) {
+      checkProjectAccess(filterPid);
+    }
+    List<ExternalHubModels.ProjectView> projects = listProjects();
+    List<ExternalHubModels.ProjectView> targets = new ArrayList<>();
+    if (filterPid.isEmpty()) {
+      targets.addAll(projects);
+    } else {
+      for (ExternalHubModels.ProjectView p : projects) {
+        if (filterPid.equals(p.projectId())) {
+          targets.add(p);
+          break;
+        }
+      }
+    }
+
+    List<ExternalHubModels.InboxItem> items = new ArrayList<>();
+    int pendingCount = 0;
+    int runningCount = 0;
+    int attentionCount = 0;
+    int historyCount = 0;
+
+    for (ExternalHubModels.ProjectView project : targets) {
+      String pid = project.projectId();
+      if (!isProjectAllowed(pid)) {
+        continue;
+      }
+      Path runsDir;
+      try {
+        runsDir = safeResolve("projects", pid, "runs");
+      } catch (ResponseStatusException e) {
+        continue;
+      }
+      try (DirectoryStream<Path> ds = Files.newDirectoryStream(runsDir)) {
+        for (Path f : ds) {
+          String rid = f.getFileName().toString();
+          if (!ID.matcher(rid).matches() || !Files.isDirectory(f, LinkOption.NOFOLLOW_LINKS)) {
+            continue;
+          }
+          try {
+            ExternalHubModels.InboxItem item = buildInboxItem(project, rid, f);
+            items.add(item);
+            switch (item.bucket()) {
+              case "pending_approval" -> pendingCount += 1;
+              case "running" -> runningCount += 1;
+              case "attention" -> attentionCount += 1;
+              default -> historyCount += 1;
+            }
+          } catch (RuntimeException ignored) {
+            // 单个损坏 run 不影响收件箱其它项
+          }
+        }
+      } catch (IOException ignored) {
+        // 单个项目 runs 目录不可读不影响其它已授权项目
+      }
+    }
+
+    items.sort(
+        Comparator.comparingInt((ExternalHubModels.InboxItem it) -> bucketRank(it.bucket()))
+            .thenComparing(ExternalHubService::inboxSortTime, Comparator.reverseOrder())
+            .thenComparing(ExternalHubModels.InboxItem::createdAt, Comparator.reverseOrder())
+            .thenComparing(ExternalHubModels.InboxItem::projectId)
+            .thenComparing(ExternalHubModels.InboxItem::runId));
+
+    ExternalHubModels.InboxCounts counts =
+        new ExternalHubModels.InboxCounts(
+            pendingCount, runningCount, attentionCount, historyCount, items.size());
+    return new ExternalHubModels.InboxView(
+        Instant.now().toString(), projectId, projects, counts, items);
+  }
+
+  private ExternalHubModels.InboxItem buildInboxItem(
+      ExternalHubModels.ProjectView project, String rid, Path runDir) {
+    String pid = project.projectId();
+    JsonNode m = readJson(safeChild(runDir, "manifest.json"));
+    checkOwnership(m, pid, rid);
+    Bundle bundle = review(runDir, m, null, false, true);
+    List<ExternalHubModels.DecisionView> decisionViews =
+        decisions(
+            pid,
+            rid,
+            bundle.gate().patchSha256(),
+            bundle.gate().reviewSha256(),
+            bundle.gate().ready());
+    ExternalHubModels.DecisionView validDecision = latestValidDecision(decisionViews);
+    String decidedState = decisionState(decisionViews);
+    boolean reviewPassed = currentReviewPassed(bundle);
+    boolean reviewChanges = currentReviewChanges(bundle);
+    List<ExternalHubModels.StageView> stages =
+        deriveStages(m, List.of(), List.of(), reviewPassed, reviewChanges);
+    String currentStage = text(m, "currentStage");
+    String state = runState(m, bundle, decidedState, stages, null);
+
+    AutonomyState autonomyState = autonomyState(pid, rid);
+    ExternalHubModels.AutonomyView autonomy = autonomyState.view();
+    if (!decidedState.isEmpty()) {
+      if (autonomy.present()) {
+        autonomy =
+            viewOf(
+                autonomy,
+                decidedState,
+                "",
+                autonomy.currentStage(),
+                "USER_DECIDED",
+                autonomy.detail());
+      }
+    } else if (autonomy.present()) {
+      autonomy = reconcileAutonomyView(autonomyState, m, bundle, stages, currentStage);
+    }
+
+    boolean gatePassReady =
+        bundle.gate().ready()
+            && !bundle.gate().blocked()
+            && (bundle.gate().problems() == null || bundle.gate().problems().isEmpty())
+            && reviewPassed;
+    boolean canApprove = gatePassReady && decidedState.isEmpty();
+
+    String approvalState;
+    if ("approved".equals(decidedState)) {
+      approvalState = "approved";
+    } else if ("rejected".equals(decidedState)) {
+      approvalState = "rejected";
+    } else if (canApprove) {
+      approvalState = "pending";
+    } else if (reviewChanges
+        || "changes-requested".equalsIgnoreCase(state)
+        || "changes_requested".equalsIgnoreCase(state)
+        || (autonomy.present()
+            && "paused".equals(autonomy.status())
+            && "CHANGES_REQUESTED".equals(autonomy.reasonCode()))) {
+      approvalState = "changes_requested";
+    } else if (latest(m, "patch") != null) {
+      approvalState = "review_invalid";
+    } else {
+      approvalState = "none";
+    }
+
+    boolean stageRunning = false;
+    boolean stageAttention = false;
+    for (ExternalHubModels.StageView sv : stages) {
+      String st = sv.status() == null ? "" : sv.status().trim().toLowerCase();
+      if ("running".equals(st)) {
+        stageRunning = true;
+      } else if (explicitFailureStatus(st)
+          || "changes-requested".equals(st)
+          || "changes_requested".equals(st)
+          || "needs_changes".equals(st)) {
+        stageAttention = true;
+      }
+    }
+    boolean activeAttempt = !text(m, "activeAttemptId").isBlank();
+    boolean autonomyRunning =
+        autonomy.present()
+            && ("queued".equals(autonomy.status())
+                || "launching".equals(autonomy.status())
+                || "running".equals(autonomy.status()));
+    boolean autonomyPaused = autonomy.present() && "paused".equals(autonomy.status());
+
+    String bucket;
+    if (canApprove) {
+      bucket = "pending_approval";
+    } else if (!decidedState.isEmpty()) {
+      bucket = "history";
+    } else if ("running".equalsIgnoreCase(state) || activeAttempt || autonomyRunning || stageRunning) {
+      bucket = "running";
+    } else if ("failed".equalsIgnoreCase(state)
+        || "changes-requested".equalsIgnoreCase(state)
+        || "changes_requested".equalsIgnoreCase(state)
+        || "patch-unready".equalsIgnoreCase(state)
+        || "interrupted".equalsIgnoreCase(state)
+        || "blocked".equalsIgnoreCase(state)
+        || "changes_requested".equals(approvalState)
+        || autonomyPaused
+        || stageAttention) {
+      bucket = "attention";
+    } else {
+      bucket = "history";
+    }
+
+    String patchSha = bundle.gate().patchSha256();
+    String shortPatch = patchSha.isBlank() ? "" : shortSha(patchSha);
+    String reviewSha = bundle.gate().reviewSha256();
+    String projectName =
+        project.name() == null || project.name().isBlank() ? pid : project.name();
+    String updatedAt = text(m, "updatedAt");
+    String createdAt = text(m, "createdAt");
+
+    return new ExternalHubModels.InboxItem(
+        pid,
+        projectName,
+        rid,
+        shortSha(rid),
+        text(m, "title"),
+        state,
+        currentStage,
+        createdAt,
+        updatedAt,
+        text(m, "parentRunId"),
+        bucket,
+        canApprove,
+        approvalState,
+        buildApprovalSummary(validDecision),
+        validDecision == null ? "" : validDecision.createdAt(),
+        patchSha,
+        shortPatch,
+        buildPatchSummary(bundle),
+        bundle.files(),
+        bundle.adds(),
+        bundle.dels(),
+        buildChangeStat(bundle),
+        reviewSha,
+        bundle.review().present() ? bundle.review().verdict() : "",
+        bundle.review().present() ? bundle.review().blocking() : 0,
+        bundle.review().present() ? bundle.review().model() : "",
+        autonomy.present() ? autonomy.status() : "",
+        autonomy.present() ? autonomy.reasonCode() : "",
+        "/external.html?project=" + pid + "&run=" + rid);
+  }
+
+  private static int bucketRank(String bucket) {
+    return switch (bucket == null ? "" : bucket) {
+      case "pending_approval" -> 0;
+      case "running" -> 1;
+      case "attention" -> 2;
+      default -> 3;
+    };
+  }
+
+  private static String inboxSortTime(ExternalHubModels.InboxItem item) {
+    if (item.updatedAt() != null && !item.updatedAt().isBlank()) {
+      return item.updatedAt();
+    }
+    return item.createdAt() == null ? "" : item.createdAt();
+  }
+
+  private static ExternalHubModels.DecisionView latestValidDecision(
+      List<ExternalHubModels.DecisionView> decisionViews) {
+    ExternalHubModels.DecisionView best = null;
+    for (ExternalHubModels.DecisionView d : decisionViews) {
+      if (!d.valid()) {
+        continue;
+      }
+      if ("approve".equals(d.decision()) || "reject".equals(d.decision())) {
+        best = d;
+      }
+    }
+    return best;
+  }
+
+  private static String buildApprovalSummary(ExternalHubModels.DecisionView decided) {
+    if (decided == null) {
+      return "";
+    }
+    StringBuilder sb = new StringBuilder();
+    sb.append("approve".equals(decided.decision()) ? "已同意" : "已驳回");
+    if (decided.patchSha256() != null && !decided.patchSha256().isBlank()) {
+      sb.append(" · 补丁 ").append(shortSha(decided.patchSha256()));
+    }
+    if (decided.reviewSha256() != null && !decided.reviewSha256().isBlank()) {
+      sb.append(" · 复核 ").append(shortSha(decided.reviewSha256()));
+    }
+    if (decided.note() != null && !decided.note().isBlank()) {
+      String note = decided.note().trim();
+      if (note.length() > 60) {
+        note = note.substring(0, 58) + "…";
+      }
+      sb.append(" · 意见：").append(note);
+    }
+    return sb.toString();
+  }
+
+  private static String shortDisplayFile(String repoPath) {
+    if (repoPath == null || repoPath.isBlank()) {
+      return "";
+    }
+    String s = repoPath.replace('\\', '/').trim();
+    int idx = s.lastIndexOf('/');
+    String base = idx >= 0 && idx + 1 < s.length() ? s.substring(idx + 1) : s;
+    return base.length() > 48 ? base.substring(0, 45) + "…" : base;
+  }
+
+  private static String buildPatchSummary(Bundle bundle) {
+    String patchSha = bundle.gate().patchSha256();
+    if (patchSha == null || patchSha.isBlank()) {
+      return "";
+    }
+    List<String> names = new ArrayList<>();
+    Set<String> seen = new LinkedHashSet<>();
+    for (String p : bundle.sampleFiles()) {
+      String shortName = shortDisplayFile(p);
+      if (!shortName.isEmpty() && seen.add(shortName)) {
+        names.add(shortName);
+      }
+    }
+    String filesText = "";
+    if (!names.isEmpty()) {
+      filesText = String.join("、", names);
+      if (bundle.files() > names.size()) {
+        filesText += " 等 " + bundle.files() + " 个文件";
+      }
+    }
+    String label = bundle.patchLabel() == null ? "" : bundle.patchLabel().trim();
+    boolean genericLabel =
+        label.isEmpty()
+            || "开发补丁".equals(label)
+            || "补丁".equals(label)
+            || "patch".equalsIgnoreCase(label)
+            || "diff".equalsIgnoreCase(label)
+            || "git diff".equalsIgnoreCase(label);
+    if (!genericLabel && !filesText.isEmpty()) {
+      return label + " · " + filesText;
+    }
+    if (!filesText.isEmpty()) {
+      return filesText;
+    }
+    if (!genericLabel) {
+      return label;
+    }
+    return "补丁 " + shortSha(patchSha);
+  }
+
+  private static String buildChangeStat(Bundle bundle) {
+    String patchSha = bundle.gate().patchSha256();
+    if (patchSha == null || patchSha.isBlank()) {
+      return "";
+    }
+    return bundle.files()
+        + " 个文件 · +"
+        + bundle.adds()
+        + " / −"
+        + bundle.dels()
+        + (bundle.truncated() ? "（差异已截断）" : "");
+  }
+
   private static ExternalHubModels.RunSummary summary(String pid, String rid, JsonNode m) {
     return summary(pid, rid, m, text(m, "state"), text(m, "currentStage"));
   }
@@ -370,7 +756,13 @@ public class ExternalHubService {
   private record Bundle(
       ExternalHubModels.Gate gate,
       ExternalHubModels.ReviewView review,
-      List<ExternalHubModels.DiffLine> diff) {}
+      List<ExternalHubModels.DiffLine> diff,
+      int files,
+      int adds,
+      int dels,
+      boolean truncated,
+      List<String> sampleFiles,
+      String patchLabel) {}
 
   private record ArtifactRef(String kind, String sha256, String file, String stage, String label, long bytes, String createdAt) {}
 
@@ -407,15 +799,26 @@ public class ExternalHubService {
   }
 
   private Bundle review(Path runDir, JsonNode manifest) {
-    return review(runDir, manifest, null);
+    return review(runDir, manifest, null, false, false);
+  }
+
+  private Bundle review(
+      Path runDir, JsonNode manifest, List<ExternalHubModels.EventView> loadedEvents) {
+    return review(runDir, manifest, loadedEvents, true, false);
   }
 
   /** 放行只依据回执产物与补丁真实字节；只读时间线导入事件不能伪造放行。 */
   private Bundle review(
-      Path runDir, JsonNode manifest, List<ExternalHubModels.EventView> loadedEvents) {
+      Path runDir,
+      JsonNode manifest,
+      List<ExternalHubModels.EventView> loadedEvents,
+      boolean includeDiffLines,
+      boolean allowPatchCache) {
     List<String> problems = new ArrayList<>();
     List<ExternalHubModels.DiffLine> diff = List.of();
+    List<String> sampleFiles = List.of();
     String patchSha = "";
+    String patchLabel = "";
     int files = 0;
     int adds = 0;
     int dels = 0;
@@ -429,19 +832,88 @@ public class ExternalHubService {
         || !patch.file().equalsIgnoreCase(patch.sha256() + ".diff")) {
       problems.add("补丁文件名非法");
     } else {
+      patchLabel = patch.label() == null ? "" : patch.label();
       try {
-        byte[] bytes = readBytes(safeChild(runDir, "artifacts").resolve(patch.file()));
-        patchSha = sha256(bytes);
-        if (!patch.sha256().equalsIgnoreCase(patchSha)) {
-          problems.add("清单登记的补丁摘要与实际字节不一致");
+        Path patchPath = safeChild(safeChild(runDir, "artifacts"), patch.file());
+        if (includeDiffLines) {
+          byte[] bytes = readBytes(patchPath);
+          patchSha = sha256(bytes);
+          if (!patch.sha256().equalsIgnoreCase(patchSha)) {
+            problems.add("清单登记的补丁摘要与实际字节不一致");
+          }
+          ExternalDiffParser.Parsed parsed =
+              ExternalDiffParser.parseAll(new String(bytes, StandardCharsets.UTF_8), maxDiffLines);
+          diff = parsed.lines();
+          files = parsed.files();
+          adds = parsed.adds();
+          dels = parsed.dels();
+          truncated = parsed.truncated();
+          List<String> extracted = new ArrayList<>();
+          for (ExternalHubModels.DiffLine dl : diff) {
+            if ("meta".equals(dl.kind()) && dl.text() != null && dl.text().startsWith("diff --git ")) {
+              String name = ExternalDiffParser.extractFileName(dl.text());
+              if (!name.isEmpty()) {
+                extracted.add(name);
+                if (extracted.size() >= 3) {
+                  break;
+                }
+              }
+            }
+          }
+          sampleFiles = List.copyOf(extracted);
+        } else {
+          PatchStat stat = null;
+          String cacheKey = null;
+          if (allowPatchCache) {
+            try {
+              BasicFileAttributes at =
+                  Files.readAttributes(patchPath, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+              if (at.isRegularFile() && at.size() <= maxFileBytes) {
+                cacheKey =
+                    patchPath
+                        + ":"
+                        + at.size()
+                        + ":"
+                        + at.lastModifiedTime().toMillis()
+                        + ":"
+                        + maxDiffLines;
+                stat = patchStatCache.get(cacheKey);
+              }
+            } catch (IOException ignored) {
+              stat = null;
+            }
+          }
+          if (stat == null) {
+            byte[] bytes = readBytes(patchPath);
+            String computedSha = sha256(bytes);
+            ExternalDiffParser.Summary sum =
+                ExternalDiffParser.summarize(
+                    new String(bytes, StandardCharsets.UTF_8), maxDiffLines);
+            stat =
+                new PatchStat(
+                    computedSha,
+                    sum.files(),
+                    sum.adds(),
+                    sum.dels(),
+                    sum.truncated(),
+                    sum.sampleFiles());
+            if (allowPatchCache && cacheKey != null) {
+              if (patchStatCache.size() >= 1000) {
+                patchStatCache.clear();
+              }
+              patchStatCache.put(cacheKey, stat);
+            }
+          }
+          patchSha = stat.sha256();
+          if (!patch.sha256().equalsIgnoreCase(patchSha)) {
+            problems.add("清单登记的补丁摘要与实际字节不一致");
+          }
+          files = stat.files();
+          adds = stat.adds();
+          dels = stat.dels();
+          truncated = stat.truncated();
+          sampleFiles = stat.sampleFiles();
         }
-        ExternalDiffParser.Parsed parsed =
-            ExternalDiffParser.parseAll(new String(bytes, StandardCharsets.UTF_8), maxDiffLines);
-        diff = parsed.lines();
-        files = parsed.files();
-        adds = parsed.adds();
-        dels = parsed.dels();
-        truncated = parsed.truncated();
         if (truncated) {
           problems.add("差异过长已截断，需人工查看完整补丁后再审批");
         }
@@ -465,7 +937,7 @@ public class ExternalHubService {
       problems.add("回执未登记在复核阶段");
     } else {
       try {
-        byte[] bytes = readBytes(safeChild(runDir, "artifacts").resolve(rec.file()));
+        byte[] bytes = readBytes(safeChild(safeChild(runDir, "artifacts"), rec.file()));
         String actualReviewSha = sha256(bytes);
         boolean receiptDigestOk = rec.sha256().equalsIgnoreCase(actualReviewSha);
         if (!receiptDigestOk) {
@@ -669,7 +1141,15 @@ public class ExternalHubService {
             + review.blocking()
             + (truncated ? " · 差异已截断" : "");
     return new Bundle(
-        new ExternalHubModels.Gate(ready, blocked, patchSha, reviewSha, summary, problems), review, diff);
+        new ExternalHubModels.Gate(ready, blocked, patchSha, reviewSha, summary, problems),
+        review,
+        diff,
+        files,
+        adds,
+        dels,
+        truncated,
+        sampleFiles,
+        patchLabel);
   }
 
   private static String decisionState(List<ExternalHubModels.DecisionView> decisionViews) {
@@ -1897,7 +2377,16 @@ public class ExternalHubService {
   public ExternalHubModels.RunDetail detail(String pid, String rid, String after) {
     requireEnabled();
     checkProjectAccess(pid);
-    Path runDir = safeResolve("projects", pid, "runs", rid);
+    Path runDir;
+    try {
+      runDir = safeResolve("projects", pid, "runs", rid);
+    } catch (ResponseStatusException e) {
+      if (e.getStatusCode() == HttpStatus.NOT_FOUND) {
+        throw new ResponseStatusException(
+            HttpStatus.NOT_FOUND, "工单不存在、已过期或不属于项目 " + pid);
+      }
+      throw e;
+    }
     JsonNode m = readJson(safeChild(runDir, "manifest.json"));
     checkOwnership(m, pid, rid);
 

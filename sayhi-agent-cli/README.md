@@ -47,6 +47,41 @@ BRIEF
 node "$CLI" autonomy submit --project P --run 3f1c0f2a-9c7d-4c1e-8b2a-5d6e7f8091a2
 ```
 
+### 单一常驻 Hub、多历史项目审批与后续只提工单
+
+固定使用同一个主机、端口（`SAYHI_HUB_PORT` / `SAYHI_HUB_BASE`）与共享记录目录（`SAYHI_EXTERNAL_DIR`），只需浏览器收藏 `${SAYHI_HUB_BASE}/external.html` 即可进入跨已授权项目的统一收件箱。
+
+- **显式历史项目白名单（默认关闭）**：未配置时仍只开放 `sayhi.hub.project-id` 单一项目，不会自动遍历开放 `SAYHI_EXTERNAL_DIR` 下的其它目录。如需在外部工作台查看并人工审批历史外部项目，显式设置环境变量 `SAYHI_EXTERNAL_EXTRA_PROJECTS=历史项目1,历史项目2`（或启动参数 `--sayhi.hub.external.extra-projects=历史项目1,历史项目2`）。该配置**仅作用于外部工作台的列表、详情、汇总与人工决定**，自主调度仍严格只允许 `--sayhi.hub.autonomy.project-id=P` 单一受信项目，也不扩大内部 Hub 权限。
+- **避免重复启动**：启动前先探测 `${SAYHI_HUB_BASE}/api/external/enabled`，已常驻时不要再起第二个 Hub、不要开新端口。
+
+```bash
+export SAYHI_HUB_PORT=8098
+export SAYHI_HUB_BASE="http://127.0.0.1:${SAYHI_HUB_PORT}"
+export SAYHI_EXTERNAL_DIR=/绝对路径/sayhi-external
+# 可选：显式追加允许外部工作台查看与人工审批的历史外部项目 ID（逗号分隔）
+export SAYHI_EXTERNAL_EXTRA_PROJECTS=历史项目1,历史项目2
+
+# 1) 先检查常驻 Hub 是否已在运行；已返回 enabled:true 时跳过启动，避免重复启动
+curl -sf "${SAYHI_HUB_BASE}/api/external/enabled" || \
+java -jar /绝对路径/sayhi-agent-hub.jar \
+  --sayhi.hub.mode=standalone \
+  --sayhi.hub.project-id=P \
+  --sayhi.hub.autonomy.enabled=true \
+  --sayhi.hub.autonomy.project-id=P \
+  --sayhi.hub.autonomy.node-bin=/绝对路径/node \
+  --sayhi.hub.autonomy.cli=/绝对路径/sayhi-agent-cli/cli.mts \
+  --sayhi.hub.autonomy.git-bin=/绝对路径/git \
+  --sayhi.hub.autonomy.claude-bin=/绝对路径/claude \
+  --sayhi.hub.autonomy.agy-bin=/绝对路径/agy
+
+# 2) 浏览器只收藏统一入口：${SAYHI_HUB_BASE}/external.html
+# 3) 以后常驻期间只提工单，不再重启或另开端口：
+CLI=/绝对路径/sayhi-agent-cli/cli.mts
+node "$CLI" autonomy submit --project P --title "新任务标题" --brief-file - <<'BRIEF'
+公开任务简报……
+BRIEF
+```
+
 可选配置 `sayhi.hub.autonomy.poll-ms`（默认 `2000`）、`sayhi.hub.autonomy.timeout-ms`（默认 `7200000`，`0` 表示不加 CLI 超时）、`sayhi.hub.autonomy.split-review`（默认 `false`）、`sayhi.hub.autonomy.neon-only`（默认 `false`）与 `sayhi.hub.autonomy.recheck-design-run-id`（默认空，仅允许单个 UUID）。其中设计拒权补核仅在两种受控范围启用：其一是本次运行期间新发生的首个 `agy` 设计 `STAGE_NOT_CONFIRMED` 暂停失败，在进程退出、记录落盘后由 Hub 触发单次只读补核；其二是本机通过 `sayhi.hub.autonomy.recheck-design-run-id=<runId>` 明确指定的一个历史暂停工单，其余历史工单绝不自动激活。补核前先落盘独立占用字段 `designReadDeniedRecheck`（历史配置项亦在进程内仅评估一次），原子重读请求与工单清单并校验全部一致后才持久化 `designReadDeniedRetries=1` 并发起唯一一次纯文本设计续跑，重启后不重复补核、不重发也不重复计量，绝不代用户审批。仅显式开启 `sayhi.hub.autonomy.neon-only=true` 时，Hub 跳过 `claude-bin` 等 Claude 依赖与调度，设计、开发、独立复核全流程均以全新独立会话运行 `agy / gemini-4-neon-high`（不触发任何 Claude 或 Opus 实测，复核仍维持同模型不同独立会话的零工具、整份补丁与审批校验门槛，工作台如实展示全 Neon 路线）。仅显式开启 `sayhi.hub.autonomy.split-review=true` 时，Hub 才会对 `claude` 与 `agy` 的 `review` 调用追加 `--split-review`：请求未超 `175000` 字节的小补丁仍走单次原生复核；超限时按 CLI 既有完整文件边界执行严格分片复核（`claude` 按原始 UTF-8 提示词预检，`agy` 按一行 stream-json 信封预检），各片独立会话且不跨客户端/模型复用中间片，任一前片出现 `CHANGES_REQUESTED` 或 `BLOCK` 立即停止并由 Hub 暂停，某片触发确证 5h 限额（`QUOTA_5H`）时立即停止并按既有规则单次切换备用复核，最后一片产出全量回执并通过审批闸门后才进入待批。用量上，每次调用（含已通过前片、失败与部分完成）均以独立终态各计量一次，最后一片仅在全量复核回执事件计量一次（不双算）。未开启 `split-review` 时，两种复核均沿用单轮 `175000` 字节上限，绝不截断、自动分片或静默换渠道。未开启 `neon-only` 时，三个模型配置若被改成其它值，调度会停下，不会静默换渠道；开发和复核仍使用本机已有 `claude` 及其火山方舟配置，不创建新客户端，也不降低凭证要求。
 
 失败、中断、缺终态、缺交接产物、补丁/回执不一致都会暂停。Hub 进入 `awaiting_user` 前复用工作台详情审批闸门（`ExternalHubService.detail`）完整核验当前补丁与回执摘要匹配、`PASS`、零阻断、`gate.ready` 无问题且无已有用户决定；缺失、损坏、陈旧回执或 `CHANGES_REQUESTED` 均暂停，已有用户最终决定（`approved`/`rejected` 或当前补丁已绑定同意/拒绝决定）时，Hub、`run start` 及手动 `autonomy submit`/`retry`/`prepare`/`collect` 均拒绝执行或覆盖状态。待审批或暂停后，若用户在本机按现有新补丁重置规则登记了新补丁（补丁摘要变更且复核已重置为 `pending`，且非未知/未核实调用暂停），可再次执行 `autonomy submit --project P --run <runId>`，Hub 仅接力新版本补丁的独立复核，不重跑已完成开发，也绝不自动重跑旧补丁或恢复未知调用；若调度因 `CHANGES_REQUESTED` 暂停后，操作者按正规 CLI 在原工单登记了不同的新补丁并已单独完成该新补丁的独立复核（无活动/未明请求、旧 `launch` 或用户决定，设计/开发均 `done`，`review` 已 `done` 且与新补丁全量真实回执匹配、`PASS`、零阻断、`gate.ready` 无问题），再次执行 `autonomy submit --project P --run <runId>` 时 Hub 仅读取核验并直接同步至 `awaiting_user`，不启动任何客户端。其余失败或锁恢复仅允许在 Hub 已进入 `paused` 状态后使用下面这条显式本机命令重试首个未完成阶段；确认会绑定当次 `pauseId` 且必须晚于暂停时刻、仅消费一次，Hub 处于 `queued`/`launching`/`running` 期间到达的确认不会遗留到后续失败，已完成阶段也不会重跑：

@@ -16,6 +16,99 @@ public final class ExternalDiffParser {
   public record Parsed(
       List<ExternalHubModels.DiffLine> lines, boolean truncated, int files, int adds, int dels) {}
 
+  /** 轻量补丁统计：不构造全量行级差异，供列表与收件箱快速辨识改动。 */
+  public record Summary(
+      boolean truncated, int files, int adds, int dels, List<String> sampleFiles) {}
+
+  public static Summary summarize(String patch, int maxLines) {
+    int lineCount = 0;
+    int oldLine = 0;
+    int newLine = 0;
+    int files = 0;
+    int adds = 0;
+    int dels = 0;
+    boolean truncated = false;
+    boolean fileHeader = true;
+    List<String> sampleFiles = new ArrayList<>();
+    int len = patch.length();
+    int pos = 0;
+    while (pos <= len) {
+      int nl = patch.indexOf('\n', pos);
+      boolean last = nl < 0;
+      String line = last ? patch.substring(pos) : patch.substring(pos, nl);
+      if (last && line.isEmpty()) {
+        break;
+      }
+      if (lineCount >= maxLines) {
+        truncated = true;
+        break;
+      }
+      if (line.startsWith("diff --git")) {
+        fileHeader = true;
+      }
+      if (line.startsWith("@@")) {
+        fileHeader = false;
+        Matcher m = HUNK.matcher(line);
+        if (m.find()) {
+          oldLine = Integer.parseInt(m.group(1));
+          newLine = Integer.parseInt(m.group(2));
+        }
+        lineCount += 1;
+      } else if (line.startsWith("diff --git")
+          || line.startsWith("index ")
+          || (fileHeader && (line.startsWith("--- ") || line.startsWith("+++ ")))
+          || line.startsWith("new file")
+          || line.startsWith("deleted file")
+          || line.startsWith("rename ")
+          || line.startsWith("similarity ")
+          || line.startsWith("Binary files")
+          || line.startsWith("\\")) {
+        if (line.startsWith("diff --git ")) {
+          files += 1;
+          if (sampleFiles.size() < 3) {
+            String name = extractFileName(line);
+            if (!name.isEmpty()) {
+              sampleFiles.add(name);
+            }
+          }
+        }
+        lineCount += 1;
+      } else if (line.startsWith("+")) {
+        newLine += 1;
+        adds += 1;
+        lineCount += 1;
+      } else if (line.startsWith("-")) {
+        oldLine += 1;
+        dels += 1;
+        lineCount += 1;
+      } else if (oldLine != 0 || newLine != 0) {
+        oldLine += 1;
+        newLine += 1;
+        lineCount += 1;
+      }
+      if (last) {
+        break;
+      }
+      pos = nl + 1;
+    }
+    return new Summary(truncated, files, adds, dels, List.copyOf(sampleFiles));
+  }
+
+  public static String extractFileName(String diffGitLine) {
+    if (diffGitLine == null || !diffGitLine.startsWith("diff --git ")) {
+      return "";
+    }
+    int idx = diffGitLine.indexOf(" b/");
+    if (idx >= 0 && idx + 3 < diffGitLine.length()) {
+      String raw = diffGitLine.substring(idx + 3).trim();
+      if (raw.startsWith("\"") && raw.endsWith("\"") && raw.length() >= 2) {
+        raw = raw.substring(1, raw.length() - 1);
+      }
+      return raw;
+    }
+    return "";
+  }
+
   public static Parsed parseAll(String patch, int maxLines) {
     List<ExternalHubModels.DiffLine> out = new ArrayList<>();
     int oldLine = 0;

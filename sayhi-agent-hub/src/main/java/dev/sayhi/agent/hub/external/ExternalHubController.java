@@ -82,6 +82,15 @@ public class ExternalHubController {
     return service.listProjects();
   }
 
+  /** 跨已授权项目的统一轻量收件箱；只读，不下载全量事件与差异。 */
+  @GetMapping("/api/external/inbox")
+  public ExternalHubModels.InboxView inbox(
+      HttpServletRequest request,
+      @RequestParam(name = "project", required = false) String projectId) {
+    guard(request);
+    return service.inbox(projectId);
+  }
+
   @GetMapping("/api/external/projects/{projectId}/runs")
   public List<ExternalHubModels.RunSummary> runs(
       HttpServletRequest request, @PathVariable String projectId) {

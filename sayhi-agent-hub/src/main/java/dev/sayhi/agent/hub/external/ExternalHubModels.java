@@ -174,4 +174,48 @@ public final class ExternalHubModels {
 
   public record DecisionRequest(
       String decision, String note, String patchSha256, String reviewSha256, Boolean acknowledged) {}
+
+  /** 统一收件箱状态分桶计数。 */
+  public record InboxCounts(
+      int pendingApproval, int running, int attention, int history, int total) {}
+
+  /** 跨项目收件箱轻量工单行；不含全量事件或完整差异正文。 */
+  public record InboxItem(
+      String projectId,
+      String projectName,
+      String runId,
+      String shortRunId,
+      String title,
+      String state,
+      String currentStage,
+      String createdAt,
+      String updatedAt,
+      String parentRunId,
+      String bucket,
+      boolean canApprove,
+      String approvalState,
+      String approvalSummary,
+      String decidedAt,
+      String patchSha256,
+      String shortPatchSha,
+      String patchSummary,
+      int changedFileCount,
+      int linesAdded,
+      int linesDeleted,
+      String changeStat,
+      String reviewSha256,
+      String reviewVerdict,
+      int reviewBlocking,
+      String reviewModel,
+      String autonomyStatus,
+      String reasonCode,
+      String url) {}
+
+  /** 跨已授权项目的统一收件箱响应。 */
+  public record InboxView(
+      String generatedAt,
+      String primaryProjectId,
+      List<ProjectView> projects,
+      InboxCounts counts,
+      List<InboxItem> items) {}
 }

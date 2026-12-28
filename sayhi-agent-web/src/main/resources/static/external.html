@@ -11,10 +11,11 @@
   <div class="top-inner">
     <div class="brand-row">
       <h1>外部执行</h1>
+      <a id="backToInbox" class="back-inbox" href="/external.html" hidden>← 返回统一收件箱</a>
       <span id="status" class="status" role="status"></span>
       <a class="back" href="/">回主工作台</a>
     </div>
-    <div class="toolbar">
+    <div id="detailToolbar" class="toolbar" hidden>
       <label class="pick"><span>项目</span><select id="project"></select></label>
       <label class="pick pick-run"><span>工单</span><select id="run"></select></label>
       <button id="refresh" type="button">刷新</button>
@@ -22,7 +23,7 @@
   </div>
 </header>
 
-<nav class="quick" aria-label="分区跳转">
+<nav id="detailNav" class="quick" aria-label="分区跳转" hidden>
   <div class="quick-inner">
     <a href="#summary">概览</a>
     <a href="#timeline">执行经过</a>
@@ -36,6 +37,11 @@
 </nav>
 
 <main id="main">
+  <section id="inboxView" class="inbox-view" aria-label="统一工单收件箱" hidden></section>
+
+  <section id="detailError" class="card target-error-card" aria-label="目标工单不可用" hidden></section>
+
+  <div id="detailView" class="detail-view" hidden>
   <section class="card hero" id="summary" aria-label="当前任务概览">
     <div class="body"></div>
   </section>
@@ -144,16 +150,18 @@
       <div class="body drawer-body"></div>
     </details>
   </section>
+  </div>
 </main>
 
 <dialog id="confirm">
   <form method="dialog" id="confirmForm">
     <h3 id="confirmTitle">确认审批</h3>
+    <dl id="confirmTarget" class="kv confirm-target"></dl>
     <p id="confirmSummary" class="summary"></p>
     <p class="warn">审批只记录外部意见，不合并、不推送、不发布，也不授予内部执行权。</p>
-    <p class="warn">提交只针对上面这一版摘要；期间若补丁或复核发生变化，弹窗会自动关闭并要求重新核对。</p>
+    <p class="warn">提交只针对上面这一版摘要；期间若补丁、复核或决定发生变化，弹窗会自动锁定并禁止提交，请关闭后重新核对。</p>
     <label class="field">意见（可选，500 字内）<textarea id="confirmNote" maxlength="500" rows="3"></textarea></label>
-    <label class="check"><input type="checkbox" id="confirmAck"> 我已核对上面的摘要与差异</label>
+    <label class="check"><input type="checkbox" id="confirmAck"> 我已核对上面的项目、工单号、补丁摘要与代码改动</label>
     <p id="confirmError" class="error" role="alert"></p>
     <div class="actions">
       <button type="button" id="confirmCancel">取消</button>
@@ -162,6 +170,7 @@
   </form>
 </dialog>
 
+<script src="/external-inbox.js" defer></script>
 <script src="/external.js" defer></script>
 </body>
 </html>
