@@ -22,6 +22,9 @@
     detail: null,
     aggregate: null,
     frozen: null,
+    recoveryFrozen: null,
+    recoveryBusy: false,
+    recoveryFeedback: null,
     sortOrder: 'asc',
     pendingHash: '',
     typeFilter: 'all',
@@ -393,7 +396,8 @@
   var INNER_PAGE_SIZE = 30;
 
   function isQuota5h(code) {
-    return String(code || '').toUpperCase() === 'QUOTA_5H';
+    var up = String(code || '').toUpperCase();
+    return up === 'QUOTA_5H' || up === 'QUOTA_EXHAUSTED';
   }
 
   function isDesignReadDenied(code) {
@@ -2038,6 +2042,9 @@
     state.detail = null;
     state.aggregate = null;
     state.frozen = null;
+    state.recoveryFrozen = null;
+    state.recoveryBusy = false;
+    state.recoveryFeedback = null;
     state.queued = false;
     state.usageScope = 'task';
     state.usageTraceOpen = false;
@@ -2047,6 +2054,7 @@
     state.usageFilterStage = 'all';
     state.usageFilterStatus = 'all';
     closeConfirm();
+    closeRecoveryConfirm();
     clear(qs('events'));
     clear(qs('flowSteps'));
     qs('aggregate').hidden = true;
@@ -2129,6 +2137,7 @@
       document.title = (d.run.title || ('工单 ' + short(d.run.runId))) + ' · 外部执行';
       render(d, aggregate);
       checkFrozen(d);
+      checkRecoveryFrozen(d);
       if (state.pendingHash) {
         var h = state.pendingHash;
         state.pendingHash = '';
@@ -2652,9 +2661,19 @@
 
   function humanizeAutoReason(auto) {
     if (!auto) return '';
+    var code = String(auto.reasonCode || '').toUpperCase();
     var raw = String(auto.pauseReason || auto.detail || '').trim();
-    if (isQuota5h(auto.reasonCode) || /(?:QUOTA_5H|五小时限额|5[- ]?hour\s+quota)/i.test(raw)) {
-      return '遇到五小时限额，已暂停自动推进，可等待重置或切换模型继续';
+    if (code === 'AUTH_ERROR') {
+      return '客户端登录或鉴权异常，已暂停；请重新登录后再确认重试';
+    }
+    if (code === 'NOT_SENT_CONFIRMED') {
+      return '已确认请求在发包前被阻断（未发起模型调用），排查后可确认重试';
+    }
+    if (code === 'STAGE_RECONCILED') {
+      return '已完成只读补读收口（未重新调用模型），可核查后继续下一阶段';
+    }
+    if (isQuota5h(auto.reasonCode) || /(?:QUOTA_5H|QUOTA_EXHAUSTED|五小时限额|额度受限|5[- ]?hour\s+quota)/i.test(raw)) {
+      return raw && /全\s*Neon/i.test(raw) ? raw : '遇到额度受限，已暂停自动推进，请查看下方恢复条件或等待提示';
     }
     if (/\bCHANGES_REQUESTED\b|需修改/i.test(raw)) {
       return '独立复核提出需修改意见，请查看下方复核详情并修改后重审';
@@ -3591,13 +3610,157 @@
     return panel;
   }
 
+  function recoveryCategoryTone(cat) {
+    if (cat === 'TERMINAL_SUCCESS') return 'done';
+    if (cat === 'QUOTA_EXHAUSTED') return 'quota';
+    if (cat === 'NOT_SENT_CONFIRMED') return 'handoff';
+    if (cat === 'DISPATCHED_NO_TERMINAL') return 'quota';
+    return 'fail';
+  }
+
+  function nativeResultDisplay(val) {
+    if (val === 'YES') return { text: '已有原生结果', tone: 'done' };
+    if (val === 'NO') return { text: '明确未产出有效结果', tone: 'fail' };
+    return { text: '未知（须先回查原会话）', tone: 'quota' };
+  }
+
+  function billingRiskTone(risk) {
+    if (risk === 'NONE') return 'done';
+    if (risk === 'HIGH_POSSIBLE_REBILL') return 'fail';
+    if (risk === 'LOW_OR_UNKNOWN') return 'quota';
+    return 'archived';
+  }
+
+  function renderRecoveryCard(d) {
+    var r = d && d.recovery;
+    if (!r || r.visible !== true || r.completed === true) return null;
+
+    var card = el('section', 'recovery-card tone-' + recoveryCategoryTone(r.recoveryCategory));
+    card.id = 'recoveryPanel';
+    card.setAttribute('aria-label', '中断恢复与诊断');
+
+    var head = el('div', 'recovery-head');
+    var titleWrap = el('div', 'recovery-title-wrap');
+    var stageName = label(STAGE_LABEL, r.stage || '');
+    titleWrap.appendChild(el('strong', 'recovery-title',
+      '中断恢复 · 停在「' + stageName + '」阶段（尝试 #' + num(r.attemptNo || 0) + '）'));
+    titleWrap.appendChild(el('span', 'pill tone-' + recoveryCategoryTone(r.recoveryCategory), r.categoryLabel || r.recoveryCategory));
+    if (r.neonOnlyRoute && r.recoveryCategory === 'QUOTA_EXHAUSTED') {
+      titleWrap.appendChild(el('span', 'pill tone-quota', '全 Neon 路线 · 不自动换模型'));
+    }
+    if (r.readOnlyProject) {
+      titleWrap.appendChild(el('span', 'pill tone-archived', '只读历史项目'));
+    }
+    head.appendChild(titleWrap);
+    card.appendChild(head);
+
+    card.appendChild(el('p', 'recovery-reason', r.shortReason || '当前阶段已暂停，请先核对证据后再操作。'));
+
+    var grid = el('div', 'recovery-grid');
+
+    var resInfo = nativeResultDisplay(r.hasNativeResult);
+    var cellResult = el('div', 'recovery-cell');
+    cellResult.appendChild(el('div', 'recovery-cell-k', '工作是否有结果'));
+    cellResult.appendChild(el('div', 'recovery-cell-v tone-' + resInfo.tone, resInfo.text));
+    cellResult.appendChild(el('div', 'recovery-cell-sub',
+      r.hasNativeResult === 'YES'
+        ? '可只读补读并收口，不重复调用模型'
+        : (r.hasNativeResult === 'UNKNOWN' ? '断线或进程退出不等于未调用' : '原尝试已保留记录与真实用量')));
+    grid.appendChild(cellResult);
+
+    var cellNext = el('div', 'recovery-cell');
+    cellNext.appendChild(el('div', 'recovery-cell-k', '现在能做什么'));
+    cellNext.appendChild(el('div', 'recovery-cell-v', r.recommendedActionLabel || '保持暂停'));
+    var nextSub = r.recoveryHint || '';
+    if (r.quotaResetAt && nextSub.indexOf(r.quotaResetAt) < 0) {
+      nextSub = '已知恢复时间：' + r.quotaResetAt + (nextSub ? ' · ' + nextSub : '');
+    }
+    if (nextSub) cellNext.appendChild(el('div', 'recovery-cell-sub', nextSub));
+    grid.appendChild(cellNext);
+
+    var cellRisk = el('div', 'recovery-cell');
+    cellRisk.appendChild(el('div', 'recovery-cell-k', '是否可能再次消耗额度'));
+    cellRisk.appendChild(el('div', 'recovery-cell-v tone-' + billingRiskTone(r.billingRisk), r.billingRiskLabel || '未知'));
+    if (r.billingNotice) cellRisk.appendChild(el('div', 'recovery-cell-sub', r.billingNotice));
+    grid.appendChild(cellRisk);
+
+    card.appendChild(grid);
+
+    var ev = r.evidence || {};
+    var evLine = el('div', 'recovery-evidence');
+    evLine.appendChild(el('span', 'recovery-ev-tag', '证据类型：' + (ev.evidenceType || '证据不足')));
+    if (ev.safeLocation) {
+      evLine.appendChild(el('span', 'recovery-ev-loc is-mono', '安全定位：' + ev.safeLocation));
+    }
+    if (ev.nativeChecked && ev.checkedAt) {
+      evLine.appendChild(el('span', 'recovery-ev-tag', '最近回查：' + shortTime(ev.checkedAt)));
+    }
+    card.appendChild(evLine);
+
+    if (state.recoveryFeedback && state.recoveryFeedback.runKey === state.runKey) {
+      card.appendChild(el('div', 'recovery-feedback ' + (state.recoveryFeedback.isError ? 'is-error' : 'is-ok'),
+        state.recoveryFeedback.text));
+    }
+
+    var allowed = Array.isArray(r.allowedActions) ? r.allowedActions : [];
+    var hasProbe = allowed.indexOf('PROBE') >= 0;
+    var hasReconcile = allowed.indexOf('RECONCILE') >= 0;
+    var hasRetry = allowed.indexOf('RETRY_STAGE') >= 0;
+
+    if (r.readOnlyProject) {
+      card.appendChild(el('div', 'recovery-wait-box',
+        '只读历史项目：不可写入、不可补读改写、不可重派；本卡片仅提供脱敏诊断参考。'));
+    } else if (r.processAlive) {
+      card.appendChild(el('div', 'recovery-wait-box',
+        '检测到原调用进程仍在运行，已锁定所有恢复按钮以防重复调用；请等待进程自行结束。'));
+    } else if (!hasProbe && !hasReconcile && !hasRetry) {
+      card.appendChild(el('div', 'recovery-wait-box',
+        r.recoveryHint || '当前处于暂停等待或受限状态，请按上方提示处理后刷新核对。'));
+    } else {
+      var bar = el('div', 'recovery-actions');
+      if (hasProbe) {
+        var btnProbe = el('button', 'btn-primary', state.recoveryBusy ? '回查中…' : '回查原会话（不重新调用模型）');
+        btnProbe.type = 'button';
+        btnProbe.disabled = !!state.recoveryBusy;
+        btnProbe.addEventListener('click', function () {
+          submitRecoveryAction('PROBE', d, false);
+        });
+        bar.appendChild(btnProbe);
+      }
+      if (hasReconcile) {
+        var btnRec = el('button', 'btn-primary', state.recoveryBusy ? '收口中…' : '补读结果并收口（不重新调用模型）');
+        btnRec.type = 'button';
+        btnRec.disabled = !!state.recoveryBusy;
+        btnRec.addEventListener('click', function () {
+          submitRecoveryAction('RECONCILE', d, false);
+        });
+        bar.appendChild(btnRec);
+      }
+      if (hasRetry) {
+        var btnRetry = el('button', 'btn-danger-outline',
+          state.recoveryBusy ? '提交中…' : '仅重试当前阶段（可能再次计费）');
+        btnRetry.type = 'button';
+        btnRetry.disabled = !!state.recoveryBusy;
+        btnRetry.addEventListener('click', function () {
+          openRecoveryConfirm(d);
+        });
+        bar.appendChild(btnRetry);
+      }
+      card.appendChild(bar);
+    }
+
+    return card;
+  }
+
   function renderSummary(d, aggregate, evList) {
     var body = qs('summary').querySelector('.body');
     var sit = computeSituation(d, aggregate, evList);
     var designResume = deriveDesignReadDeniedSummary(d, sit);
     var targetInfo = describeTargetIdentity(d);
     var sig = JSON.stringify([
-      d.project, d.run, d.brief, d.url, d.eventsTotal, d.waitingOn, d.autonomy,
+      d.project, d.run, d.brief, d.url, d.eventsTotal, d.waitingOn, d.autonomy, d.recovery,
+      state.recoveryBusy,
+      state.recoveryFeedback && state.recoveryFeedback.runKey === state.runKey ? state.recoveryFeedback : null,
       d.stages, d.gate, d.review, d.decisions,
       ledgerSig(d.usage && d.usage.ledger),
       ledgerSig(aggregate && aggregate.usage && aggregate.usage.ledger),
@@ -3750,6 +3913,11 @@
           track.appendChild(sp);
         }
         node.appendChild(track);
+      }
+
+      var recoveryCard = renderRecoveryCard(d);
+      if (recoveryCard) {
+        node.appendChild(recoveryCard);
       }
 
       var designResumeCard = renderDesignReadDeniedCard(designResume);
@@ -5955,6 +6123,189 @@
     }
   }
 
+  // ---------- SH-04 统一中断恢复操作与单阶段风险确认 ----------
+
+  function showRecoveryDialog() {
+    var dlg = qs('recoveryConfirmDialog');
+    if (!dlg) return;
+    if (dlg.showModal) dlg.showModal();
+    else dlg.setAttribute('open', '');
+  }
+
+  function closeRecoveryConfirm() {
+    var dlg = qs('recoveryConfirmDialog');
+    state.recoveryFrozen = null;
+    if (!dlg) return;
+    if (qs('recoveryConfirmSubmit')) qs('recoveryConfirmSubmit').disabled = false;
+    if (dlg.close && dlg.open) dlg.close();
+    else dlg.removeAttribute('open');
+  }
+
+  function openRecoveryConfirm(d) {
+    if (!d || !detailFresh(d) || state.recoveryBusy) return;
+    var r = d.recovery;
+    if (!r || !r.visible || r.completed || r.readOnlyProject || r.processAlive) return;
+    if (!Array.isArray(r.allowedActions) || r.allowedActions.indexOf('RETRY_STAGE') < 0) return;
+    var dlg = qs('recoveryConfirmDialog');
+    if (!dlg || dlg.open) return;
+
+    state.recoveryFrozen = {
+      gen: state.gen,
+      viewKey: state.activeViewKey,
+      projectId: state.projectId,
+      runId: state.runId,
+      stage: r.stage || '',
+      attemptNo: r.attemptNo || 0,
+      attemptId: r.attemptId || '',
+      recoveryCategory: r.recoveryCategory || '',
+      pauseId: r.pauseId || ''
+    };
+
+    var info = describeTargetIdentity(d);
+    qs('recoveryConfirmTitle').textContent = '确认仅重试「' + label(STAGE_LABEL, r.stage) + '」阶段（可能再次计费）';
+    var targetEl = qs('recoveryConfirmTarget');
+    if (targetEl) {
+      clear(targetEl);
+      var rows = [
+        ['所属项目', info.projectLabel],
+        ['工单号', info.shortRunId + (info.runId ? '（完整：' + info.runId + '）' : '')],
+        ['目标阶段', label(STAGE_LABEL, r.stage) + '（尝试 #' + num(r.attemptNo || 0) + '）'],
+        ['中断分类', r.categoryLabel || r.recoveryCategory],
+        ['简短原因', r.shortReason || '-'],
+        ['脱敏证据定位', (r.evidence && r.evidence.safeLocation) || '-'],
+        ['计费风险', r.billingRiskLabel || '可能再次消耗额度']
+      ];
+      for (var i = 0; i < rows.length; i += 1) {
+        targetEl.appendChild(el('dt', null, rows[i][0]));
+        targetEl.appendChild(el('dd', null, rows[i][1]));
+      }
+    }
+    var warnText = r.recoveryCategory === 'DISPATCHED_NO_TERMINAL'
+      ? '高风险提示：原调用未见终态，可能已在供应商侧执行并计费；继续重试将发起全新模型调用并可能再次消耗额度，系统无法提供供应商侧不重复计费保证。'
+      : (r.neonOnlyRoute && r.recoveryCategory === 'QUOTA_EXHAUSTED'
+        ? '全 Neon 路线提示：不会切换其他模型；请先确认额度已恢复。继续重试可能再次消耗额度，系统无法提供供应商侧不重复计费保证。'
+        : '风险提示：本次操作将仅针对当前单个失败阶段发起新的模型调用，可能再次消耗额度；系统无法提供供应商侧不重复计费保证。');
+    qs('recoveryConfirmWarn').textContent = warnText;
+    qs('recoveryConfirmAck').checked = false;
+    qs('recoveryConfirmError').textContent = '';
+    qs('recoveryConfirmSubmit').disabled = false;
+    showRecoveryDialog();
+  }
+
+  function checkRecoveryFrozen(d) {
+    var f = state.recoveryFrozen;
+    if (!f) return;
+    var dlg = qs('recoveryConfirmDialog');
+    if (f.gen !== state.gen || f.viewKey !== state.activeViewKey || state.viewMode !== 'detail') {
+      closeRecoveryConfirm();
+      return;
+    }
+    var r = (d && d.recovery) || null;
+    var stillValid = !!(detailFresh(d) && r && r.visible && !r.completed && !r.readOnlyProject && !r.processAlive &&
+      f.projectId === state.projectId && f.runId === state.runId &&
+      f.stage === (r.stage || '') &&
+      f.attemptNo === (r.attemptNo || 0) &&
+      f.attemptId === (r.attemptId || '') &&
+      f.recoveryCategory === (r.recoveryCategory || '') &&
+      f.pauseId === (r.pauseId || '') &&
+      Array.isArray(r.allowedActions) && r.allowedActions.indexOf('RETRY_STAGE') >= 0);
+    if (!stillValid) {
+      state.recoveryFrozen = null;
+      if (dlg && dlg.open) {
+        qs('recoveryConfirmSubmit').disabled = true;
+        qs('recoveryConfirmError').textContent = '后台刷新检测到阶段、尝试号或中断状态已变化，已锁定弹窗禁止提交。请点击「取消」关闭并重新核对最新诊断。';
+      } else {
+        closeRecoveryConfirm();
+      }
+    }
+  }
+
+  async function submitRecoveryAction(action, d, confirmed) {
+    if (!d || !detailFresh(d) || state.recoveryBusy) return;
+    var r = d.recovery;
+    if (!r || !r.visible || r.completed || r.readOnlyProject) return;
+    var capturedGen = state.gen;
+    var capturedViewKey = state.activeViewKey;
+    var capturedRunKey = state.runKey;
+    state.recoveryBusy = true;
+    state.recoveryFeedback = null;
+    state.sigs.summary = '';
+    renderSummary(d, state.aggregate, aggregateEventList(d, state.aggregate));
+    setStatus(action === 'PROBE' ? '正在只读回查原会话（不调用模型）…' :
+      (action === 'RECONCILE' ? '正在补读原生终态并收口（不调用模型）…' : '正在提交单阶段重试请求…'), false);
+    try {
+      var endpoint = '/api/external/projects/' + encodeURIComponent(state.projectId) +
+        '/runs/' + encodeURIComponent(state.runId) + '/recovery';
+      var res = await api(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: action,
+          stage: r.stage,
+          expectedAttemptNo: r.attemptNo,
+          expectedAttemptId: r.attemptId || '',
+          expectedCategory: r.recoveryCategory || '',
+          expectedPauseId: r.pauseId || '',
+          billingRiskConfirmed: confirmed === true
+        })
+      });
+      if (capturedGen !== state.gen || capturedViewKey !== state.activeViewKey) return;
+      state.recoveryFeedback = {
+        runKey: capturedRunKey,
+        isError: false,
+        text: (res && res.message) || '恢复操作已完成。'
+      };
+      setStatus(state.recoveryFeedback.text, false);
+      await loadDetail(true);
+    } catch (e) {
+      if (capturedGen !== state.gen || capturedViewKey !== state.activeViewKey) return;
+      state.recoveryFeedback = {
+        runKey: capturedRunKey,
+        isError: true,
+        text: '操作被拒绝或失败：' + (e.detail || e.message)
+      };
+      setStatus(state.recoveryFeedback.text, true);
+      if (e.status === 409 || e.status === 403) {
+        await loadDetail(true);
+      }
+    } finally {
+      if (capturedGen === state.gen && capturedViewKey === state.activeViewKey) {
+        state.recoveryBusy = false;
+        if (state.detail) {
+          state.sigs.summary = '';
+          renderSummary(state.detail, state.aggregate, aggregateEventList(state.detail, state.aggregate));
+        }
+      }
+    }
+  }
+
+  async function submitConfirmedStageRetry() {
+    var f = state.recoveryFrozen;
+    if (!f) {
+      qs('recoveryConfirmError').textContent = '确认信息已失效，请取消关闭后重新核对最新状态';
+      return;
+    }
+    var d = state.detail;
+    var r = (d && d.recovery) || null;
+    if (f.gen !== state.gen || f.viewKey !== state.activeViewKey || !detailFresh(d) || !r ||
+        f.stage !== (r.stage || '') || f.attemptNo !== (r.attemptNo || 0) ||
+        f.attemptId !== (r.attemptId || '') || f.recoveryCategory !== (r.recoveryCategory || '') ||
+        f.pauseId !== (r.pauseId || '')) {
+      state.recoveryFrozen = null;
+      qs('recoveryConfirmSubmit').disabled = true;
+      qs('recoveryConfirmError').textContent = '工单阶段或尝试号已变化，已阻止旧版本重试。请关闭后重新核对。';
+      return;
+    }
+    if (!qs('recoveryConfirmAck').checked) {
+      qs('recoveryConfirmError').textContent = '请先勾选确认计费风险与单阶段重试说明';
+      return;
+    }
+    var submit = qs('recoveryConfirmSubmit');
+    submit.disabled = true;
+    closeRecoveryConfirm();
+    await submitRecoveryAction('RETRY_STAGE', d, true);
+  }
+
   // ---------- 启动 ----------
 
   function bind() {
@@ -6064,6 +6415,18 @@
     qs('confirmForm').addEventListener('submit', function (e) {
       e.preventDefault();
     });
+    if (qs('recoveryConfirmDialog')) {
+      qs('recoveryConfirmDialog').addEventListener('close', function () {
+        state.recoveryFrozen = null;
+      });
+    }
+    if (qs('recoveryConfirmCancel')) qs('recoveryConfirmCancel').addEventListener('click', closeRecoveryConfirm);
+    if (qs('recoveryConfirmSubmit')) qs('recoveryConfirmSubmit').addEventListener('click', submitConfirmedStageRetry);
+    if (qs('recoveryConfirmForm')) {
+      qs('recoveryConfirmForm').addEventListener('submit', function (e) {
+        e.preventDefault();
+      });
+    }
   }
 
   async function connectAndStart() {

@@ -52,8 +52,10 @@ import {
   writeJson,
   writeJsonKeepDir,
   type ArtifactKind,
+  type EventRecord,
   type Manifest,
   type ProjectRecord,
+  type RecoveryCategory,
   type Tokens,
 } from './store.mts';
 import { CLIENT_NAMES, REVIEW_SETTINGS, runClient, type ClientName, type Launch, type Outcome } from './adapters.mts';
@@ -65,6 +67,7 @@ import {
   loadAutonomyStateDetail,
   loadWorktree,
   prepareWorktree,
+  probeAgyNativeSessionReadOnly,
   submitAutonomy,
   verifyWorktreeStatic,
 } from './autonomy.mts';
@@ -95,7 +98,9 @@ const HELP = `sayhi-agent —— 外部执行时间线 CLI（与内部角色群�
               --bin /绝对路径 --prompt-file -|<绝对路径> [--model M] [--timeout-ms N] [--confirm-retry] [--split-review]
   run resume --project P --run R
   autonomy submit --project P [--run R] [--brief-file -|<绝对路径>] [--title 标题]
-  autonomy retry  --project P --run R --confirm-retry
+  autonomy probe  --project P --run R [--stage S] [--json]   # 只读回查原会话与中断证据（不调用模型）
+  autonomy reconcile --project P --run R --stage S [--expected-attempt A] [--json]  # 补读已有终态并收口（不调用模型）
+  autonomy retry  --project P --run R --confirm-retry [--stage S] [--expected-attempt-no N]
   autonomy inspect-design --project P --run R [--json]
   run status --project P --run R [--json]
   run events --project P --run R [--jsonl]
@@ -328,6 +333,17 @@ function requireProject(projectId: string): ProjectRecord {
   const p = loadProject(projectId);
   if (!p) fail(`项目 ${projectId} 未登记`);
   return p;
+}
+
+function configuredPrimaryProjectId(): string {
+  const raw = (proc.env.SAYHI_PROJECT_ID ?? '').trim();
+  return raw && ID_RE.test(raw) ? raw : '';
+}
+
+function isReadOnlyProjectRecord(project: ProjectRecord): boolean {
+  if (Boolean(project.historical || project.archived || project.readOnly)) return true;
+  const primaryProjectId = configuredPrimaryProjectId();
+  return Boolean(primaryProjectId && project.projectId !== primaryProjectId);
 }
 
 function requireRun(projectId: string, runId: string): Manifest {
@@ -665,17 +681,15 @@ function splitReviewChangesRequestedOnCurrentPatch(
   return false;
 }
 
-// 导入回执已通过且仍绑定当前补丁（manifest=awaiting_user）时：同一 patch 不再直接调用任何客户端，
-// 新补丁仍走独立复核。
-function importedReceiptApproved(projectId: string, runId: string, manifest: Manifest): boolean {
-  if (manifest.state !== 'awaiting_user') return false;
+function currentPatchReceiptPassed(projectId: string, runId: string, manifest: Manifest): boolean {
   const patch = latestArtifact(manifest, 'patch');
   const receipt = latestArtifact(manifest, 'receipt');
-  if (!patch || !receipt) return false;
+  if (!patch?.sha256 || !receipt?.sha256) return false;
+  if (receipt.stage && receipt.stage !== 'review') return false;
   const file = artifactPath(projectId, runId, receipt.file);
   if (!file) return false;
   const text = readText(file);
-  if (text === undefined) return false;
+  if (text === undefined || digest(text) !== receipt.sha256) return false;
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -683,9 +697,18 @@ function importedReceiptApproved(projectId: string, runId: string, manifest: Man
     return false;
   }
   const doc = asObj(parsed);
+  if (asStr(doc.projectId) && asStr(doc.projectId) !== projectId) return false;
+  if (asStr(doc.runId) && asStr(doc.runId) !== runId) return false;
   if (asStr(doc.patchSha256) !== patch.sha256) return false;
   if (asStr(doc.verdict) !== 'PASS') return false;
   return asNum(doc.blocking) === 0;
+}
+
+// 导入回执已通过且仍绑定当前补丁（manifest=awaiting_user）时：同一 patch 不再直接调用任何客户端，
+// 新补丁仍走独立复核。
+function importedReceiptApproved(projectId: string, runId: string, manifest: Manifest): boolean {
+  if (manifest.state !== 'awaiting_user') return false;
+  return currentPatchReceiptPassed(projectId, runId, manifest);
 }
 
 // 公开回复按 4k 分段输出：不截断、不重复发言；终态用量仍只记一次。
@@ -923,6 +946,7 @@ async function cmdRunStart(args: Args): Promise<void> {
   // 启动命令原样使用 --bin：不以真实化的符号链接目标代替（部分客户端是多调用包装）。
 
   const project = requireProject(projectId);
+  if (isReadOnlyProjectRecord(project)) fail('当前为只读历史项目，不可写入或发起模型调用');
   requireRun(projectId, runId); // 锁外只做存在性早检；真正状态一律在锁内重新读取
 
   const release = tryLock(`run:${projectId}:${runId}`);
@@ -1040,6 +1064,7 @@ async function cmdRunStart(args: Args): Promise<void> {
     st.terminal = '';
     st.reason = '';
     st.reasonCode = '';
+    delete st.quotaResetAt;
     st.tokens = unknownTokens('运行中');
     saveManifest(manifest);
 
@@ -1146,7 +1171,27 @@ async function cmdRunStart(args: Args): Promise<void> {
       !outcome.quota5h &&
       outcome.readOnlyToolDenied &&
       outcome.permissionDenial !== undefined;
-    const terminalReasonCode = outcome.quota5h ? 'QUOTA_5H' : designReadDenied ? 'DESIGN_READ_DENIED' : undefined;
+    const dispatchedNoTerminal =
+      !stageSucceeded &&
+      !outcome.quota5h &&
+      !designReadDenied &&
+      !outcome.notSentConfirmed &&
+      outcome.failureCategory === 'DISPATCHED_NO_TERMINAL';
+    const terminalReasonCode = outcome.quota5h
+      ? 'QUOTA_5H'
+      : designReadDenied
+        ? 'DESIGN_READ_DENIED'
+        : outcome.notSentConfirmed
+          ? 'NOT_SENT_CONFIRMED'
+          : dispatchedNoTerminal
+            ? 'DISPATCHED_NO_TERMINAL'
+            : !stageSucceeded && outcome.quotaExhausted
+              ? 'QUOTA_EXHAUSTED'
+              : !stageSucceeded && outcome.authError
+                ? 'AUTH_ERROR'
+                : !stageSucceeded && outcome.rejected
+                  ? 'REJECTED'
+                  : undefined;
     const terminalBody = designReadDenied
       ? outcome.finalText.trim()
         ? `${outcome.reason}\n\n${outcome.finalText}`
@@ -1180,7 +1225,11 @@ async function cmdRunStart(args: Args): Promise<void> {
     }
     st.status = stageSucceeded
       ? 'done'
-      : outcome.status === 'failed' || receiptRejected || autonomyArtifactRejected || designRetryReusedSession
+      : outcome.notSentConfirmed ||
+          receiptRejected ||
+          autonomyArtifactRejected ||
+          designRetryReusedSession ||
+          (outcome.status === 'failed' && !dispatchedNoTerminal)
         ? 'failed'
         : 'interrupted';
     st.model = outcome.model;
@@ -1194,8 +1243,12 @@ async function cmdRunStart(args: Args): Promise<void> {
         ? '自主阶段真实输出为空或疑似含凭据，未登记交接产物'
         : receiptRejected
           ? '复核回执未通过校验，可重试'
-          : outcome.reason;
+          : outcome.notSentConfirmed
+            ? '本机客户端未能启动（已确认请求未发送）'
+            : outcome.reason;
     st.reasonCode = terminalReasonCode ?? '';
+    if (!stageSucceeded && outcome.quotaResetAt) st.quotaResetAt = outcome.quotaResetAt;
+    else delete st.quotaResetAt;
     if (designReadDenied && outcome.permissionDenial) st.evidence = outcome.permissionDenial;
     else delete st.evidence;
     st.tokens = outcome.tokens;
@@ -1272,7 +1325,22 @@ async function cmdAutonomy(args: Args): Promise<void> {
     await cmdAutonomyInspectDesign(args, project, checkedManifest);
     return;
   }
+  if (sub === 'probe') {
+    const runId = need(args, 'run');
+    if (!UUID_RE.test(runId)) fail('--run 必须是 UUID');
+    const checkedManifest = requireRun(projectId, runId);
+    await cmdAutonomyProbe(args, project, checkedManifest);
+    return;
+  }
+  if (sub === 'reconcile') {
+    const runId = need(args, 'run');
+    if (!UUID_RE.test(runId)) fail('--run 必须是 UUID');
+    if (isReadOnlyProjectRecord(project)) fail('当前为只读历史项目，不可写入或补读收口');
+    cmdAutonomyReconcile(args, project, runId);
+    return;
+  }
   if (sub === 'submit') {
+    if (isReadOnlyProjectRecord(project)) fail('当前为只读历史项目，不可提交或重派自主调度');
     const suppliedRun = opt(args, 'run');
     if (suppliedRun && !UUID_RE.test(suppliedRun)) fail('--run 必须是 UUID');
     const existing = suppliedRun ? loadManifest(projectId, suppliedRun) : undefined;
@@ -1305,6 +1373,7 @@ async function cmdAutonomy(args: Args): Promise<void> {
   if (!UUID_RE.test(runId)) fail('--run 必须是 UUID');
   const checkedManifest = requireRun(projectId, runId);
   if (sub === 'retry') {
+    if (isReadOnlyProjectRecord(project)) fail('当前为只读历史项目，不可重试或重派');
     if (!args.flags.has('confirm-retry')) fail('恢复重试必须显式加 --confirm-retry');
     if (checkedManifest.state === 'approved' || checkedManifest.state === 'rejected') {
       fail('该 run 已有用户决定，请新建 run');
@@ -1316,7 +1385,7 @@ async function cmdAutonomy(args: Args): Promise<void> {
     if (splitReviewChangesRequestedOnCurrentPatch(projectId, runId, checkedManifest)) {
       fail('当前补丁已由分片独立复核返回 CHANGES_REQUESTED 或含 BLOCK，不能在原补丁上重试；请修改并登记不同的新补丁后再用 autonomy submit 接续');
     }
-    const hubState = loadAutonomyState(projectId, runId);
+    const hubState = loadAutonomyStateDetail(projectId, runId);
     if (!hubState) fail('尚无 Hub 自主调度状态；请先使用 autonomy submit 提交并在 Hub 暂停后再确认重试');
     if (hubState.status !== 'paused') {
       fail(`Hub 当前状态为 ${hubState.status || '未知'}（尚未暂停），不能提前确认重试；请等待 Hub 暂停后再执行`);
@@ -1324,12 +1393,34 @@ async function cmdAutonomy(args: Args): Promise<void> {
     if (!UUID_RE.test(hubState.pauseId) || !hubState.pausedAt) {
       fail('Hub 暂停记录缺少有效的 pauseId/pausedAt，拒绝提前确认重试');
     }
+    const reqStage = opt(args, 'stage');
+    if (reqStage && !STAGE_NAMES.includes(reqStage)) fail(`--stage 必须是 ${STAGE_NAMES.join(' / ')}`);
+    const targetStage = hubState.currentStage || STAGE_NAMES.find((s) => checkedManifest.stages[s]?.status !== 'done') || 'design';
+    if (reqStage && reqStage !== targetStage) {
+      fail(`请求重试阶段 ${reqStage} 与当前暂停阶段 ${targetStage} 不一致`);
+    }
+    if (checkedManifest.stages[targetStage]?.status === 'done') {
+      fail(`阶段 ${targetStage} 已完成，不允许进入重试`);
+    }
+    const expectedAttemptNoRaw = opt(args, 'expected-attempt-no');
+    const expectedAttemptNo = expectedAttemptNoRaw ? Number.parseInt(expectedAttemptNoRaw, 10) : undefined;
+    if (expectedAttemptNoRaw && (!Number.isSafeInteger(expectedAttemptNo) || expectedAttemptNo! < 0)) {
+      fail('--expected-attempt-no 必须是非负整数');
+    }
+    if (expectedAttemptNo !== undefined && expectedAttemptNo !== checkedManifest.attemptSeq) {
+      fail(`当前尝试编号已变更为 ${checkedManifest.attemptSeq}（与期望 ${expectedAttemptNo} 不符），请先刷新核查`);
+    }
     cmdRunResume(args);
-    submitAutonomy(projectId, runId, true, hubState.pauseId, hubState.pausedAt);
+    submitAutonomy(projectId, runId, true, hubState.pauseId, hubState.pausedAt, {
+      retryStage: targetStage,
+      expectedAttemptNo: checkedManifest.attemptSeq,
+      expectedAttemptId: checkedManifest.stages[targetStage]?.attemptId || undefined,
+    });
     out('已针对当前暂停记录登记一次显式恢复请求；Hub 仍只执行首个未完成阶段，不重跑 done。');
     return;
   }
   if (sub !== 'prepare' && sub !== 'collect') fail(`未知子命令 autonomy ${sub}`);
+  if (isReadOnlyProjectRecord(project)) fail('当前为只读历史项目，不可执行隔离操作');
   const gitBin = need(args, 'git-bin');
   const release = tryLock(`run:${projectId}:${runId}`);
   if (!release) fail('该 run 正被另一进程写入，拒绝并发隔离操作');
@@ -1379,6 +1470,710 @@ async function cmdAutonomy(args: Args): Promise<void> {
     }
     saveManifest(manifest);
     out(`完整补丁已检查并登记 sha256=${artifact.sha256}；未提交、未合并、未修改原工程。`);
+  } finally {
+    release();
+  }
+}
+
+type RecoveryProbeReport = {
+  mode: 'readonly-probe';
+  projectId: string;
+  runId: string;
+  stage: string;
+  attemptNo: number | null;
+  attemptId: string;
+  nativeSessionId: string;
+  nativeSessionRef: string;
+  processAlive: boolean;
+  recoveryCategory: RecoveryCategory;
+  hasNativeResult: 'YES' | 'NO' | 'UNKNOWN';
+  nativeTerminalFound: boolean;
+  nativeTerminalStatus: 'succeeded' | 'failed' | 'unknown' | 'none';
+  canReconcile: boolean;
+  shortReason: string;
+  evidenceType: string;
+  safeLocation: string;
+  recoveryHint: string;
+  quotaResetAt: string;
+  billingRisk: 'NONE' | 'LOW_OR_UNKNOWN' | 'HIGH_POSSIBLE_REBILL' | 'NOT_APPLICABLE';
+  probedAt: string;
+  notice: string;
+};
+
+function shortSafeId(value: string, n = 12): string {
+  const s = value.trim();
+  return s ? s.slice(0, n) : '';
+}
+
+const TRUSTED_TERMINAL_FAILURE_CODES = new Set([
+  'QUOTA_5H',
+  'QUOTA_EXHAUSTED',
+  'AUTH_ERROR',
+  'REJECTED',
+  'DESIGN_READ_DENIED',
+  'CHANGES_REQUESTED',
+]);
+
+function isLiveClientStreamEvent(
+  ev: EventRecord,
+  projectId: string,
+  runId: string,
+  stage: string,
+  attemptId: string,
+): boolean {
+  if (!attemptId) return false;
+  if (ev.projectId !== projectId || ev.runId !== runId || ev.stage !== stage) return false;
+  if (ev.provenance !== 'live') return false;
+  if (!ev.agent || !ev.source || ev.source !== `cli:${ev.agent}`) return false;
+  if (ev.attemptId !== attemptId) return false;
+  return true;
+}
+
+function isLiveClientTerminalEvent(ev: EventRecord, projectId: string, runId: string, stage: string, attemptId: string): boolean {
+  if (!attemptId) return false;
+  if (ev.projectId !== projectId || ev.runId !== runId || ev.stage !== stage) return false;
+  if (ev.provenance !== 'live') return false;
+  if (ev.type !== 'terminal' && ev.type !== 'review') return false;
+  if (!ev.source || ev.source === 'hub-autonomy' || ev.source === 'codex-dispatch') return false;
+  if (ev.source.startsWith('review-part|')) return false;
+  if (ev.attemptId !== attemptId) return false;
+  if (ev.reasonCode === 'DISPATCHED_NO_TERMINAL') return false;
+  if (ev.type === 'terminal') {
+    const isSplitReviewTerminal = ev.stage === 'review' && ev.title === '全量分片复核终态';
+    if (!isSplitReviewTerminal && (!ev.agent || ev.source !== `cli:${ev.agent}`)) return false;
+    const hasNativeTerminal = Boolean(ev.nativeId && ev.nativeId.trim());
+    const isNotSentConfirmed = ev.reasonCode === 'NOT_SENT_CONFIRMED' && !ev.nativeSession && !ev.sessionId;
+    const hasTrustedFailureCode = Boolean(ev.reasonCode && TRUSTED_TERMINAL_FAILURE_CODES.has(ev.reasonCode));
+    if (!hasNativeTerminal && !isNotSentConfirmed && !hasTrustedFailureCode && !isSplitReviewTerminal) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function resolveAttemptLiveIdentity(
+  events: EventRecord[],
+  projectId: string,
+  runId: string,
+  stage: string,
+  attemptId: string,
+  st: { client?: string; sessionId?: string } | undefined,
+  stMatchesAttempt: boolean,
+  latestTerminal: EventRecord | undefined,
+): { nativeSessionId: string; client: string; identityConflict: boolean } {
+  const expectedClient = stMatchesAttempt ? st?.client || '' : '';
+  const streamEvents = events.filter((ev) => isLiveClientStreamEvent(ev, projectId, runId, stage, attemptId));
+  const clients = new Set<string>();
+  if (expectedClient) clients.add(expectedClient);
+  if (latestTerminal?.agent && latestTerminal.source === `cli:${latestTerminal.agent}`) {
+    clients.add(latestTerminal.agent);
+  }
+  for (const ev of streamEvents) clients.add(ev.agent);
+  const clientConflict = clients.size > 1;
+
+  const sessionIds = new Set<string>();
+  if (stMatchesAttempt && st?.sessionId && UUID_RE.test(st.sessionId)) {
+    sessionIds.add(st.sessionId);
+  }
+  if (latestTerminal?.nativeSession && UUID_RE.test(latestTerminal.sessionId)) {
+    sessionIds.add(latestTerminal.sessionId);
+  }
+  for (const ev of streamEvents) {
+    if (ev.nativeSession && UUID_RE.test(ev.sessionId)) {
+      sessionIds.add(ev.sessionId);
+    }
+  }
+  const identityConflict = clientConflict || sessionIds.size > 1;
+  const client = clientConflict
+    ? ''
+    : expectedClient || (latestTerminal?.agent ?? '') || (clients.size === 1 ? Array.from(clients)[0] : '');
+  const nativeSessionId = !identityConflict && sessionIds.size === 1 ? Array.from(sessionIds)[0] : '';
+  return { nativeSessionId, client, identityConflict };
+}
+
+function reviewBodyIndicatesFailure(body: string): boolean {
+  return /\bCHANGES_REQUESTED\b/i.test(body) || /^\s*BLOCK\s*:/im.test(body);
+}
+
+function reviewBodyStrictPass(body: string): boolean {
+  const trimmed = body.trim();
+  if (!trimmed || reviewBodyIndicatesFailure(trimmed)) return false;
+  const firstLine = trimmed.split(/\r?\n/, 1)[0]?.trim() ?? '';
+  return firstLine === 'PASS';
+}
+
+function terminalEventSucceeded(ev: EventRecord, projectId: string, runId: string, manifest: Manifest): boolean {
+  if (ev.reasonCode) return false;
+  if (ev.type === 'review' || ev.stage === 'review') {
+    if (!currentPatchReceiptPassed(projectId, runId, manifest)) return false;
+    if (splitReviewChangesRequestedOnCurrentPatch(projectId, runId, manifest)) return false;
+    if (reviewBodyIndicatesFailure(ev.body)) return false;
+    if (ev.type === 'review' || ev.title === '阶段完成：review') return reviewBodyStrictPass(ev.body);
+    if (ev.title === '全量分片复核终态') return true;
+    return false;
+  }
+  return ev.title.startsWith('阶段完成：');
+}
+
+function reviewTerminalChangesCurrentPatch(
+  stage: string,
+  latestTerminal: EventRecord | undefined,
+  stagePatchSha256: string | undefined,
+  stMatchesAttempt: boolean,
+  manifest: Manifest,
+): boolean {
+  if (stage !== 'review' || !latestTerminal) return false;
+  const patch = latestArtifact(manifest, 'patch');
+  if (stMatchesAttempt && stagePatchSha256 && patch?.sha256 && stagePatchSha256 !== patch.sha256) return false;
+  return latestTerminal.reasonCode === 'CHANGES_REQUESTED' || reviewBodyIndicatesFailure(latestTerminal.body);
+}
+
+function resolveStageAttemptNo(
+  manifest: Manifest,
+  stage: string,
+  attemptId: string,
+  autonomyState: ReturnType<typeof loadAutonomyStateDetail>,
+): number | null {
+  if (!attemptId) return null;
+  if (autonomyState?.launchInFlight && autonomyState.launchStage) {
+    if (autonomyState.launchStage !== stage) return null;
+    if (autonomyState.launchAttemptId && autonomyState.launchAttemptId !== attemptId) return null;
+    return manifest.attemptSeq > 0 ? manifest.attemptSeq : 1;
+  }
+  if (manifest.attemptSeq <= 0) return null;
+  if (manifest.activeAttemptId) return manifest.activeAttemptId === attemptId ? manifest.attemptSeq : null;
+  if (manifest.currentStage !== stage) return null;
+  const st = manifest.stages[stage];
+  if (!st || st.attemptId !== attemptId) return null;
+  const laterStarted = STAGE_NAMES.some(
+    (other) => other !== stage && Boolean(manifest.stages[other]?.startedAt) && manifest.stages[other]!.startedAt > (st.startedAt || ''),
+  );
+  return laterStarted ? null : manifest.attemptSeq;
+}
+
+async function cmdAutonomyProbe(args: Args, project: ProjectRecord, manifest: Manifest): Promise<void> {
+  const projectId = project.projectId;
+  const runId = manifest.runId;
+  const asJson = args.flags.has('json');
+  const autonomyState = loadAutonomyStateDetail(projectId, runId);
+  const requestedStage = opt(args, 'stage');
+  if (requestedStage && !STAGE_NAMES.includes(requestedStage)) {
+    fail(`--stage 必须是 ${STAGE_NAMES.join(' / ')}`);
+  }
+  const stage =
+    requestedStage ??
+    (autonomyState?.launchInFlight && STAGE_NAMES.includes(autonomyState.launchStage)
+      ? autonomyState.launchStage
+      : autonomyState?.currentStage && STAGE_NAMES.includes(autonomyState.currentStage)
+        ? autonomyState.currentStage
+        : STAGE_NAMES.find((s) => {
+            const st = manifest.stages[s];
+            return st && (st.status === 'interrupted' || st.status === 'failed' || st.status === 'running');
+          }) ??
+          (STAGE_NAMES.includes(manifest.currentStage) ? manifest.currentStage : 'design'));
+
+  const st = manifest.stages[stage];
+  const stageLaunchInFlight = Boolean(autonomyState?.launchInFlight && autonomyState.launchStage === stage);
+  const launchAttemptForStage = stageLaunchInFlight ? autonomyState!.launchAttemptId : '';
+  const activeAttemptForStage = manifest.currentStage === stage ? manifest.activeAttemptId : '';
+  const attemptId = launchAttemptForStage || activeAttemptForStage || st?.attemptId || '';
+  const stMatchesAttempt = !attemptId || (Boolean(st?.attemptId) && st!.attemptId === attemptId);
+  const attemptNo = resolveStageAttemptNo(manifest, stage, attemptId, autonomyState);
+  const events = listEvents(projectId, runId);
+  const matchedTerminals = events.filter((ev) => isLiveClientTerminalEvent(ev, projectId, runId, stage, attemptId));
+  const rawLatestTerminal = matchedTerminals.length > 0 ? matchedTerminals[matchedTerminals.length - 1] : undefined;
+  const { nativeSessionId, client, identityConflict } = resolveAttemptLiveIdentity(
+    events,
+    projectId,
+    runId,
+    stage,
+    attemptId,
+    st,
+    stMatchesAttempt,
+    rawLatestTerminal,
+  );
+  const latestTerminal = identityConflict ? undefined : rawLatestTerminal;
+  const nativeSessionRef = nativeSessionId ? `会话 ${shortSafeId(nativeSessionId, 8)}` : '无原生会话';
+  const attemptRef =
+    attemptNo !== null
+      ? attemptId
+        ? `#${attemptNo} (${shortSafeId(attemptId, 8)})`
+        : `#${attemptNo}`
+      : attemptId
+        ? `id:${shortSafeId(attemptId, 8)}`
+        : '未知';
+  const safeLocation = `stage=${stage} · attempt=${attemptRef} · ${nativeSessionRef}`;
+  const runManifestPidAlive = Boolean(manifest.activeAttemptId && manifest.pid > 0 && pidAlive(manifest.pid));
+  const runLaunchPidAlive = Boolean(
+    autonomyState && autonomyState.launchPid > 0 && !autonomyState.launchExited && pidAlive(autonomyState.launchPid),
+  );
+  const runProcessAlive = runManifestPidAlive || runLaunchPidAlive;
+  const manifestTargetsStage = Boolean(
+    manifest.activeAttemptId &&
+      (attemptId ? manifest.activeAttemptId === attemptId : manifest.currentStage === stage),
+  );
+  const launchTargetsStage = Boolean(
+    stageLaunchInFlight &&
+      (!attemptId || !autonomyState!.launchAttemptId || autonomyState!.launchAttemptId === attemptId),
+  );
+  const stageDoneForAttempt = Boolean(stMatchesAttempt && st?.status === 'done');
+  const processAlive =
+    !stageDoneForAttempt && ((runManifestPidAlive && manifestTargetsStage) || (runLaunchPidAlive && launchTargetsStage));
+  const decided =
+    manifest.state === 'approved' ||
+    manifest.state === 'rejected' ||
+    patchAlreadyDecided(projectId, runId, manifest) !== undefined;
+  const readOnly = isReadOnlyProjectRecord(project);
+
+  let recoveryCategory: RecoveryCategory = 'DISPATCHED_NO_TERMINAL';
+  let hasNativeResult: 'YES' | 'NO' | 'UNKNOWN' = 'UNKNOWN';
+  let nativeTerminalFound = false;
+  let nativeTerminalStatus: RecoveryProbeReport['nativeTerminalStatus'] = 'none';
+  let canReconcile = false;
+  let shortReason = '已发起但未观测到受信任终态（断线或进程退出不等于未调用），请保持暂停';
+  let evidenceType = '证据不足';
+  let recoveryHint = '已按最小只读范围核查本地记录，未发现可收口的受信任终态；如需重试，须确认可能再次计费。';
+  let quotaResetAt =
+    (stMatchesAttempt ? st?.quotaResetAt || '' : '') ||
+    (stage === 'review' && stMatchesAttempt && !stageLaunchInFlight ? autonomyState?.reviewQuotaResetAt || '' : '');
+  let billingRisk: RecoveryProbeReport['billingRisk'] = readOnly || decided ? 'NOT_APPLICABLE' : 'LOW_OR_UNKNOWN';
+  const reviewChangesOnCurrentPatch =
+    stage === 'review' &&
+    (reviewTerminalChangesCurrentPatch(stage, latestTerminal, st?.patchSha256, stMatchesAttempt, manifest) ||
+      splitReviewChangesRequestedOnCurrentPatch(projectId, runId, manifest));
+  const reviewPassedCurrentPatch =
+    stage === 'review' && currentPatchReceiptPassed(projectId, runId, manifest) && !reviewChangesOnCurrentPatch;
+  const stageDoneSuccess = stageDoneForAttempt && (stage !== 'review' || reviewPassedCurrentPatch);
+  const importedReviewSuccess =
+    stage === 'review' &&
+    !stageLaunchInFlight &&
+    importedReceiptApproved(projectId, runId, manifest) &&
+    !reviewChangesOnCurrentPatch;
+
+  if (processAlive) {
+    recoveryCategory = 'DISPATCHED_NO_TERMINAL';
+    hasNativeResult = 'UNKNOWN';
+    shortReason = '原调用进程仍在运行，尚未产生终态，禁止重复发起';
+    evidenceType = '运行中进程核验';
+    recoveryHint = '请等待当前运行进程结束后再查看结果。';
+  } else if (stageDoneSuccess || importedReviewSuccess) {
+    recoveryCategory = 'TERMINAL_SUCCESS';
+    hasNativeResult = 'YES';
+    nativeTerminalFound = true;
+    nativeTerminalStatus = 'succeeded';
+    const autonomyLaggingOnStage = Boolean(
+      autonomyState &&
+        ((autonomyState.status === 'paused' && autonomyState.currentStage === stage) ||
+          (autonomyState.launchInFlight && autonomyState.launchStage === stage)),
+    );
+    canReconcile = !decided && !readOnly && !runProcessAlive && autonomyLaggingOnStage;
+    shortReason = canReconcile
+      ? '该阶段已有受信任成功终态，仅需补读收口，无需重新调用模型'
+      : '该阶段已有受信任成功终态，无需重新调用模型';
+    evidenceType = '受信任阶段清单与终态回执';
+    recoveryHint = canReconcile
+      ? '可执行补读收口同步调度状态（不调用模型）。'
+      : runProcessAlive
+        ? '该阶段已完成且锁定；工单当前仍有其他活动进程运行中，请等待其结束。'
+        : '已完成阶段保持锁定，不进入重试。';
+    billingRisk = 'NONE';
+  } else if (latestTerminal) {
+    nativeTerminalFound = true;
+    const ok = terminalEventSucceeded(latestTerminal, projectId, runId, manifest);
+    const stageAutoCode = !stageLaunchInFlight && autonomyState?.currentStage === stage ? autonomyState.reasonCode : '';
+    const stReasonCode = stMatchesAttempt ? st?.reasonCode || '' : '';
+    const reviewChanges =
+      stage === 'review' && (reviewBodyIndicatesFailure(latestTerminal.body) || reviewChangesOnCurrentPatch)
+        ? 'CHANGES_REQUESTED'
+        : '';
+    const unboundReviewPass =
+      stage === 'review' &&
+      !ok &&
+      !latestTerminal.reasonCode &&
+      !reviewChanges &&
+      !currentPatchReceiptPassed(projectId, runId, manifest) &&
+      (reviewBodyStrictPass(latestTerminal.body) ||
+        (latestTerminal.title === '全量分片复核终态' && !reviewBodyIndicatesFailure(latestTerminal.body)));
+    const code = (latestTerminal.reasonCode || reviewChanges || stReasonCode || stageAutoCode || '').toUpperCase();
+    const manifestLagging =
+      !runProcessAlive &&
+      (Boolean(manifest.activeAttemptId && manifestTargetsStage) ||
+        !stMatchesAttempt ||
+        st?.status === 'running' ||
+        st?.status === 'interrupted' ||
+        (stage === 'review' && Boolean(reviewChanges) && st?.status === 'done') ||
+        stageLaunchInFlight);
+    if (ok) {
+      recoveryCategory = 'TERMINAL_SUCCESS';
+      hasNativeResult = 'YES';
+      nativeTerminalStatus = 'succeeded';
+      canReconcile = !decided && !readOnly && !runProcessAlive;
+      shortReason = canReconcile
+        ? '已从本地受信任事件回查到原生成功终态，可补读收口且不重调模型'
+        : '已从本地受信任事件回查到原生成功终态，无需重新调用模型';
+      evidenceType = '本地受信任原生终态事件';
+      recoveryHint = canReconcile
+        ? '点击“补读结果并收口”同步阶段状态，不会重新发起模型调用。'
+        : runProcessAlive
+          ? '工单当前有活动进程运行中，暂不可补读收口，请等待进程结束。'
+          : '工单已有最终决定或处于只读状态，不可补读改写。';
+      billingRisk = 'NONE';
+    } else if (unboundReviewPass) {
+      recoveryCategory = 'DISPATCHED_NO_TERMINAL';
+      hasNativeResult = 'UNKNOWN';
+      nativeTerminalStatus = 'unknown';
+      canReconcile = false;
+      shortReason = '已存在复核通过回执，但未绑定当前补丁，不可作为当前补丁的审批依据';
+      evidenceType = '未绑定当前补丁的旧复核回执';
+      recoveryHint = '请针对当前最新补丁重新发起独立复核。';
+      billingRisk = readOnly || decided ? 'NOT_APPLICABLE' : 'HIGH_POSSIBLE_REBILL';
+    } else if (code === 'QUOTA_5H' || code === 'QUOTA_EXHAUSTED') {
+      recoveryCategory = 'QUOTA_EXHAUSTED';
+      hasNativeResult = 'NO';
+      nativeTerminalStatus = 'failed';
+      canReconcile = !decided && !readOnly && manifestLagging;
+      shortReason = '回查确认该尝试因额度受限失败';
+      evidenceType = '额度受限终态回执';
+      recoveryHint = quotaResetAt
+        ? `已知恢复时间：${quotaResetAt}；请等待额度恢复后再决定后续操作。`
+        : '请等待额度恢复后再手动确认重试本阶段。';
+      billingRisk = readOnly || decided ? 'NOT_APPLICABLE' : 'HIGH_POSSIBLE_REBILL';
+    } else if (code === 'AUTH_ERROR') {
+      recoveryCategory = 'AUTH_ERROR';
+      hasNativeResult = 'NO';
+      nativeTerminalStatus = 'failed';
+      canReconcile = !decided && !readOnly && manifestLagging;
+      shortReason = '回查确认该尝试因登录或鉴权异常失败';
+      evidenceType = '鉴权异常终态回执';
+      recoveryHint = '请先在对应客户端重新登录或恢复有效鉴权，再手动重试本阶段。';
+      billingRisk = readOnly || decided ? 'NOT_APPLICABLE' : 'HIGH_POSSIBLE_REBILL';
+    } else if (code === 'DESIGN_READ_DENIED' || code === 'CHANGES_REQUESTED' || code === 'REJECTED') {
+      recoveryCategory = 'REJECTED';
+      hasNativeResult = code === 'CHANGES_REQUESTED' ? 'YES' : 'NO';
+      nativeTerminalStatus = 'failed';
+      canReconcile = !decided && !readOnly && manifestLagging;
+      shortReason =
+        code === 'CHANGES_REQUESTED'
+          ? '独立复核明确返回需修改（CHANGES_REQUESTED），不能直接重试同一补丁'
+          : '回查确认该尝试被权限或策略明确拒绝';
+      evidenceType = '拒绝终态回执';
+      recoveryHint =
+        code === 'CHANGES_REQUESTED'
+          ? '请按复核意见修改并登记新补丁后再独立复核。'
+          : '请核查拒绝原因后确认是否重试本阶段。';
+      billingRisk = code === 'CHANGES_REQUESTED' || readOnly || decided ? 'NOT_APPLICABLE' : 'HIGH_POSSIBLE_REBILL';
+    } else if (code === 'NOT_SENT_CONFIRMED') {
+      recoveryCategory = 'NOT_SENT_CONFIRMED';
+      hasNativeResult = 'NO';
+      nativeTerminalStatus = 'failed';
+      canReconcile = !decided && !readOnly && manifestLagging;
+      shortReason = '有明确证据表明请求在发包前被阻断（未启动外部模型调用）';
+      evidenceType = '发包前阻断记录';
+      recoveryHint = '排查本机配置或启动问题后，可手动确认重试本阶段。';
+      billingRisk = readOnly || decided ? 'NOT_APPLICABLE' : 'LOW_OR_UNKNOWN';
+    } else {
+      recoveryCategory = 'TERMINAL_FAILED';
+      hasNativeResult = 'NO';
+      nativeTerminalStatus = 'failed';
+      canReconcile = !decided && !readOnly && manifestLagging;
+      shortReason = '回查确认该尝试已收到明确失败终态，未产出有效结果';
+      evidenceType = '本地受信任失败终态事件';
+      recoveryHint = canReconcile
+        ? '可先只读补读收口失败状态，再由本人确认是否单阶段重试。'
+        : '确认排查原因并知悉可能再次计费后，可单阶段重试。';
+      billingRisk = readOnly || decided ? 'NOT_APPLICABLE' : 'HIGH_POSSIBLE_REBILL';
+    }
+  } else {
+    const stageAutoCode = !stageLaunchInFlight && autonomyState?.currentStage === stage ? autonomyState.reasonCode : '';
+    const stReasonCode = !stageLaunchInFlight && stMatchesAttempt ? st?.reasonCode || '' : '';
+    const autoCode = (stageAutoCode || stReasonCode || '').toUpperCase();
+    if (stage === 'review' && !stageLaunchInFlight && (reviewChangesOnCurrentPatch || autoCode === 'CHANGES_REQUESTED')) {
+      recoveryCategory = 'REJECTED';
+      hasNativeResult = 'YES';
+      shortReason = '独立复核明确返回需修改（CHANGES_REQUESTED），不能直接重试同一补丁';
+      evidenceType = '独立复核退回回执';
+      recoveryHint = '请按复核意见修改并登记新补丁后再独立复核。';
+      billingRisk = 'NOT_APPLICABLE';
+    } else if (
+      !stageLaunchInFlight &&
+      !identityConflict &&
+      (autoCode === 'SPAWN_FAILED' || autoCode === 'CONFIGURATION' || autoCode === 'NOT_SENT_CONFIRMED') &&
+      !nativeSessionId &&
+      !(autonomyState && autonomyState.launchStage === stage && autonomyState.launchPid > 0)
+    ) {
+      recoveryCategory = 'NOT_SENT_CONFIRMED';
+      hasNativeResult = 'NO';
+      shortReason = '有明确证据表明请求在启动外部客户端前即被阻断，未发送模型请求';
+      evidenceType = '调度发包前阻断记录';
+      recoveryHint = '排查配置与可执行文件后，可手动确认重试本阶段。';
+      billingRisk = readOnly || decided ? 'NOT_APPLICABLE' : 'LOW_OR_UNKNOWN';
+    } else if (client === 'agy' && isStrictLowerUuid(nativeSessionId)) {
+      const nativeProbe = await probeAgyNativeSessionReadOnly(nativeSessionId);
+      evidenceType = nativeProbe.found ? '原生会话库元数据（只读）' : '原生会话回查（未见终态）';
+      if (nativeProbe.quotaResetAt && !quotaResetAt) quotaResetAt = nativeProbe.quotaResetAt;
+      if (nativeProbe.detectedCategory === 'QUOTA_EXHAUSTED') {
+        recoveryCategory = 'QUOTA_EXHAUSTED';
+        hasNativeResult = 'NO';
+        shortReason = nativeProbe.safeHint;
+        recoveryHint = quotaResetAt
+          ? `已知恢复时间：${quotaResetAt}；请等待额度恢复后再手动确认继续。`
+          : '请等待额度恢复后再手动确认继续。';
+        billingRisk = readOnly || decided ? 'NOT_APPLICABLE' : 'HIGH_POSSIBLE_REBILL';
+      } else if (nativeProbe.detectedCategory === 'AUTH_ERROR') {
+        recoveryCategory = 'AUTH_ERROR';
+        hasNativeResult = 'NO';
+        shortReason = nativeProbe.safeHint;
+        recoveryHint = '请先在 Antigravity 客户端重新登录并验证鉴权后再手动重试。';
+        billingRisk = readOnly || decided ? 'NOT_APPLICABLE' : 'HIGH_POSSIBLE_REBILL';
+      } else if (nativeProbe.detectedCategory === 'REJECTED') {
+        recoveryCategory = 'REJECTED';
+        hasNativeResult = 'NO';
+        shortReason = nativeProbe.safeHint;
+        recoveryHint = '请核查拒绝原因后再决定是否单阶段重试。';
+        billingRisk = readOnly || decided ? 'NOT_APPLICABLE' : 'HIGH_POSSIBLE_REBILL';
+      } else {
+        recoveryCategory = 'DISPATCHED_NO_TERMINAL';
+        hasNativeResult = 'UNKNOWN';
+        shortReason = nativeProbe.safeHint;
+        recoveryHint = '已只读回查原生会话元数据，仍未见可收口终态；如需重试须明确确认可能再次消耗额度。';
+        billingRisk = readOnly || decided ? 'NOT_APPLICABLE' : 'HIGH_POSSIBLE_REBILL';
+      }
+    } else {
+      recoveryCategory = 'DISPATCHED_NO_TERMINAL';
+      hasNativeResult = 'UNKNOWN';
+      shortReason = '已发起调用但未收到受信任终态（断线或进程退出不等于未调用），已保持暂停';
+      evidenceType = '阶段调度与清单记录（缺终态）';
+      recoveryHint = '未发现本地受信任终态回执；原调用可能已在供应商侧发生，重试前须由本人确认计费风险。';
+      billingRisk = readOnly || decided ? 'NOT_APPLICABLE' : 'HIGH_POSSIBLE_REBILL';
+    }
+  }
+  if (runProcessAlive) canReconcile = false;
+  if (readOnly) {
+    canReconcile = false;
+    billingRisk = 'NOT_APPLICABLE';
+    recoveryHint = '当前为只读历史项目，仅可查看既有回执与只读回查结果，禁止写入、补读收口或重派。';
+  }
+
+  const report: RecoveryProbeReport = {
+    mode: 'readonly-probe',
+    projectId,
+    runId,
+    stage,
+    attemptNo,
+    attemptId,
+    nativeSessionId,
+    nativeSessionRef,
+    processAlive,
+    recoveryCategory,
+    hasNativeResult,
+    nativeTerminalFound,
+    nativeTerminalStatus,
+    canReconcile,
+    shortReason,
+    evidenceType,
+    safeLocation,
+    recoveryHint,
+    quotaResetAt,
+    billingRisk,
+    probedAt: new Date().toISOString(),
+    notice: '仅只读回查既有记录与受信任元数据：未调用模型、未改写原始回执，不提供供应商侧计费保证。',
+  };
+
+  if (asJson) {
+    reply(JSON.stringify(report, null, 2));
+    return;
+  }
+  reply('只读中断回查（autonomy probe）');
+  const attemptText = report.attemptNo !== null ? `#${report.attemptNo}` : report.attemptId ? shortSafeId(report.attemptId, 8) : '未知';
+  reply(`project=${report.projectId}  run=${report.runId}  stage=${report.stage}  attempt=${attemptText}`);
+  reply(`分类=${report.recoveryCategory}  原生结果=${report.hasNativeResult}  可补读收口=${String(report.canReconcile)}`);
+  reply(`原因=${report.shortReason}`);
+  reply(`证据=${report.evidenceType}（${report.safeLocation}）`);
+  reply(`计费风险=${report.billingRisk}  提示=${report.recoveryHint}`);
+  reply(`说明=${report.notice}`);
+}
+
+function cmdAutonomyReconcile(args: Args, project: ProjectRecord, runId: string): void {
+  if (isReadOnlyProjectRecord(project)) fail('当前为只读历史项目，不可写入或补读收口');
+  const projectId = project.projectId;
+  const stage = need(args, 'stage');
+  if (!STAGE_NAMES.includes(stage)) fail(`--stage 必须是 ${STAGE_NAMES.join(' / ')}`);
+  const expectedAttempt = opt(args, 'expected-attempt') ?? '';
+  const asJson = args.flags.has('json');
+  requireRun(projectId, runId);
+
+  const release = tryLock(`run:${projectId}:${runId}`, true);
+  if (!release) fail('该 run 正被另一进程写入，或锁状态无法确认，拒绝补读收口');
+  try {
+    const manifest = loadManifest(projectId, runId);
+    if (!manifest) fail(`run ${runId} 不存在`);
+    if (manifest.state === 'approved' || manifest.state === 'rejected' || patchAlreadyDecided(projectId, runId, manifest)) {
+      fail('工单已有用户最终决定，拒绝补读改写');
+    }
+    const autonomyState = loadAutonomyStateDetail(projectId, runId);
+    if (
+      (manifest.activeAttemptId && manifest.pid > 0 && pidAlive(manifest.pid)) ||
+      (autonomyState && autonomyState.launchPid > 0 && !autonomyState.launchExited && pidAlive(autonomyState.launchPid))
+    ) {
+      fail('该 run 仍有存活进程，拒绝补读收口');
+    }
+    const st = manifest.stages[stage];
+    if (!st) fail('阶段不存在');
+    const stageLaunchInFlight = Boolean(autonomyState?.launchInFlight && autonomyState.launchStage === stage);
+    const launchAttemptForStage = stageLaunchInFlight ? autonomyState!.launchAttemptId : '';
+    const stageActiveAttempt = manifest.currentStage === stage ? manifest.activeAttemptId : '';
+    const currentAttemptId = launchAttemptForStage || stageActiveAttempt || st.attemptId || '';
+    if (expectedAttempt && currentAttemptId && expectedAttempt !== currentAttemptId) {
+      fail(`当前阶段 attemptId 已变更为 ${currentAttemptId}（与期望 ${expectedAttempt} 不符）`);
+    }
+    const attemptId = expectedAttempt || currentAttemptId;
+    const stMatchesAttempt = !attemptId || (Boolean(st.attemptId) && st.attemptId === attemptId);
+    const events = listEvents(projectId, runId);
+    const matched = events.filter((ev) => isLiveClientTerminalEvent(ev, projectId, runId, stage, attemptId));
+    const rawLatestTerminal = matched.length > 0 ? matched[matched.length - 1] : undefined;
+    const { identityConflict } = resolveAttemptLiveIdentity(
+      events,
+      projectId,
+      runId,
+      stage,
+      attemptId,
+      st,
+      stMatchesAttempt,
+      rawLatestTerminal,
+    );
+    const latestTerminal = identityConflict ? undefined : rawLatestTerminal;
+
+    let manifestUpdated = false;
+    let importedReviewReconciled = false;
+    let reconciledStatus = stMatchesAttempt ? st.status : 'pending';
+    let reconciledReasonCode = stMatchesAttempt ? st.reasonCode ?? '' : '';
+    const latestTerminalOk = latestTerminal ? terminalEventSucceeded(latestTerminal, projectId, runId, manifest) : false;
+    const importedReviewSuccess =
+      stage === 'review' &&
+      !stageLaunchInFlight &&
+      !reviewTerminalChangesCurrentPatch(stage, latestTerminal, st.patchSha256, stMatchesAttempt, manifest) &&
+      importedReceiptApproved(projectId, runId, manifest) &&
+      !splitReviewChangesRequestedOnCurrentPatch(projectId, runId, manifest);
+
+    if (latestTerminal && (!importedReviewSuccess || latestTerminalOk)) {
+      const ok = latestTerminalOk;
+      const reviewChanges =
+        stage === 'review' &&
+        (reviewBodyIndicatesFailure(latestTerminal.body) || splitReviewChangesRequestedOnCurrentPatch(projectId, runId, manifest));
+      const unboundReviewPass =
+        stage === 'review' &&
+        !ok &&
+        !latestTerminal.reasonCode &&
+        !reviewChanges &&
+        !currentPatchReceiptPassed(projectId, runId, manifest) &&
+        (reviewBodyStrictPass(latestTerminal.body) ||
+          (latestTerminal.title === '全量分片复核终态' && !reviewBodyIndicatesFailure(latestTerminal.body)));
+      if (unboundReviewPass) {
+        fail('复核回执未绑定当前补丁，拒绝按通过结果补读收口');
+      }
+      const effectiveReasonCode = latestTerminal.reasonCode || (reviewChanges ? 'CHANGES_REQUESTED' : '');
+      const nextStatus = ok ? 'done' : 'failed';
+      const activeTargetsStage = Boolean(
+        manifest.activeAttemptId && (manifest.activeAttemptId === attemptId || manifest.currentStage === stage),
+      );
+      const needsSync =
+        activeTargetsStage ||
+        !stMatchesAttempt ||
+        st.status === 'running' ||
+        st.status === 'interrupted' ||
+        (ok && st.status !== 'done') ||
+        (!ok && st.status === 'done');
+      if (needsSync) {
+        st.status = nextStatus;
+        if (attemptId && (!st.attemptId || !stMatchesAttempt)) st.attemptId = attemptId;
+        if (latestTerminal.model && (!st.model || !stMatchesAttempt)) st.model = latestTerminal.model;
+        if (latestTerminal.sessionId && (!st.sessionId || !stMatchesAttempt)) st.sessionId = latestTerminal.sessionId;
+        else if (!stMatchesAttempt) st.sessionId = '';
+        if (!st.endedAt || !stMatchesAttempt) st.endedAt = latestTerminal.time || new Date().toISOString();
+        if ((!st.terminal || !stMatchesAttempt) && latestTerminal.nativeId) st.terminal = latestTerminal.nativeId;
+        else if (!stMatchesAttempt) st.terminal = '';
+        if (effectiveReasonCode) st.reasonCode = effectiveReasonCode;
+        else if (ok || !stMatchesAttempt) st.reasonCode = '';
+        if (!stMatchesAttempt || (latestTerminal.tokens.known && !st.tokens.known)) st.tokens = latestTerminal.tokens;
+        st.reason = ok
+          ? ''
+          : reviewChanges
+            ? '独立复核返回 CHANGES_REQUESTED'
+            : (!stMatchesAttempt ? '' : st.reason) || '已从受信任原生终态事件补读失败结论';
+        if (activeTargetsStage) {
+          manifest.activeAttemptId = '';
+          manifest.pid = 0;
+        }
+        if (ok) {
+          if (stage === 'review' && currentPatchReceiptPassed(projectId, runId, manifest)) {
+            manifest.state = 'awaiting_user';
+          } else if (manifest.state === 'interrupted' || manifest.state === 'failed') {
+            manifest.state = stage === 'review' ? 'review_recorded' : 'in_progress';
+          }
+        } else {
+          manifest.state = 'failed';
+        }
+        saveManifest(manifest);
+        appendEvent(
+          newEvent({
+            projectId,
+            runId,
+            attemptId,
+            agent: 'Hub',
+            stage,
+            type: 'meta',
+            title: `补读原生终态并收口：${stage}`,
+            body: `已依据本地受信任终态事件（${shortSafeId(latestTerminal.eventId, 12)}）同步阶段状态为 ${nextStatus}，未重新调用模型、未改写原始回执。`,
+            model: '',
+            sessionId: '',
+            tokens: unknownTokens('补读收口无模型计量'),
+            provenance: 'live',
+            source: 'cli:reconcile',
+            dedupKey: `reconcile|${stage}|${attemptId || 'none'}|${latestTerminal.eventId}`,
+            nativeId: '',
+            reasonCode: effectiveReasonCode,
+          }),
+        );
+        manifestUpdated = true;
+      }
+      reconciledStatus = st.status;
+      reconciledReasonCode = st.reasonCode ?? effectiveReasonCode;
+    } else if (importedReviewSuccess) {
+      importedReviewReconciled = true;
+      reconciledStatus = 'done';
+      reconciledReasonCode = '';
+    } else if (!stMatchesAttempt || st.status !== 'done') {
+      fail('未找到可补读的受信任原生终态事件，拒绝无依据收口');
+    } else if (
+      stage === 'review' &&
+      (!currentPatchReceiptPassed(projectId, runId, manifest) ||
+        splitReviewChangesRequestedOnCurrentPatch(projectId, runId, manifest))
+    ) {
+      fail('复核阶段结论非当前补丁 PASS，拒绝按成功终态收口');
+    }
+
+    const result = {
+      mode: 'reconcile-no-model-call',
+      projectId,
+      runId,
+      stage,
+      attemptNo: resolveStageAttemptNo(manifest, stage, st.attemptId || attemptId, autonomyState),
+      attemptId: st.attemptId || attemptId,
+      manifestUpdated,
+      stageStatus: reconciledStatus,
+      reasonCode: reconciledReasonCode,
+      triggeredModelCall: false,
+      message: manifestUpdated
+        ? `已补读阶段 ${stage} 原生终态并收口（状态=${reconciledStatus}），未重新调用模型。`
+        : importedReviewReconciled
+          ? `阶段 ${stage} 已有当前补丁已通过的导入复核回执（状态=${reconciledStatus}），仅只读收口，未改写原始记录、未重新调用模型。`
+          : `阶段 ${stage} 清单已与受信任原生终态一致（状态=${reconciledStatus}），未改写原始记录、未重新调用模型。`,
+    };
+    if (asJson) {
+      reply(JSON.stringify(result, null, 2));
+    } else {
+      out(result.message);
+    }
   } finally {
     release();
   }
@@ -1533,8 +2328,15 @@ async function cmdAutonomyInspectDesign(args: Args, project: ProjectRecord, mani
     reject('AUTONOMY_NOT_PAUSED_DESIGN', '自主调度当前不是暂停在 design 阶段');
     return;
   }
-  if (autonomyState.reasonCode !== 'STAGE_NOT_CONFIRMED') {
-    reject('AUTONOMY_REASON_MISMATCH', `自主调度暂停原因为 ${autonomyState.reasonCode || '未知'}，非 STAGE_NOT_CONFIRMED`);
+  const rejectedRecheckCandidate =
+    autonomyState.reasonCode === 'REJECTED' &&
+    autonomyState.designReadDeniedRecheckPending &&
+    autonomyState.designReadDeniedRecheckTargetAttemptId !== '';
+  if (autonomyState.reasonCode !== 'STAGE_NOT_CONFIRMED' && !rejectedRecheckCandidate) {
+    reject(
+      'AUTONOMY_REASON_MISMATCH',
+      `自主调度暂停原因为 ${autonomyState.reasonCode || '未知'}，非 STAGE_NOT_CONFIRMED 或严格挂起只读补核 REJECTED 候选`,
+    );
     return;
   }
   if (autonomyState.launchInFlight || autonomyState.confirmRetry || autonomyState.retryStage !== '') {
@@ -1627,7 +2429,18 @@ async function cmdAutonomyInspectDesign(args: Args, project: ProjectRecord, mani
     reject('USAGE_UNKNOWN', '设计阶段缺少有效用量统计');
     return;
   }
-  if (design.reasonCode && design.reasonCode !== 'DESIGN_READ_DENIED') {
+  const rejectedRecheckMatched =
+    rejectedRecheckCandidate &&
+    autonomyState.designReadDeniedRecheckTargetAttemptId === design.attemptId;
+  if (rejectedRecheckCandidate && !rejectedRecheckMatched) {
+    reject('AUTONOMY_STATE_CONFLICT', '自主调度挂起 REJECTED 补核目标尝试与当前设计尝试不一致');
+    return;
+  }
+  if (
+    design.reasonCode &&
+    design.reasonCode !== 'DESIGN_READ_DENIED' &&
+    !(rejectedRecheckMatched && design.reasonCode === 'REJECTED')
+  ) {
     reject('STAGE_REASON_CODE_MISMATCH', `设计阶段原因码为 ${design.reasonCode}，不适用本核验`);
     return;
   }
@@ -1718,7 +2531,9 @@ async function cmdAutonomyInspectDesign(args: Args, project: ProjectRecord, mani
         ev.tokens.known === true &&
         ev.tokens.total === design.tokens.total &&
         ev.title === '阶段未成功：design' &&
-        (!ev.reasonCode || ev.reasonCode === 'DESIGN_READ_DENIED');
+        (design.reasonCode === 'REJECTED'
+          ? rejectedRecheckMatched && ev.reasonCode === 'REJECTED'
+          : !ev.reasonCode || ev.reasonCode === 'DESIGN_READ_DENIED');
       if (ok) matchedTerminal = true;
     } else if (ev.type === 'tool') {
       toolReminders += 1;

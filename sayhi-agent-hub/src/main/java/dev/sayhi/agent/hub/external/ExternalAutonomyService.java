@@ -42,6 +42,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
@@ -56,6 +57,10 @@ public class ExternalAutonomyService {
   private static final Pattern UUID_RE =
       Pattern.compile("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$");
   private static final String QUOTA_5H = "QUOTA_5H";
+  private static final String QUOTA_EXHAUSTED = "QUOTA_EXHAUSTED";
+  private static final String AUTH_ERROR = "AUTH_ERROR";
+  private static final String NOT_SENT_CONFIRMED = "NOT_SENT_CONFIRMED";
+  private static final String REJECTED = "REJECTED";
   private static final String DESIGN_READ_DENIED = "DESIGN_READ_DENIED";
   private static final String EVIDENCE_READ_ONLY_TOOL_DENIED = "READ_ONLY_TOOL_DENIED";
   private static final Set<String> READ_ONLY_TOOLS = Set.of(
@@ -310,6 +315,470 @@ public class ExternalAutonomyService {
     return action.get();
   }
 
+  boolean isNeonOnly() {
+    return neonOnly;
+  }
+
+  boolean isReadOnlyProject(String projectId) {
+    JsonNode projectJson = hubService.readProjectRecord(projectId).orElse(null);
+    return hubService.isReadOnlyProject(projectId, projectJson, allowedProject);
+  }
+
+  /** 为工单详情补充含运行时路线与互斥状态的统一中断恢复诊断（纯只读）。 */
+  public ExternalHubModels.RunDetail enrichDetail(ExternalHubModels.RunDetail detail) {
+    return enrichDetail(detail, true);
+  }
+
+  public ExternalHubModels.RunDetail enrichDetail(ExternalHubModels.RunDetail detail, String after) {
+    return enrichDetail(detail, after != null && !after.isBlank());
+  }
+
+  private ExternalHubModels.RunDetail enrichDetail(ExternalHubModels.RunDetail detail, boolean reloadAllEvents) {
+    if (detail == null || detail.project() == null || detail.run() == null) {
+      return detail;
+    }
+    String pid = detail.project().projectId();
+    String rid = detail.run().runId();
+    JsonNode manifest = hubService.readManifestReadOnly(pid, rid);
+    JsonNode rawState = hubService.readRawAutonomyState(pid, rid);
+    List<ExternalHubModels.EventView> allEvents =
+        (reloadAllEvents || detail.events() == null)
+            ? hubService.listAllEventsReadOnly(pid, rid)
+            : detail.events();
+    boolean readOnly = isReadOnlyProject(pid);
+    boolean managed = enabled && !readOnly && ID.matcher(allowedProject).matches() && allowedProject.equals(pid);
+    boolean busy = isRunBusyInMemory(pid, rid);
+    ExternalHubModels.RecoveryView recovery =
+        ExternalRecoveryEvaluator.evaluate(
+            pid,
+            rid,
+            manifest,
+            rawState,
+            detail.autonomy(),
+            detail.stages(),
+            allEvents,
+            detail.gate(),
+            detail.review(),
+            detail.decisions(),
+            detail.run().state(),
+            new ExternalRecoveryEvaluator.RuntimeContext(readOnly, enabled, managed, neonOnly, busy));
+    return hubService.withRecovery(detail, recovery);
+  }
+
+  /**
+   * 统一恢复操作入口（SH-04）：
+   * <ul>
+   *   <li>PROBE：只读回查原会话（无新模型调用），若已存在受信任终态则自动补读收口；</li>
+   *   <li>RECONCILE：仅补读既有原生终态并收口（无新模型调用，不改写原始回执）；</li>
+   *   <li>RETRY_STAGE：仅针对符合条件的单个失败阶段，强制校验风险确认、项目、阶段、证据、尝试号、pauseId 与幂等键，复用既有互斥与调度通道。</li>
+   * </ul>
+   */
+  public ExternalHubModels.RecoveryActionResult executeRecovery(
+      String projectId, String runId, ExternalHubModels.RecoveryActionRequest req) {
+    if (!enabled || !hubService.isEnabled() || root == null) {
+      throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "本机自主调度未启用，无法执行恢复操作");
+    }
+    if (projectId == null || !ID.matcher(projectId).matches() || runId == null || !UUID_RE.matcher(runId).matches()) {
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "非法项目或工单标识");
+    }
+    if (!hubService.isAllowedProject(projectId)) {
+      throw new ResponseStatusException(HttpStatus.FORBIDDEN, "该项目未在当前外部工作台授权范围内");
+    }
+    if (isReadOnlyProject(projectId)) {
+      throw new ResponseStatusException(HttpStatus.FORBIDDEN, "当前为只读历史项目，不可写入、不可收口、不可重派");
+    }
+    if (!ID.matcher(allowedProject).matches() || !allowedProject.equals(projectId)) {
+      throw new ResponseStatusException(HttpStatus.FORBIDDEN, "该项目不在自主调度执行白名单中");
+    }
+    if (req == null || req.action() == null) {
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "缺少恢复操作类型");
+    }
+    String action = req.action().trim().toUpperCase();
+    if (!ExternalRecoveryEvaluator.ACTION_PROBE.equals(action)
+        && !ExternalRecoveryEvaluator.ACTION_RECONCILE.equals(action)
+        && !ExternalRecoveryEvaluator.ACTION_RETRY_STAGE.equals(action)) {
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "不支持的恢复操作：" + action);
+    }
+
+    return withSchedulerLock(
+        () -> {
+          String key = projectId + "/" + runId;
+          if (contexts.containsKey(key)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "该工单正在处理中，请稍后再试");
+          }
+          Context context = lockContext(projectId, runId);
+          if (context == null) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "无法获取工单互斥锁，可能正在处理中");
+          }
+          contexts.put(key, context);
+          try {
+            ExternalHubModels.RunDetail detail = hubService.detail(projectId, runId, null);
+            JsonNode manifest = readJson(manifestFile(projectId, runId), 2 * 1024 * 1024);
+            if (!projectId.equals(manifest.path("projectId").asText(""))
+                || !runId.equals(manifest.path("runId").asText(""))) {
+              throw new ResponseStatusException(HttpStatus.FORBIDDEN, "工单清单归属不匹配");
+            }
+            ExternalHubModels.RecoveryView current =
+                evaluateRecoveryForLockedRun(projectId, runId, manifest, context.state, detail);
+            if (current.completed() || !current.visible()) {
+              throw new ResponseStatusException(HttpStatus.CONFLICT, "当前工单已完成、待审批或未中断，无需恢复操作");
+            }
+            if (current.readOnlyProject()) {
+              throw new ResponseStatusException(HttpStatus.FORBIDDEN, "只读历史项目不可写入或重派");
+            }
+            if (current.processAlive()) {
+              throw new ResponseStatusException(HttpStatus.CONFLICT, "检测到原有调用进程仍在运行，禁止重复发起");
+            }
+            String reqStage = clean(req.stage());
+            if (reqStage.isEmpty() || !reqStage.equals(current.stage())) {
+              throw new ResponseStatusException(
+                  HttpStatus.CONFLICT, "目标阶段已变化（当前：" + current.stage() + "），请刷新页面后核对");
+            }
+            if (req.expectedAttemptNo() == null || req.expectedAttemptNo().intValue() != current.attemptNo()) {
+              throw new ResponseStatusException(
+                  HttpStatus.CONFLICT, "尝试编号已变化（当前：#" + current.attemptNo() + "），请刷新页面后核对");
+            }
+            String reqAttemptId = clean(req.expectedAttemptId());
+            boolean requireAttemptIdMatch =
+                !ExternalRecoveryEvaluator.ACTION_PROBE.equals(action);
+            if (!current.attemptId().isEmpty()
+                && ((requireAttemptIdMatch && reqAttemptId.isEmpty())
+                    || (!reqAttemptId.isEmpty() && !reqAttemptId.equals(current.attemptId())))) {
+              throw new ResponseStatusException(HttpStatus.CONFLICT, "尝试标识不匹配或缺失，请刷新页面后核对");
+            }
+            String reqCategory = clean(req.expectedCategory()).toUpperCase();
+            if (!reqCategory.isEmpty() && !reqCategory.equals(current.recoveryCategory())) {
+              throw new ResponseStatusException(
+                  HttpStatus.CONFLICT, "中断分类已更新为 " + current.categoryLabel() + "，请刷新页面后核对");
+            }
+            if (!current.allowedActions().contains(action)) {
+              throw new ResponseStatusException(
+                  HttpStatus.CONFLICT, "当前状态不允许执行该操作（推荐：" + current.recommendedActionLabel() + "）");
+            }
+
+            if (ExternalRecoveryEvaluator.ACTION_PROBE.equals(action)) {
+              return handleRecoveryProbeLocked(context, projectId, runId, current);
+            }
+            if (ExternalRecoveryEvaluator.ACTION_RECONCILE.equals(action)) {
+              return handleRecoveryReconcileLocked(context, projectId, runId, current);
+            }
+            return handleRecoveryRetryLocked(context, projectId, runId, manifest, current, req);
+          } catch (ResponseStatusException e) {
+            throw e;
+          } catch (IOException e) {
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "读取或保存恢复状态失败");
+          } finally {
+            release(key, context);
+          }
+        });
+  }
+
+  private ExternalHubModels.RecoveryView evaluateRecoveryForLockedRun(
+      String projectId,
+      String runId,
+      JsonNode manifest,
+      ObjectNode rawState,
+      ExternalHubModels.RunDetail detail) {
+    boolean readOnly = isReadOnlyProject(projectId);
+    boolean managed = enabled && !readOnly && ID.matcher(allowedProject).matches() && allowedProject.equals(projectId);
+    return ExternalRecoveryEvaluator.evaluate(
+        projectId,
+        runId,
+        manifest,
+        rawState,
+        detail.autonomy(),
+        detail.stages(),
+        detail.events(),
+        detail.gate(),
+        detail.review(),
+        detail.decisions(),
+        detail.run().state(),
+        new ExternalRecoveryEvaluator.RuntimeContext(readOnly, enabled, managed, neonOnly, false));
+  }
+
+  private ExternalHubModels.RecoveryActionResult handleRecoveryProbeLocked(
+      Context context, String projectId, String runId, ExternalHubModels.RecoveryView current)
+      throws IOException {
+    JsonNode report =
+        runCliJsonCommand(
+            List.of(
+                nodeBin,
+                cliBin,
+                "autonomy",
+                "probe",
+                "--project",
+                projectId,
+                "--run",
+                runId,
+                "--stage",
+                current.stage(),
+                "--json"),
+            "autonomy-recovery-probe");
+    if (report == null
+        || !"readonly-probe".equals(report.path("mode").asText(""))
+        || !projectId.equals(report.path("projectId").asText(""))
+        || !runId.equals(report.path("runId").asText(""))) {
+      throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "只读回查原会话未能返回有效结果，未发起模型调用");
+    }
+
+    String probedAt = report.path("probedAt").asText(Instant.now().toString());
+    String probeCategory = report.path("recoveryCategory").asText("").trim();
+    if (probeCategory.isEmpty()) {
+      probeCategory = ExternalRecoveryEvaluator.CAT_DISPATCHED_NO_TERMINAL;
+    }
+    String shortReason = ExternalRecoveryEvaluator.sanitizeText(report.path("shortReason").asText(""), 160);
+    String recoveryHint = ExternalRecoveryEvaluator.sanitizeText(report.path("recoveryHint").asText(""), 180);
+    String quotaResetAt = ExternalRecoveryEvaluator.extractQuotaResetText(report.path("quotaResetAt").asText(""));
+    boolean dispatchedNoTerminal =
+        ExternalRecoveryEvaluator.CAT_DISPATCHED_NO_TERMINAL.equalsIgnoreCase(probeCategory);
+    boolean canReconcile = !dispatchedNoTerminal && report.path("canReconcile").asBoolean(false);
+    boolean nativeTerminalFound =
+        !dispatchedNoTerminal && report.path("nativeTerminalFound").asBoolean(false);
+    boolean processAlive = report.path("processAlive").asBoolean(false);
+
+    if (context.state != null) {
+      ObjectNode probeNode = context.state.putObject("recoveryProbe");
+      probeNode.put("stage", current.stage());
+      probeNode.put("attemptNo", current.attemptNo());
+      probeNode.put("attemptId", current.attemptId());
+      probeNode.put("probedAt", probedAt);
+      probeNode.put("recoveryCategory", probeCategory);
+      probeNode.put("hasNativeResult", report.path("hasNativeResult").asText("UNKNOWN"));
+      probeNode.put("canReconcile", canReconcile);
+      probeNode.put("nativeTerminalFound", nativeTerminalFound);
+      probeNode.put("processAlive", processAlive);
+      probeNode.put("shortReason", shortReason);
+      probeNode.put("recoveryHint", recoveryHint);
+      probeNode.put("quotaResetAt", quotaResetAt);
+      saveState(context);
+    }
+
+    event(
+        projectId,
+        runId,
+        current.stage(),
+        "meta",
+        "只读回查原会话：" + current.stage(),
+        "仅只读核查既有记录与原生会话元数据（未调用模型、未改写原始回执）："
+            + (shortReason.isEmpty() ? probeCategory : shortReason)
+            + "（"
+            + current.evidence().safeLocation()
+            + "）。",
+        "");
+
+    String reportStage = report.path("stage").asText("");
+    String reportAttemptId = report.path("attemptId").asText("");
+    boolean probeTargetMatches =
+        (reportStage.isEmpty() || current.stage().equals(reportStage))
+            && (reportAttemptId.isEmpty()
+                || current.attemptId().isEmpty()
+                || current.attemptId().equals(reportAttemptId));
+    if (!processAlive && canReconcile && nativeTerminalFound && probeTargetMatches) {
+      return handleRecoveryReconcileLocked(context, projectId, runId, current);
+    }
+
+    ExternalHubModels.RunDetail refreshedDetail = hubService.detail(projectId, runId, null);
+    JsonNode refreshedManifest = readJson(manifestFile(projectId, runId), 2 * 1024 * 1024);
+    ExternalHubModels.RecoveryView updated =
+        evaluateRecoveryForLockedRun(projectId, runId, refreshedManifest, context.state, refreshedDetail);
+    String msg =
+        processAlive
+            ? "回查显示原调用进程仍在运行，已继续等待，未发起重调。"
+            : "只读回查完成（未调用模型）：" + updated.shortReason();
+    return new ExternalHubModels.RecoveryActionResult(true, ExternalRecoveryEvaluator.ACTION_PROBE, msg, false, updated);
+  }
+
+  private ExternalHubModels.RecoveryActionResult handleRecoveryReconcileLocked(
+      Context context, String projectId, String runId, ExternalHubModels.RecoveryView current)
+      throws IOException {
+    List<String> cmd = new ArrayList<>(List.of(
+        nodeBin, cliBin, "autonomy", "reconcile", "--project", projectId, "--run", runId, "--stage", current.stage()));
+    if (!current.attemptId().isEmpty()) {
+      cmd.add("--expected-attempt");
+      cmd.add(current.attemptId());
+    }
+    cmd.add("--json");
+    JsonNode report = runCliJsonCommand(cmd, "autonomy-recovery-reconcile");
+    if (report == null
+        || !"reconcile-no-model-call".equals(report.path("mode").asText(""))
+        || !projectId.equals(report.path("projectId").asText(""))
+        || !runId.equals(report.path("runId").asText(""))) {
+      throw new ResponseStatusException(HttpStatus.CONFLICT, "未找到可补读的受信任原生终态，已保持暂停（未调用模型）");
+    }
+
+    String stageStatus = report.path("stageStatus").asText("");
+    String reconciledReasonCode = report.path("reasonCode").asText("");
+    ExternalHubModels.RunDetail afterDetail = hubService.detail(projectId, runId, null);
+    JsonNode afterManifest = readJson(manifestFile(projectId, runId), 2 * 1024 * 1024);
+
+    if (context.state != null) {
+      context.state.putObject("launch");
+      ExternalHubModels.Gate gate = afterDetail.gate();
+      ExternalHubModels.ReviewView reviewView = afterDetail.review();
+      String decided = validDecisionState(afterDetail.decisions());
+      if (decided.isEmpty() && isGatePassReady(gate, reviewView, gate.patchSha256())) {
+        context.state.put("lastPatchSha256", gate.patchSha256());
+        awaitUser(
+            context,
+            "review",
+            "已补读原生终态并核验审批闸门通过，等待你在原工单审批；未重新调用模型、不会代批或合并。");
+      } else if ("done".equals(stageStatus) && !"review".equals(current.stage())) {
+        String nextStage =
+            "design".equals(current.stage())
+                ? "develop"
+                : "develop".equals(current.stage()) ? "review" : "review";
+        pause(
+            context,
+            nextStage,
+            "已补读阶段 " + current.stage() + " 的原生成功终态并收口（未重新调用模型）；原产物与用量已完整保留",
+            "STAGE_RECONCILED");
+      } else if ("done".equals(stageStatus) && "review".equals(current.stage())) {
+        if (!decided.isEmpty()) {
+          if (!gate.patchSha256().isBlank()) context.state.put("lastPatchSha256", gate.patchSha256());
+          pause(
+              context,
+              "review",
+              "原工单对当前补丁与复核已有用户最终决定（" + decided + "），未进入人工审批（未重新调用模型）",
+              "USER_DECIDED");
+        } else {
+          pause(
+              context,
+              "review",
+              "复核阶段已完成但未通过工作台审批闸门校验，未进入人工审批（未重新调用模型）" + problemSuffix(gate),
+              "RECEIPT_INVALID");
+        }
+      } else {
+        String nextCode = reconciledReasonCode.isEmpty() ? "STAGE_NOT_CONFIRMED" : reconciledReasonCode;
+        pause(
+            context,
+            current.stage(),
+            "已补读阶段 " + current.stage() + " 的原生失败终态并收口（未重新调用模型）；请核查后决定下一步",
+            nextCode);
+      }
+    }
+
+    ExternalHubModels.RunDetail finalDetail = hubService.detail(projectId, runId, null);
+    ExternalHubModels.RecoveryView updated =
+        evaluateRecoveryForLockedRun(projectId, runId, afterManifest, context.state, finalDetail);
+    String message = ExternalRecoveryEvaluator.sanitizeText(report.path("message").asText(""), 180);
+    if (message.isEmpty()) {
+      message = "已完成只读补读与收口（未重新调用模型）。";
+    }
+    return new ExternalHubModels.RecoveryActionResult(
+        true, ExternalRecoveryEvaluator.ACTION_RECONCILE, message, false, updated);
+  }
+
+  private ExternalHubModels.RecoveryActionResult handleRecoveryRetryLocked(
+      Context context,
+      String projectId,
+      String runId,
+      JsonNode manifest,
+      ExternalHubModels.RecoveryView current,
+      ExternalHubModels.RecoveryActionRequest req)
+      throws IOException {
+    if (!Boolean.TRUE.equals(req.billingRiskConfirmed())) {
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "付费重试必须明确勾选并确认计费风险");
+    }
+    if (context.state == null || !"paused".equals(context.state.path("status").asText(""))) {
+      throw new ResponseStatusException(HttpStatus.CONFLICT, "当前工单未处于自主调度暂停态，拒绝通过网页重试");
+    }
+    String problem = configurationProblem();
+    if (!problem.isEmpty()) {
+      throw new ResponseStatusException(HttpStatus.CONFLICT, "本机自主调度配置不可用：" + problem);
+    }
+    ensurePauseMetadata(context);
+    String pauseId = context.state.path("pauseId").asText("");
+    String expectedPauseId = clean(req.expectedPauseId());
+    if (!UUID_RE.matcher(pauseId).matches()
+        || !pauseId.equals(expectedPauseId)
+        || pauseId.equals(context.state.path("lastConsumedPauseId").asText(""))) {
+      throw new ResponseStatusException(HttpStatus.CONFLICT, "暂停状态已变化或已消费，请刷新页面后重新核对");
+    }
+    if (ExternalRecoveryEvaluator.CAT_TERMINAL_SUCCESS.equals(current.recoveryCategory())) {
+      throw new ResponseStatusException(HttpStatus.CONFLICT, "当前阶段已有原生成功终态，请走只读补读收口，禁止付费重试");
+    }
+    if ("done".equalsIgnoreCase(manifest.path("stages").path(current.stage()).path("status").asText(""))) {
+      throw new ResponseStatusException(HttpStatus.CONFLICT, "已成功阶段锁定不可重试");
+    }
+    if (isMarkedSplitChangesBlocked(context)) {
+      throw new ResponseStatusException(HttpStatus.CONFLICT, "当前补丁复核结论为需修改，禁止原补丁重试，请登记新补丁");
+    }
+    if (ExternalRecoveryEvaluator.CAT_DISPATCHED_NO_TERMINAL.equals(current.recoveryCategory())
+        && !current.probeCompletedForAttempt()) {
+      throw new ResponseStatusException(HttpStatus.CONFLICT, "未知终态必须先执行只读回查原会话，确认无结果后再决定是否重试");
+    }
+
+    String idempotencyKey =
+        "retry|" + runId + "|" + current.stage() + "|" + current.attemptNo() + "|" + pauseId;
+    if (idempotencyKey.equals(context.state.path("lastRecoveryIdempotencyKey").asText(""))
+        || idempotencyKey.equals(context.state.path("lastConsumedRecoveryKey").asText(""))) {
+      throw new ResponseStatusException(HttpStatus.CONFLICT, "该次单阶段重试请求已提交，请勿重复触发");
+    }
+
+    // 若清单仍保留已死亡进程的 activeAttemptId，先调用既有只读安全清理 run resume 标记为 interrupted（不调用模型）。
+    if (!manifest.path("activeAttemptId").asText("").isEmpty()) {
+      boolean resumed =
+          runCliSimpleCommand(
+              List.of(nodeBin, cliBin, "run", "resume", "--project", projectId, "--run", runId),
+              "autonomy-recovery-resume");
+      if (!resumed) {
+        throw new ResponseStatusException(HttpStatus.CONFLICT, "清理旧中断尝试占位失败（可能仍有锁或存活进程），未发起重试");
+      }
+    }
+
+    Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+    Instant pausedAt = parseInstant(context.state.path("pausedAt").asText(""));
+    Instant lastReqAt = parseInstant(context.state.path("lastRequestCreatedAt").asText(""));
+    if (pausedAt != null && !now.isAfter(pausedAt)) {
+      now = pausedAt.plusMillis(1);
+    }
+    if (lastReqAt != null && !now.isAfter(lastReqAt)) {
+      now = lastReqAt.plusMillis(1);
+    }
+
+    ObjectNode requestDoc = mapper.createObjectNode();
+    requestDoc.put("version", 1);
+    requestDoc.put("projectId", projectId);
+    requestDoc.put("runId", runId);
+    requestDoc.put("confirmRetry", true);
+    requestDoc.put("pauseId", pauseId);
+    requestDoc.put("retryStage", current.stage());
+    requestDoc.put("expectedAttemptNo", current.attemptNo());
+    if (!current.attemptId().isEmpty()) {
+      requestDoc.put("expectedAttemptId", current.attemptId());
+    }
+    requestDoc.put("idempotencyKey", idempotencyKey);
+    requestDoc.put("createdAt", now.toString());
+
+    context.state.put("lastRecoveryIdempotencyKey", idempotencyKey);
+    saveState(context);
+    writeJsonAtomic(requestRoot().resolve(projectId).resolve(runId + ".json"), requestDoc);
+
+    event(
+        projectId,
+        runId,
+        current.stage(),
+        "meta",
+        "本人确认计费风险：申请单阶段重试（" + current.stage() + "）",
+        "已核验项目、阶段（"
+            + current.stage()
+            + "）、尝试 #"
+            + current.attemptNo()
+            + " 与当前暂停绑定；复用同一工单、互斥与防重键接续该单个阶段，已成功阶段不重跑。",
+        "");
+
+    ExternalHubModels.RunDetail afterDetail = hubService.detail(projectId, runId, null);
+    JsonNode afterManifest = readJson(manifestFile(projectId, runId), 2 * 1024 * 1024);
+    ExternalHubModels.RecoveryView updated =
+        evaluateRecoveryForLockedRun(projectId, runId, afterManifest, context.state, afterDetail);
+    return new ExternalHubModels.RecoveryActionResult(
+        true,
+        ExternalRecoveryEvaluator.ACTION_RETRY_STAGE,
+        "已登记单阶段重试请求（阶段：" + current.stage() + "），Hub 将在核验后接续该阶段；已成功阶段不会重跑。",
+        true,
+        updated);
+  }
+
   private void processRequest(Path file) throws IOException {
     JsonNode request = readJson(file, 16384);
     String projectId = request.path("projectId").asText("");
@@ -374,8 +843,47 @@ public class ExternalAutonomyService {
           release(key, context);
           return;
         }
+        String reqRetryStage = request.path("retryStage").asText("").trim();
+        String currentPausedStage = state.path("currentStage").asText("design");
+        if (!reqRetryStage.isEmpty() && !reqRetryStage.equals(currentPausedStage)) {
+          state.put("lastRequestCreatedAt", requestCreatedAt);
+          saveState(context);
+          release(key, context);
+          return;
+        }
+        String reqIdemKey = request.path("idempotencyKey").asText("").trim();
+        if (!reqIdemKey.isEmpty() && reqIdemKey.equals(state.path("lastConsumedRecoveryKey").asText(""))) {
+          state.put("lastRequestCreatedAt", requestCreatedAt);
+          saveState(context);
+          release(key, context);
+          return;
+        }
+        if (request.has("expectedAttemptNo") && request.path("expectedAttemptNo").isIntegralNumber()) {
+          int expectedAttemptNo = request.path("expectedAttemptNo").asInt(-1);
+          try {
+            JsonNode currentManifest = readJson(manifestFile(projectId, runId), 2 * 1024 * 1024);
+            if (expectedAttemptNo >= 0 && currentManifest.path("attemptSeq").asInt(-1) != expectedAttemptNo) {
+              state.put("lastRequestCreatedAt", requestCreatedAt);
+              saveState(context);
+              release(key, context);
+              return;
+            }
+            if ("done".equalsIgnoreCase(currentManifest.path("stages").path(currentPausedStage).path("status").asText(""))) {
+              state.put("lastRequestCreatedAt", requestCreatedAt);
+              saveState(context);
+              release(key, context);
+              return;
+            }
+          } catch (IOException e) {
+            release(key, context);
+            return;
+          }
+        }
         String confirmedPauseId = state.path("pauseId").asText("");
         state.put("lastRequestCreatedAt", requestCreatedAt);
+        if (!reqIdemKey.isEmpty()) {
+          state.put("lastConsumedRecoveryKey", reqIdemKey);
+        }
         JsonNode oldLaunch = state.path("launch");
         if (!oldLaunch.path("action").asText("").isEmpty()) {
           if (!oldLaunch.path("exited").asBoolean(false)) {
@@ -1369,9 +1877,11 @@ public class ExternalAutonomyService {
   }
 
   private static boolean isStateEligibleForDesignRecheck(ObjectNode state) {
+    String code = state.path("reasonCode").asText("");
     return "paused".equals(state.path("status").asText(""))
         && "design".equals(state.path("currentStage").asText(""))
-        && "STAGE_NOT_CONFIRMED".equals(state.path("reasonCode").asText(""))
+        && ("STAGE_NOT_CONFIRMED".equals(code)
+            || (REJECTED.equals(code) && state.path("designReadDeniedRecheckPending").asBoolean(false)))
         && state.path("launch").path("action").asText("").isEmpty()
         && !state.path("confirmRetry").asBoolean(false)
         && state.path("designReadDeniedRetries").asInt(0) == 0;
@@ -1552,11 +2062,12 @@ public class ExternalAutonomyService {
       return null;
     }
     JsonNode stage = manifest.path("stages").path("design");
+    String stageReason = stage.path("reasonCode").asText("");
     if (!"failed".equals(stage.path("status").asText(""))
         || !"agy".equals(stage.path("client").asText(""))
         || !designModel.equals(stage.path("model").asText(""))
         || !"result".equals(stage.path("terminal").asText(""))
-        || !stage.path("reasonCode").asText("").isEmpty()) {
+        || (!stageReason.isEmpty() && !REJECTED.equals(stageReason))) {
       return null;
     }
     String attemptId = stage.path("attemptId").asText("");
@@ -1618,8 +2129,7 @@ public class ExternalAutonomyService {
             || !sessionId.equals(ev.path("sessionId").asText(""))
             || !designModel.equals(ev.path("model").asText(""))
             || !expectedDedup.equals(ev.path("dedupKey").asText(""))
-            || QUOTA_5H.equals(evReason)
-            || DESIGN_READ_DENIED.equals(evReason)) {
+            || (!evReason.isEmpty() && !REJECTED.equals(evReason))) {
           return null;
         }
       }
@@ -1633,17 +2143,22 @@ public class ExternalAutonomyService {
   private JsonNode runDesignInspectCommand(String projectId, String runId) {
     if (!ID.matcher(projectId).matches()
         || !allowedProject.equals(projectId)
-        || !UUID_RE.matcher(runId).matches()
-        || !program(nodeBin)
-        || !program(cliBin)
-        || root == null) {
+        || !UUID_RE.matcher(runId).matches()) {
       return null;
     }
-    List<String> command = List.of(
-        nodeBin, cliBin, "autonomy", "inspect-design",
-        "--project", projectId,
-        "--run", runId,
-        "--json");
+    return runCliJsonCommand(
+        List.of(
+            nodeBin, cliBin, "autonomy", "inspect-design",
+            "--project", projectId,
+            "--run", runId,
+            "--json"),
+        "autonomy-design-inspect");
+  }
+
+  private JsonNode runCliJsonCommand(List<String> command, String threadName) {
+    if (!program(nodeBin) || !program(cliBin) || root == null) {
+      return null;
+    }
     Process process;
     try {
       ProcessBuilder builder = new ProcessBuilder(command);
@@ -1680,7 +2195,7 @@ public class ExternalAutonomyService {
       } catch (IOException e) {
         readError.set(true);
       }
-    }, "autonomy-design-inspect");
+    }, threadName);
     reader.setDaemon(true);
     reader.start();
 
@@ -1728,6 +2243,34 @@ public class ExternalAutonomyService {
       return parsed;
     } catch (Exception e) {
       return null;
+    }
+  }
+
+  private boolean runCliSimpleCommand(List<String> command, String threadName) {
+    if (!program(nodeBin) || !program(cliBin) || root == null) {
+      return false;
+    }
+    try {
+      ProcessBuilder builder = new ProcessBuilder(command);
+      builder.environment().put("SAYHI_EXTERNAL_DIR", root.toString());
+      builder.redirectOutput(ProcessBuilder.Redirect.DISCARD);
+      builder.redirectError(ProcessBuilder.Redirect.DISCARD);
+      Process proc = builder.start();
+      try {
+        proc.getOutputStream().close();
+      } catch (IOException ignored) {
+      }
+      boolean finished = proc.waitFor(DESIGN_RECHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+      if (!finished) {
+        proc.destroyForcibly();
+        return false;
+      }
+      return proc.exitValue() == 0;
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return false;
+    } catch (Exception e) {
+      return false;
     }
   }
 
@@ -2199,22 +2742,52 @@ public class ExternalAutonomyService {
           "CHANGES_REQUESTED");
       return;
     }
+    String stageReasonCode = stage.path("reasonCode").asText("");
     boolean designReadDenied = "design".equals(stageName)
-        && DESIGN_READ_DENIED.equals(stage.path("reasonCode").asText(""));
+        && DESIGN_READ_DENIED.equals(stageReasonCode);
+    boolean quotaExhausted = quota || ("failed".equals(stageStatus) && QUOTA_EXHAUSTED.equals(stageReasonCode));
+    boolean authError = "failed".equals(stageStatus) && AUTH_ERROR.equals(stageReasonCode);
+    boolean notSentConfirmed = "failed".equals(stageStatus) && NOT_SENT_CONFIRMED.equals(stageReasonCode);
+    boolean explicitRejected = "failed".equals(stageStatus) && REJECTED.equals(stageReasonCode);
+    String stageQuotaReset = ExternalRecoveryEvaluator.extractQuotaResetText(stage.path("quotaResetAt").asText(""));
     String pauseMessage;
-    if (quota) {
-      pauseMessage = "5h 限额但不满足单次切换条件，保留失败用量与编辑，等待人工";
+    String pauseCode;
+    if (quotaExhausted && neonOnly) {
+      pauseCode = quota ? QUOTA_5H : QUOTA_EXHAUSTED;
+      pauseMessage = stageQuotaReset.isEmpty()
+          ? "全 Neon 路线遇额度受限已暂停，不会自动更换模型；请等待额度恢复后再由本人确认继续本阶段"
+          : "全 Neon 路线遇额度受限已暂停，不会自动更换模型；已知恢复时间：" + stageQuotaReset + "，请在恢复后再由本人确认继续";
+    } else if (quotaExhausted) {
+      pauseCode = quota ? QUOTA_5H : QUOTA_EXHAUSTED;
+      pauseMessage = stageQuotaReset.isEmpty()
+          ? "额度受限且不满足单次切换条件，保留失败用量与编辑，等待人工"
+          : "额度受限且不满足单次切换条件（已知恢复时间：" + stageQuotaReset + "），保留失败用量与编辑，等待人工";
+    } else if (authError) {
+      pauseCode = AUTH_ERROR;
+      pauseMessage = "客户端登录或鉴权异常，已暂停；请先在本机对应客户端重新登录并验证鉴权后，再手动确认重试本阶段";
+    } else if (notSentConfirmed) {
+      pauseCode = NOT_SENT_CONFIRMED;
+      pauseMessage = "已确认请求在启动外部客户端前被阻断（未发起模型调用）；排查后可手动确认重试本阶段";
+    } else if (explicitRejected) {
+      pauseCode = REJECTED;
+      pauseMessage = "请求被策略或权限明确拒绝，已暂停；保留原尝试与用量，请核查后再决定下一步";
     } else if (designReadDenied && priorDesignReadDeniedRetries > 0) {
+      pauseCode = "STAGE_NOT_CONFIRMED";
       pauseMessage = "设计阶段自动纯文本续跑（1/1）仍因只读工具权限被拒未成功，已达自动续跑上限；保留各次尝试与真实用量，暂停等待人工核查";
     } else if (designReadDenied) {
+      pauseCode = "STAGE_NOT_CONFIRMED";
       pauseMessage = "设计阶段未通过只读拒权自动续跑核验（证据不足、存在已执行工具/副作用或模型/终态不匹配）；保留原尝试与真实用量，暂停等待人工核查";
     } else if (isDesignAgy && priorDesignReadDeniedRetries > 0) {
+      pauseCode = "STAGE_NOT_CONFIRMED";
       pauseMessage = "设计阶段在首次只读拒权后已执行一次自动纯文本续跑，但续跑仍未成功；保留全部尝试与真实用量，暂停等待人工核查";
     } else {
+      pauseCode = "STAGE_NOT_CONFIRMED";
       pauseMessage = "阶段未成功、缺真实终态或回执未通过；不自动重试、不切换渠道";
     }
     if (isDesignAgy
-        && !quota
+        && !quotaExhausted
+        && !authError
+        && !notSentConfirmed
         && !designReadDenied
         && priorDesignReadDeniedRetries == 0
         && !hasDesignReadDeniedRecheck(context.state)
@@ -2222,7 +2795,7 @@ public class ExternalAutonomyService {
       context.state.put("designReadDeniedRecheckPending", true);
       context.state.put("designReadDeniedRecheckTargetAttemptId", expectedAttemptId);
     }
-    pause(context, stageName, pauseMessage, quota ? QUOTA_5H : "STAGE_NOT_CONFIRMED");
+    pause(context, stageName, pauseMessage, pauseCode);
   }
 
   private void start(Context context, Action action, JsonNode manifest) throws IOException {

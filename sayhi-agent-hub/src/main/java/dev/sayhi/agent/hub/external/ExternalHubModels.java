@@ -238,6 +238,61 @@ public final class ExternalHubModels {
       String detail,
       String updatedAt) {}
 
+  /** 脱敏恢复证据摘要：不暴露密钥、原始请求、本机绝对路径或未脱敏日志。 */
+  public record RecoveryEvidence(
+      String evidenceType,
+      String safeLocation,
+      String nativeSessionRef,
+      String attemptIdRef,
+      boolean nativeChecked,
+      String checkedAt) {}
+
+  /** 统一中断恢复诊断视图（只读派生，不改写原始记录）。 */
+  public record RecoveryView(
+      boolean visible,
+      boolean interrupted,
+      boolean completed,
+      boolean readOnlyProject,
+      boolean neonOnlyRoute,
+      boolean processAlive,
+      String stage,
+      int attemptNo,
+      String attemptId,
+      String recoveryCategory,
+      String categoryLabel,
+      String hasNativeResult,
+      String shortReason,
+      RecoveryEvidence evidence,
+      String recommendedAction,
+      String recommendedActionLabel,
+      String billingRisk,
+      String billingRiskLabel,
+      String billingNotice,
+      String recoveryHint,
+      String quotaResetAt,
+      boolean probeRequiredBeforeRetry,
+      boolean probeCompletedForAttempt,
+      String pauseId,
+      List<String> allowedActions) {}
+
+  /** 统一恢复操作请求：回查原会话 / 补读收口 / 单阶段风险重试。 */
+  public record RecoveryActionRequest(
+      String action,
+      String stage,
+      Integer expectedAttemptNo,
+      String expectedAttemptId,
+      String expectedCategory,
+      String expectedPauseId,
+      Boolean billingRiskConfirmed) {}
+
+  /** 统一恢复操作回执。 */
+  public record RecoveryActionResult(
+      boolean ok,
+      String action,
+      String message,
+      boolean triggeredModelCall,
+      RecoveryView recovery) {}
+
   public record RunDetail(
       ProjectView project,
       RunSummary run,
@@ -254,7 +309,45 @@ public final class ExternalHubModels {
       int eventsTotal,
       UsageView usage,
       AutonomyView autonomy,
-      String waitingOn) {}
+      String waitingOn,
+      RecoveryView recovery) {
+    public RunDetail(
+        ProjectView project,
+        RunSummary run,
+        String brief,
+        List<StageView> stages,
+        List<EventView> events,
+        List<ArtifactView> artifacts,
+        List<DiffLine> diff,
+        ReviewView review,
+        Gate gate,
+        List<DecisionView> decisions,
+        String cursor,
+        String url,
+        int eventsTotal,
+        UsageView usage,
+        AutonomyView autonomy,
+        String waitingOn) {
+      this(
+          project,
+          run,
+          brief,
+          stages,
+          events,
+          artifacts,
+          diff,
+          review,
+          gate,
+          decisions,
+          cursor,
+          url,
+          eventsTotal,
+          usage,
+          autonomy,
+          waitingOn,
+          null);
+    }
+  }
 
   /** 汇总中的每个原工单仍保留自己的审批闸门与详情入口。 */
   public record AggregateRun(RunSummary run, Gate gate, String url, int eventsTotal) {}

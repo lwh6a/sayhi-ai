@@ -192,6 +192,21 @@
   </form>
 </dialog>
 
+<dialog id="recoveryConfirmDialog">
+  <form method="dialog" id="recoveryConfirmForm">
+    <h3 id="recoveryConfirmTitle">确认单阶段风险重试</h3>
+    <dl id="recoveryConfirmTarget" class="kv confirm-target"></dl>
+    <p id="recoveryConfirmWarn" class="warn"></p>
+    <p class="warn">本次重试仅针对上面这一单个失败阶段，沿用同一工单、原审批门槛与用量明细，不会重跑已成功阶段，也不会创建第二张主单。</p>
+    <label class="check"><input type="checkbox" id="recoveryConfirmAck"> 我已知悉本次单阶段重试可能再次消耗额度，且系统无法保证供应商侧不重复计费，确认仅重试当前阶段</label>
+    <p id="recoveryConfirmError" class="error" role="alert"></p>
+    <div class="actions">
+      <button type="button" id="recoveryConfirmCancel">取消</button>
+      <button type="button" id="recoveryConfirmSubmit" class="btn-danger-solid">确认重试当前阶段（可能再次计费）</button>
+    </div>
+  </form>
+</dialog>
+
 <script src="/external-queue.js" defer></script>
 <script src="/external-inbox.js" defer></script>
 <script src="/external-atlas-data.js" defer></script>

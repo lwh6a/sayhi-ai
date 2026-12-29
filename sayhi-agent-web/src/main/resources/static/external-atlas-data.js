@@ -91,7 +91,8 @@
   }
 
   function isQuota5h(code) {
-    return trimStr(code).toUpperCase() === 'QUOTA_5H';
+    var up = trimStr(code).toUpperCase();
+    return up === 'QUOTA_5H' || up === 'QUOTA_EXHAUSTED';
   }
 
   function isDesignReadDenied(code) {

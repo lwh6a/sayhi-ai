@@ -1,6 +1,18 @@
 // Hub 自主调度的本机小工具：可信提交、隔离 worktree、完整补丁与固定阶段提示。
 // 不读取环境凭据，不接受 shell 命令；可执行文件只来自调用方显式传入的本机配置。
-import { crypto, fs, path, proc, spawn, utf8Bytes, type Child } from './node.mts';
+import {
+  crypto,
+  decodeUtf8Strict,
+  fs,
+  loadSqlite,
+  os,
+  path,
+  proc,
+  spawn,
+  utf8Bytes,
+  type Child,
+  type SqliteDatabase,
+} from './node.mts';
 import {
   MAX_ARTIFACT_BYTES,
   VERSION,
@@ -12,10 +24,12 @@ import {
   latestArtifact,
   readText,
   runDir,
+  scrub,
   writeJson,
   type Manifest,
   type ProjectRecord,
 } from './store.mts';
+import { decodeAgyErrorDetailsProtobuf, isStrictLowerUuid } from './agy-design-denial-evidence.mts';
 
 export type AutonomyRequest = {
   version: number;
@@ -23,6 +37,10 @@ export type AutonomyRequest = {
   runId: string;
   confirmRetry: boolean;
   pauseId?: string;
+  retryStage?: string;
+  expectedAttemptNo?: number;
+  expectedAttemptId?: string;
+  idempotencyKey?: string;
   createdAt: string;
 };
 
@@ -42,14 +60,31 @@ export type AutonomyStateDetail = AutonomyStateSummary & {
   retryStage: string;
   lastConsumedPauseId: string;
   launchInFlight: boolean;
+  launchStage: string;
+  launchAttemptId: string;
+  launchPid: number;
+  launchProcessStartedAt: string;
+  launchExited: boolean;
   lastRequestCreatedAt: string;
+  reviewQuotaResetAt: string;
   designReadDeniedRetries: number;
   designReadDeniedAttemptId: string;
   designReadDeniedTools: string;
+  designReadDeniedRecheckPending: boolean;
   designReadDeniedRecheckStatus: string;
   designReadDeniedRecheckAttemptId: string;
   designReadDeniedRecheckTargetAttemptId: string;
   designReadDeniedSessionId: string;
+};
+
+export type NativeAgySessionProbe = {
+  checked: boolean;
+  found: boolean;
+  stepCount: number;
+  lastStepStatus: number | null;
+  detectedCategory: 'QUOTA_EXHAUSTED' | 'AUTH_ERROR' | 'REJECTED' | 'DISPATCHED_NO_TERMINAL' | '';
+  quotaResetAt: string;
+  safeHint: string;
 };
 
 export type WorktreeRecord = {
@@ -330,6 +365,13 @@ export function loadAutonomyStateDetail(projectId: string, runId: string): Auton
       return undefined;
     }
     if (
+      v.designReadDeniedRecheckPending !== undefined &&
+      v.designReadDeniedRecheckPending !== null &&
+      typeof v.designReadDeniedRecheckPending !== 'boolean'
+    ) {
+      return undefined;
+    }
+    if (
       v.designReadDeniedRecheckTargetAttemptId !== undefined &&
       v.designReadDeniedRecheckTargetAttemptId !== null &&
       typeof v.designReadDeniedRecheckTargetAttemptId !== 'string'
@@ -367,6 +409,7 @@ export function loadAutonomyStateDetail(projectId: string, runId: string): Auton
       pausedAt: typeof v.pausedAt === 'string' ? v.pausedAt : '',
       launchAction,
       reasonCode: typeof v.reasonCode === 'string' ? v.reasonCode : '',
+      designReadDeniedRecheckPending: v.designReadDeniedRecheckPending === true,
       currentStage: typeof v.currentStage === 'string' ? v.currentStage : '',
       route: typeof v.route === 'string' ? v.route : '',
       waitingOn: typeof v.waitingOn === 'string' ? v.waitingOn : '',
@@ -374,7 +417,13 @@ export function loadAutonomyStateDetail(projectId: string, runId: string): Auton
       retryStage: typeof v.retryStage === 'string' ? v.retryStage : '',
       lastConsumedPauseId: typeof v.lastConsumedPauseId === 'string' ? v.lastConsumedPauseId : '',
       launchInFlight,
+      launchStage: typeof launch.stage === 'string' ? launch.stage : '',
+      launchAttemptId: typeof launch.attemptId === 'string' ? launch.attemptId : '',
+      launchPid,
+      launchProcessStartedAt: typeof launch.processStartedAt === 'string' ? launch.processStartedAt : '',
+      launchExited: launch.exited === true,
       lastRequestCreatedAt: typeof v.lastRequestCreatedAt === 'string' ? v.lastRequestCreatedAt : '',
+      reviewQuotaResetAt: typeof v.reviewQuotaResetAt === 'string' ? v.reviewQuotaResetAt : '',
       designReadDeniedRetries,
       designReadDeniedAttemptId: typeof v.designReadDeniedAttemptId === 'string' ? v.designReadDeniedAttemptId : '',
       designReadDeniedTools: typeof v.designReadDeniedTools === 'string' ? v.designReadDeniedTools : '',
@@ -416,6 +465,12 @@ export function submitAutonomy(
   confirmRetry: boolean,
   pauseId = '',
   afterIso = '',
+  extra?: {
+    retryStage?: string;
+    expectedAttemptNo?: number;
+    expectedAttemptId?: string;
+    idempotencyKey?: string;
+  },
 ): void {
   let nowMs = Date.now();
   if (afterIso) {
@@ -428,9 +483,198 @@ export function submitAutonomy(
     runId,
     confirmRetry,
     ...(pauseId ? { pauseId } : {}),
+    ...(extra?.retryStage ? { retryStage: extra.retryStage } : {}),
+    ...(extra?.expectedAttemptNo !== undefined ? { expectedAttemptNo: extra.expectedAttemptNo } : {}),
+    ...(extra?.expectedAttemptId ? { expectedAttemptId: extra.expectedAttemptId } : {}),
+    ...(extra?.idempotencyKey ? { idempotencyKey: extra.idempotencyKey } : {}),
     createdAt: new Date(nowMs).toISOString(),
   };
   writeJson(autonomyRequestFile(projectId, runId), request);
+}
+
+const NATIVE_PROBE_QUOTA_RE =
+  /\b(?:quota[_\s-]?exceeded|insufficient[_\s-]?quota|usage[_\s-]?limit[_\s-]?(?:reached|exceeded)|5[- ]?hour\s+(?:third[- ]?party\s+)?usage\s+(?:limit|quota)|rate[_\s-]?limit[_\s-]?exceeded|resource[_\s-]?exhausted)\b/i;
+const NATIVE_PROBE_AUTH_RE =
+  /\b(?:authentication[_\s-]?error|unauthenticated|unauthorized|invalid[_\s-]?api[_\s-]?key|not\s+logged\s+in|login\s+required|token\s+expired|session\s+expired)\b/i;
+const NATIVE_PROBE_REJECT_RE =
+  /\b(?:permission[_\s-]?denied|policy[_\s-]?violation|content[_\s-]?policy|matches\s+user-configured\s+deny\s+rule)\b/i;
+const NATIVE_PROBE_RESET_RE =
+  /(?:will\s+reset\s+at|reset(?:s)?\s+at|available\s+again\s+at)\s+(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?: ?(?:Z|[+-]\d{2}:?\d{2}))?(?: [A-Za-z0-9_+.-]{1,16})?)/i;
+
+/**
+ * 严格只读探测本机 Antigravity 0600 原生会话库元数据（trajectory_meta / steps），
+ * 不读取任何会话正文、提示词或模型回复，不写库，不泄露本机绝对路径。
+ * 绝不凭原生数据库直接伪造 TERMINAL_SUCCESS；仅用于核查会话是否存在及是否记录了明确错误元数据。
+ */
+export async function probeAgyNativeSessionReadOnly(sessionId: string): Promise<NativeAgySessionProbe> {
+  if (!isStrictLowerUuid(sessionId)) {
+    return {
+      checked: false,
+      found: false,
+      stepCount: 0,
+      lastStepStatus: null,
+      detectedCategory: '',
+      quotaResetAt: '',
+      safeHint: '无标准原生 UUID 会话标识，无法回查本机原生会话元数据',
+    };
+  }
+  if (typeof proc.getuid !== 'function') {
+    return {
+      checked: false,
+      found: false,
+      stepCount: 0,
+      lastStepStatus: null,
+      detectedCategory: '',
+      quotaResetAt: '',
+      safeHint: '当前运行环境不支持安全核验本机原生会话库属主',
+    };
+  }
+  const myUid = proc.getuid();
+  const rawHome = os.homedir();
+  const realHome = rawHome && path.isAbsolute(rawHome) ? canonical(rawHome) : undefined;
+  if (!realHome) {
+    return {
+      checked: false,
+      found: false,
+      stepCount: 0,
+      lastStepStatus: null,
+      detectedCategory: '',
+      quotaResetAt: '',
+      safeHint: '无法定位受信任本机原生会话目录',
+    };
+  }
+  let dirCursor = realHome;
+  for (const part of ['.gemini', 'antigravity-cli', 'conversations']) {
+    dirCursor = path.join(dirCursor, part);
+    const st = lstatOrNull(dirCursor);
+    if (!st || st.isSymbolicLink() || !st.isDirectory() || st.uid !== myUid) {
+      return {
+        checked: true,
+        found: false,
+        stepCount: 0,
+        lastStepStatus: null,
+        detectedCategory: 'DISPATCHED_NO_TERMINAL',
+        quotaResetAt: '',
+        safeHint: '本机未找到受信任的 Antigravity 原生会话目录',
+      };
+    }
+  }
+  const dbPath = path.join(dirCursor, `${sessionId}.db`);
+  const dbStat = lstatOrNull(dbPath);
+  if (!dbStat || dbStat.isSymbolicLink() || !dbStat.isFile() || dbStat.uid !== myUid || (dbStat.mode & 0o7777) !== 0o600 || dbStat.size <= 0) {
+    return {
+      checked: true,
+      found: false,
+      stepCount: 0,
+      lastStepStatus: null,
+      detectedCategory: 'DISPATCHED_NO_TERMINAL',
+      quotaResetAt: '',
+      safeHint: '本机未找到对应原生会话文件或权限不符合 0600，按未见终态保守暂停',
+    };
+  }
+  const realDb = canonical(dbPath);
+  if (!realDb || realDb !== dbPath || !inside(realHome, realDb)) {
+    return {
+      checked: true,
+      found: false,
+      stepCount: 0,
+      lastStepStatus: null,
+      detectedCategory: 'DISPATCHED_NO_TERMINAL',
+      quotaResetAt: '',
+      safeHint: '原生会话文件真实路径核验未通过',
+    };
+  }
+  const sqlite = await loadSqlite();
+  if (!sqlite) {
+    return {
+      checked: false,
+      found: false,
+      stepCount: 0,
+      lastStepStatus: null,
+      detectedCategory: '',
+      quotaResetAt: '',
+      safeHint: '当前 Node 运行时缺少内置 node:sqlite，无法只读核查原生会话库',
+    };
+  }
+  let db: SqliteDatabase | undefined;
+  try {
+    db = new sqlite.DatabaseSync(realDb, { readOnly: true });
+    const metaRows = db.prepare('SELECT cascade_id FROM trajectory_meta LIMIT 2').all();
+    if (metaRows.length !== 1 || metaRows[0]?.cascade_id !== sessionId) {
+      return {
+        checked: true,
+        found: false,
+        stepCount: 0,
+        lastStepStatus: null,
+        detectedCategory: 'DISPATCHED_NO_TERMINAL',
+        quotaResetAt: '',
+        safeHint: '原生会话元数据 cascade_id 与当前记录不匹配',
+      };
+    }
+    const stepRows = db.prepare('SELECT idx, step_type, status, error_details FROM steps ORDER BY idx ASC LIMIT 200').all();
+    const stepCount = stepRows.length;
+    const lastRow = stepCount > 0 ? stepRows[stepCount - 1] : undefined;
+    const lastStepStatus = typeof lastRow?.status === 'number' ? lastRow.status : null;
+    let detectedCategory: NativeAgySessionProbe['detectedCategory'] = 'DISPATCHED_NO_TERMINAL';
+    let quotaResetAt = '';
+    let safeHint =
+      stepCount > 0
+        ? `已只读回查原生会话元数据（共 ${stepCount} 步），未形成受信任 CLI 终态产物，继续保守暂停`
+        : '原生会话已建立但尚无步骤记录，未见有效终态';
+    for (let i = stepRows.length - 1; i >= 0; i -= 1) {
+      const blob = stepRows[i]?.error_details;
+      if (!(blob instanceof Uint8Array) || blob.byteLength === 0 || blob.byteLength > 65536) continue;
+      const decoded = decodeAgyErrorDetailsProtobuf(blob) ?? decodeUtf8Strict(blob) ?? '';
+      if (!decoded) continue;
+      const clean = scrub(decoded);
+      const resetMatch = NATIVE_PROBE_RESET_RE.exec(clean);
+      if (resetMatch && !quotaResetAt) quotaResetAt = resetMatch[1]!.trim().slice(0, 64);
+      if (NATIVE_PROBE_QUOTA_RE.test(clean)) {
+        detectedCategory = 'QUOTA_EXHAUSTED';
+        safeHint = quotaResetAt
+          ? `原生会话元数据记录额度受限（已知恢复时间：${quotaResetAt}）`
+          : '原生会话元数据记录额度受限';
+        break;
+      }
+      if (NATIVE_PROBE_AUTH_RE.test(clean)) {
+        detectedCategory = 'AUTH_ERROR';
+        safeHint = '原生会话元数据记录登录或鉴权异常';
+        break;
+      }
+      if (NATIVE_PROBE_REJECT_RE.test(clean)) {
+        detectedCategory = 'REJECTED';
+        safeHint = '原生会话元数据记录权限或策略拒绝';
+        break;
+      }
+    }
+    return {
+      checked: true,
+      found: true,
+      stepCount,
+      lastStepStatus,
+      detectedCategory,
+      quotaResetAt,
+      safeHint,
+    };
+  } catch {
+    return {
+      checked: true,
+      found: false,
+      stepCount: 0,
+      lastStepStatus: null,
+      detectedCategory: 'DISPATCHED_NO_TERMINAL',
+      quotaResetAt: '',
+      safeHint: '只读核查原生会话库元数据失败，按未见终态保守暂停',
+    };
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // 忽略关闭异常
+      }
+    }
+  }
 }
 
 function worktreeFile(projectId: string, runId: string): string {

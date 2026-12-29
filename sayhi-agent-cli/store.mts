@@ -51,6 +51,15 @@ export function knownTokens(p: {
 
 export type Provenance = 'live' | 'hook' | 'import';
 
+export type RecoveryCategory =
+  | 'TERMINAL_SUCCESS'
+  | 'TERMINAL_FAILED'
+  | 'REJECTED'
+  | 'AUTH_ERROR'
+  | 'QUOTA_EXHAUSTED'
+  | 'NOT_SENT_CONFIRMED'
+  | 'DISPATCHED_NO_TERMINAL';
+
 export type DenialEvidence = {
   code: 'READ_ONLY_TOOL_DENIED';
   deniedTools: string[];
@@ -99,6 +108,7 @@ export type StageState = {
   terminal: string;
   reason: string;
   reasonCode?: string;
+  quotaResetAt?: string;
   evidence?: DenialEvidence;
   patchSha256?: string;
   tokens: Tokens;

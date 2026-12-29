@@ -30,15 +30,24 @@ public class ExternalHubController {
 
   private final ExternalHubService service;
   private final ExternalQueueService queueService;
+  private final ExternalAutonomyService autonomyService;
 
   public ExternalHubController(ExternalHubService service) {
-    this(service, null);
+    this(service, null, null);
+  }
+
+  public ExternalHubController(ExternalHubService service, ExternalQueueService queueService) {
+    this(service, queueService, null);
   }
 
   @Autowired
-  public ExternalHubController(ExternalHubService service, ExternalQueueService queueService) {
+  public ExternalHubController(
+      ExternalHubService service,
+      @Autowired(required = false) ExternalQueueService queueService,
+      @Autowired(required = false) ExternalAutonomyService autonomyService) {
     this.service = service;
     this.queueService = queueService;
+    this.autonomyService = autonomyService;
   }
 
   /** 仅允许本机回环 Host 与实际来源，且带 Origin 时必须同源。 */
@@ -133,7 +142,22 @@ public class ExternalHubController {
       @PathVariable String runId,
       @RequestParam(name = "after", required = false) String after) {
     guard(request);
-    return service.detail(projectId, runId, after);
+    ExternalHubModels.RunDetail base = service.detail(projectId, runId, after);
+    return autonomyService == null ? base : autonomyService.enrichDetail(base, after);
+  }
+
+  /** 统一中断恢复操作：只读回查原会话 / 补读原生终态收口 / 经确认的单阶段风险重试。 */
+  @PostMapping("/api/external/projects/{projectId}/runs/{runId}/recovery")
+  public ExternalHubModels.RecoveryActionResult recover(
+      HttpServletRequest request,
+      @PathVariable String projectId,
+      @PathVariable String runId,
+      @RequestBody ExternalHubModels.RecoveryActionRequest body) {
+    guardDecision(request);
+    if (autonomyService == null) {
+      throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "自主调度恢复服务不可用");
+    }
+    return autonomyService.executeRecovery(projectId, runId, body);
   }
 
   /** 主/子任务只读汇总；不包含也不接受任何审批写入。 */

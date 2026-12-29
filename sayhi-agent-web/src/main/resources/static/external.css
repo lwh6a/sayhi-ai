@@ -2518,3 +2518,164 @@ dialog h3 { margin: 0 0 8px; font-size: 16px; }
     width: 100%;
   }
 }
+
+/* ---------- SH-04 统一中断恢复卡片 ---------- */
+.recovery-card {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line-strong);
+  background: var(--soft);
+  display: grid;
+  gap: 9px;
+  min-width: 0;
+}
+.recovery-card.tone-quota {
+  border-color: var(--tone-quota-bd);
+  background: color-mix(in srgb, var(--tone-quota-bg) 55%, var(--card));
+}
+.recovery-card.tone-fail {
+  border-color: var(--tone-fail-bd);
+  background: color-mix(in srgb, var(--tone-fail-bg) 55%, var(--card));
+}
+.recovery-card.tone-done {
+  border-color: var(--tone-done-bd);
+  background: color-mix(in srgb, var(--tone-done-bg) 55%, var(--card));
+}
+.recovery-card.tone-handoff {
+  border-color: var(--tone-handoff-bd);
+  background: color-mix(in srgb, var(--tone-handoff-bg) 55%, var(--card));
+}
+.recovery-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+}
+.recovery-title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+.recovery-title {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.recovery-reason {
+  margin: 0;
+  font-size: 13px;
+  color: var(--fg);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.recovery-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 8px;
+}
+.recovery-cell {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: grid;
+  gap: 3px;
+  align-content: start;
+  min-width: 0;
+}
+.recovery-cell-k {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.recovery-cell-v {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.recovery-cell-v.tone-done { color: var(--tone-done); }
+.recovery-cell-v.tone-quota { color: var(--tone-quota); }
+.recovery-cell-v.tone-fail { color: var(--tone-fail); }
+.recovery-cell-v.tone-archived { color: var(--tone-archived); }
+.recovery-cell-sub {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.recovery-evidence {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 12px;
+  color: var(--muted);
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px dashed var(--line-strong);
+  background: var(--card);
+  overflow-wrap: anywhere;
+}
+.recovery-ev-tag, .recovery-ev-loc {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.recovery-wait-box {
+  font-size: 12.5px;
+  color: var(--fg);
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--tone-quota-bd);
+  background: var(--tone-quota-bg);
+  overflow-wrap: anywhere;
+}
+.recovery-feedback {
+  font-size: 12.5px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+.recovery-feedback.is-ok {
+  border: 1px solid var(--tone-done-bd);
+  background: var(--tone-done-bg);
+  color: var(--tone-done);
+}
+.recovery-feedback.is-error {
+  border: 1px solid var(--tone-fail-bd);
+  background: var(--tone-fail-bg);
+  color: var(--tone-fail);
+}
+.recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+.btn-danger-outline {
+  background: var(--tone-fail-bg);
+  border-color: var(--tone-fail-bd);
+  color: var(--tone-fail);
+  font-weight: 600;
+  font-size: 13px;
+  padding: 6px 13px;
+}
+.btn-danger-outline:hover {
+  border-color: var(--tone-fail);
+  filter: brightness(0.98);
+}
+.btn-danger-solid {
+  background: var(--tone-fail);
+  border-color: var(--tone-fail);
+  color: #ffffff;
+  font-weight: 600;
+  font-size: 13px;
+  padding: 6px 14px;
+}
+.btn-danger-solid:hover {
+  filter: brightness(1.06);
+  border-color: var(--tone-fail);
+}

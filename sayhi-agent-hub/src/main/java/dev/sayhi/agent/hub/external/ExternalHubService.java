@@ -152,8 +152,88 @@ public class ExternalHubService {
     return projectId;
   }
 
+  boolean isPrimaryProject(String pid) {
+    return !projectId.isBlank() && projectId.equals(pid);
+  }
+
   boolean isExtraProject(String pid) {
     return pid != null && extraProjectIds.contains(pid);
+  }
+
+  boolean isReadOnlyProject(String pid, JsonNode projectJson, String autonomyAllowedProject) {
+    if (projectJson != null) {
+      if (projectJson.path("historical").asBoolean(false)
+          || projectJson.path("archived").asBoolean(false)
+          || projectJson.path("readOnly").asBoolean(false)) {
+        return true;
+      }
+    }
+    if (isExtraProject(pid) && !isPrimaryProject(pid)) {
+      return true;
+    }
+    if (!projectId.isBlank() && !projectId.equals(pid)) {
+      return true;
+    }
+    if (autonomyAllowedProject != null
+        && !autonomyAllowedProject.isBlank()
+        && !autonomyAllowedProject.equals(pid)) {
+      return true;
+    }
+    return false;
+  }
+
+  JsonNode readRawAutonomyState(String pid, String rid) {
+    if (root == null) {
+      return null;
+    }
+    try {
+      JsonNode n = readJson(safeResolve("autonomy", "state", pid, rid + ".json"));
+      if (!pid.equals(text(n, "projectId")) || !rid.equals(text(n, "runId"))) {
+        return null;
+      }
+      return n;
+    } catch (RuntimeException ignored) {
+      return null;
+    }
+  }
+
+  JsonNode readManifestReadOnly(String pid, String rid) {
+    if (root == null) {
+      return null;
+    }
+    try {
+      Path runDir = safeResolve("projects", pid, "runs", rid);
+      JsonNode m = readJson(safeChild(runDir, "manifest.json"));
+      checkOwnership(m, pid, rid);
+      return m;
+    } catch (RuntimeException ignored) {
+      return null;
+    }
+  }
+
+  ExternalHubModels.RunDetail withRecovery(
+      ExternalHubModels.RunDetail base, ExternalHubModels.RecoveryView recovery) {
+    if (base == null) {
+      return null;
+    }
+    return new ExternalHubModels.RunDetail(
+        base.project(),
+        base.run(),
+        base.brief(),
+        base.stages(),
+        base.events(),
+        base.artifacts(),
+        base.diff(),
+        base.review(),
+        base.gate(),
+        base.decisions(),
+        base.cursor(),
+        base.url(),
+        base.eventsTotal(),
+        base.usage(),
+        base.autonomy(),
+        base.waitingOn(),
+        recovery);
   }
 
   boolean isAllowedProject(String pid) {
@@ -2882,6 +2962,18 @@ public class ExternalHubService {
     return autonomy;
   }
 
+  List<ExternalHubModels.EventView> listAllEventsReadOnly(String pid, String rid) {
+    requireEnabled();
+    checkProjectAccess(pid);
+    Path runDir = safeResolve("projects", pid, "runs", rid);
+    eventsTruncated.set(Boolean.FALSE);
+    try {
+      return events(runDir, pid, rid);
+    } finally {
+      eventsTruncated.remove();
+    }
+  }
+
   public ExternalHubModels.RunDetail detail(String pid, String rid, String after) {
     requireEnabled();
     checkProjectAccess(pid);
@@ -3018,6 +3110,23 @@ public class ExternalHubService {
                 budgetLimit,
                 stages,
                 all));
+    JsonNode rawAutonomyState = readRawAutonomyState(pid, rid);
+    JsonNode projectJson = readProjectRecord(pid).orElse(null);
+    boolean readOnly = isReadOnlyProject(pid, projectJson, "");
+    ExternalHubModels.RecoveryView recovery =
+        ExternalRecoveryEvaluator.evaluate(
+            pid,
+            rid,
+            m,
+            rawAutonomyState,
+            autonomy,
+            stages,
+            all,
+            bundle.gate(),
+            bundle.review(),
+            decisionViews,
+            state,
+            new ExternalRecoveryEvaluator.RuntimeContext(readOnly, false, false, false, false));
     return new ExternalHubModels.RunDetail(
         project,
         summary(pid, rid, m, state, currentStage),
@@ -3034,7 +3143,8 @@ public class ExternalHubService {
         all.size(),
         usage,
         autonomy,
-        waitingOn);
+        waitingOn,
+        recovery);
   }
 
   private boolean isRunArchivedReadOnly(

@@ -1,7 +1,16 @@
 // 三类客户端协议适配：只抽取公开文本、工具名、终态与用量。
 // 固定 argv、禁止 shell、任务简报经 stdin 传入；不落盘原始参数、环境与模型原始流。
 import { clearTimer, path, proc, setTimer, spawn, type Child } from './node.mts';
-import { digest, knownTokens, scrub, unknownTokens, UUID_RE, type DenialEvidence, type Tokens } from './store.mts';
+import {
+  digest,
+  knownTokens,
+  scrub,
+  unknownTokens,
+  UUID_RE,
+  type DenialEvidence,
+  type RecoveryCategory,
+  type Tokens,
+} from './store.mts';
 import {
   isStrictLowerUuid,
   matchAgyReadFilePreExecDeny,
@@ -33,6 +42,18 @@ export type Outcome = {
   strict: boolean;
   /** 仅从 Claude 唯一可信失败终态或 Antigravity Opus 独立复核可信供应商 5h 限额失败终态识别；普通正文、工具与模糊 429 永远为 false。 */
   quota5h: boolean;
+  /** 明确额度耗尽回执（含 quota5h 以及全 Neon 等路线的明确供应商额度错误元数据；绝不从普通正文、工具或裸 429 推断）。 */
+  quotaExhausted: boolean;
+  /** 从受信任限额错误元数据中提取的脱敏恢复时间提示（无则空串）。 */
+  quotaResetAt: string;
+  /** 仅从受信任错误元数据识别的登录/鉴权失效。 */
+  authError: boolean;
+  /** 仅从受信任错误元数据或结构化拒权证据识别的明确拒绝。 */
+  rejected: boolean;
+  /** 仅在本地创建子进程前同步失败（spawn 未创建进程）时为 true；断线与进程退出永不为 true。 */
+  notSentConfirmed: boolean;
+  /** 统一恢复分类（只基于受信任终态或发包前阻断证据，缺证据保守归入 DISPATCHED_NO_TERMINAL）。 */
+  failureCategory: RecoveryCategory;
   /** 仅从自主设计阶段 agy 唯一可信终态与结构化只读工具权限拒绝证据识别；零已执行工具、零副作用、已确认真实模型身份。 */
   readOnlyToolDenied: boolean;
   permissionDenial?: DenialEvidence;
@@ -107,6 +128,14 @@ const CLAUDE_QUOTA_5H_RESULT_RE =
   /^API Error: Request rejected \(429\) \u00b7 You have exceeded the 5-hour usage quota\. It will reset at (\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?)(?: ?(Z|[+-]\d{2}:?\d{2}))(?: [A-Za-z0-9_+.-]{1,16})?\.(?: [^\r\n]*)?$/;
 const AGY_QUOTA_5H_TEXT_RE =
   /\b5[- ]hour\s+third[- ]party\s+usage\s+limit\s+(?:reached|exceeded)\b|\b(?:reached|exceeded)\s+(?:your\s+|the\s+)?5[- ]hour\s+third[- ]party\s+usage\s+limit\b/i;
+const QUOTA_EXHAUSTED_TEXT_RE =
+  /\b(?:quota[_\s-]?exceeded|insufficient[_\s-]?quota|usage[_\s-]?limit[_\s-]?(?:reached|exceeded)|rate[_\s-]?limit[_\s-]?exceeded|exceeded\s+(?:your\s+|the\s+)?(?:\d+[- ]?hour\s+)?(?:usage\s+)?(?:quota|limit)|(?:5[- ]?hour|daily|monthly|weekly)\s+(?:third[- ]?party\s+)?(?:usage\s+)?(?:quota|limit)\s+(?:reached|exceeded))\b/i;
+const AUTH_ERROR_TEXT_RE =
+  /\b(?:authentication[_\s-]?error|unauthenticated|unauthorized|invalid[_\s-]?api[_\s-]?key|not\s+logged\s+in|login\s+required|please\s+log\s*in|session\s+expired|token\s+expired|oauth\s+token\s+(?:expired|invalid)|credentials?\s+(?:expired|invalid|missing)|auth\s+failed)\b/i;
+const REJECTED_ERROR_TEXT_RE =
+  /\b(?:permission[_\s-]?denied|policy[_\s-]?violation|content[_\s-]?policy|safety[_\s-]?block|access[_\s-]?denied|request[_\s-]?blocked)\b/i;
+const RESET_TIME_TEXT_RE =
+  /(?:will\s+reset\s+at|reset(?:s)?\s+at|available\s+again\s+at)\s+(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?: ?(?:Z|[+-]\d{2}:?\d{2}))?(?: [A-Za-z0-9_+.-]{1,16})?)/i;
 const AGY_ERROR_TEXT_KEYS: readonly string[] = [
   'error_message',
   'errorMessage',
@@ -565,11 +594,24 @@ function isAgyErrorStepType(stepType: string): boolean {
   return stepType === 'error_message' || stepType === 'cortex_step_type_error_message';
 }
 
+function extractSafeResetTime(text: string): string {
+  const m = RESET_TIME_TEXT_RE.exec(text);
+  if (!m) return '';
+  return scrub(m[1]!.trim()).slice(0, 64);
+}
+
 // 仅检查 agy 错误元数据字段（绝不读取 response、正文、prompt 或工具输出）。
 function inspectAgyErrorMetadata(
   sources: Json[],
   allowTopMessage: boolean,
-): { quota5h: boolean; summary: string } {
+): {
+  quota5h: boolean;
+  quotaExhausted: boolean;
+  quotaResetAt: string;
+  authError: boolean;
+  rejected: boolean;
+  summary: string;
+} {
   const queue: { node: Json; depth: number; topLevel: boolean }[] = sources.map((node) => ({
     node,
     depth: 0,
@@ -577,13 +619,52 @@ function inspectAgyErrorMetadata(
   }));
   const seen = new Set<Json>();
   let quota5h = false;
+  let quotaExhausted = false;
+  let quotaResetAt = '';
+  let authError = false;
+  let rejected = false;
   let quotaSummary = '';
   let firstSummary = '';
   while (queue.length > 0) {
     const current = queue.shift()!;
     if (seen.has(current.node) || current.depth > 4) continue;
     seen.add(current.node);
-    if (explicitProviderFiveHourQuota(current.node)) quota5h = true;
+    if (explicitProviderFiveHourQuota(current.node)) {
+      quota5h = true;
+      quotaExhausted = true;
+    }
+    const statusCode = num(current.node.status) ?? num(current.node.status_code);
+    const errCode = [current.node.code, current.node.type, current.node.error_code]
+      .map(str)
+      .map((v) => v.trim().toLowerCase())
+      .filter(Boolean);
+    if (
+      errCode.some((c) =>
+        ['quota_exceeded', 'insufficient_quota', 'usage_limit_exceeded', 'resource_exhausted'].includes(c),
+      )
+    ) {
+      quotaExhausted = true;
+    }
+    if (
+      errCode.some((c) =>
+        ['authentication_error', 'unauthenticated', 'unauthorized', 'invalid_api_key', 'token_expired'].includes(c),
+      ) ||
+      statusCode === 401
+    ) {
+      authError = true;
+    }
+    if (
+      errCode.some((c) =>
+        ['permission_denied', 'policy_violation', 'content_policy', 'forbidden', 'access_denied'].includes(c),
+      )
+    ) {
+      rejected = true;
+    }
+    const resetField = [current.node.reset_at, current.node.resetAt, current.node.quota_reset_at]
+      .map(str)
+      .find((v) => /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}/.test(v.trim()));
+    if (resetField && !quotaResetAt) quotaResetAt = scrub(resetField.trim()).slice(0, 64);
+
     for (const key of AGY_ERROR_TEXT_KEYS) {
       if (current.topLevel && !allowTopMessage && (key === 'message' || key === 'reason' || key === 'detail')) {
         continue;
@@ -595,7 +676,21 @@ function inspectAgyErrorMetadata(
       if (!firstSummary) firstSummary = trimmed;
       if (AGY_QUOTA_5H_TEXT_RE.test(trimmed)) {
         quota5h = true;
+        quotaExhausted = true;
         if (!quotaSummary) quotaSummary = trimmed;
+      } else if (QUOTA_EXHAUSTED_TEXT_RE.test(trimmed)) {
+        quotaExhausted = true;
+        if (!quotaSummary) quotaSummary = trimmed;
+      }
+      if (AUTH_ERROR_TEXT_RE.test(trimmed)) {
+        authError = true;
+      }
+      if (REJECTED_ERROR_TEXT_RE.test(trimmed)) {
+        rejected = true;
+      }
+      if (!quotaResetAt) {
+        const parsedReset = extractSafeResetTime(trimmed);
+        if (parsedReset) quotaResetAt = parsedReset;
       }
     }
     if (current.depth >= 4) continue;
@@ -609,8 +704,34 @@ function inspectAgyErrorMetadata(
   const chosen = quotaSummary || firstSummary;
   return {
     quota5h,
+    quotaExhausted,
+    quotaResetAt,
+    authError,
+    rejected,
     summary: chosen ? scrub(chosen).slice(0, 500) : '',
   };
+}
+
+function inspectClaudeFailureMetadata(
+  o: Json,
+  finalText: string,
+): { quotaExhausted: boolean; quotaResetAt: string; authError: boolean; rejected: boolean } {
+  const meta = inspectAgyErrorMetadata([o, obj(o.error)], false);
+  let quotaExhausted = meta.quotaExhausted;
+  let quotaResetAt = meta.quotaResetAt;
+  let authError = meta.authError;
+  let rejected = meta.rejected;
+  const trimmed = finalText.trim();
+  if (trimmed) {
+    if (QUOTA_EXHAUSTED_TEXT_RE.test(trimmed)) quotaExhausted = true;
+    if (!quotaResetAt) {
+      const extracted = extractSafeResetTime(trimmed);
+      if (extracted) quotaResetAt = extracted;
+    }
+    if (AUTH_ERROR_TEXT_RE.test(trimmed) || /\bAPI Error:\s*401\b/i.test(trimmed)) authError = true;
+    if (REJECTED_ERROR_TEXT_RE.test(trimmed) || /\bAPI Error:\s*403\b/i.test(trimmed)) rejected = true;
+  }
+  return { quotaExhausted, quotaResetAt, authError, rejected };
 }
 
 function matchesClaudeQuota5hResult(text: string): boolean {
@@ -822,7 +943,14 @@ type AgyToolStep = {
 
 type State = {
   quota5hSignal: boolean;
+  quotaExhaustedSignal: boolean;
+  quotaResetAt: string;
+  authErrorSignal: boolean;
+  rejectedSignal: boolean;
   agyStepQuota5h: boolean;
+  agyStepQuotaExhausted: boolean;
+  agyStepAuthError: boolean;
+  agyStepRejected: boolean;
   agyErrorText: string;
   syntheticApiError: boolean;
   terminal: string;
@@ -867,7 +995,14 @@ type State = {
 function newState(): State {
   return {
     quota5hSignal: false,
+    quotaExhaustedSignal: false,
+    quotaResetAt: '',
+    authErrorSignal: false,
+    rejectedSignal: false,
     agyStepQuota5h: false,
+    agyStepQuotaExhausted: false,
+    agyStepAuthError: false,
+    agyStepRejected: false,
     agyErrorText: '',
     syntheticApiError: false,
     terminal: '',
@@ -1018,9 +1153,18 @@ function onClaude(o: Json, st: State, emit: Emit, l: Launch): void {
       matchesClaudeQuota5hResult(st.finalText)
     ) {
       st.quota5hSignal = true;
+      st.quotaExhaustedSignal = true;
+      const reset = extractSafeResetTime(st.finalText);
+      if (reset) st.quotaResetAt = reset;
     } else if (explicitProviderFiveHourQuota(o)) {
       st.quota5hSignal = true;
+      st.quotaExhaustedSignal = true;
     }
+    const failMeta = inspectClaudeFailureMetadata(o, st.finalText);
+    if (failMeta.quotaExhausted) st.quotaExhaustedSignal = true;
+    if (failMeta.quotaResetAt && !st.quotaResetAt) st.quotaResetAt = failMeta.quotaResetAt;
+    if (failMeta.authError) st.authErrorSignal = true;
+    if (failMeta.rejected) st.rejectedSignal = true;
   }
   const resultModel = str(o.model);
   if (o.modelUsage !== undefined && o.modelUsage !== null && (typeof o.modelUsage !== 'object' || Array.isArray(o.modelUsage))) {
@@ -1145,6 +1289,16 @@ function onMcode(o: Json, st: State, emit: Emit, l: Launch): void {
   st.statusText = str(r.status);
   st.statusOk = st.statusText === 'succeeded';
   st.finalText = str(r.output);
+  if (!st.statusOk) {
+    const errSources = [obj(r.error), obj(o.error)].filter((x) => Object.keys(x).length > 0);
+    if (errSources.length > 0) {
+      const mMeta = inspectAgyErrorMetadata(errSources, true);
+      if (mMeta.quotaExhausted) st.quotaExhaustedSignal = true;
+      if (mMeta.quotaResetAt && !st.quotaResetAt) st.quotaResetAt = mMeta.quotaResetAt;
+      if (mMeta.authError) st.authErrorSignal = true;
+      if (mMeta.rejected) st.rejectedSignal = true;
+    }
+  }
   const modelId = str(obj(r.model).modelId);
   if (modelId) st.model = modelId;
   st.sessionId = str(r.sessionId);
@@ -1350,6 +1504,10 @@ function onAgy(o: Json, st: State, emit: Emit, l: Launch): void {
           const stepMeta = inspectAgyErrorMetadata(hasInnerStep ? [innerStep, outerStep] : [outerStep], true);
           const topMeta = inspectAgyErrorMetadata([o], false);
           if (stepMeta.quota5h || topMeta.quota5h) st.agyStepQuota5h = true;
+          if (stepMeta.quotaExhausted || topMeta.quotaExhausted) st.agyStepQuotaExhausted = true;
+          if (stepMeta.authError || topMeta.authError) st.agyStepAuthError = true;
+          if (stepMeta.rejected || topMeta.rejected) st.agyStepRejected = true;
+          if (!st.quotaResetAt) st.quotaResetAt = stepMeta.quotaResetAt || topMeta.quotaResetAt;
           const summary = stepMeta.quota5h
             ? stepMeta.summary
             : topMeta.quota5h
@@ -1391,6 +1549,18 @@ function onAgy(o: Json, st: State, emit: Emit, l: Launch): void {
     const topMeta = inspectAgyErrorMetadata([o], false);
     if (resultMeta.quota5h || topMeta.quota5h || st.agyStepQuota5h) {
       st.quota5hSignal = true;
+    }
+    if (resultMeta.quotaExhausted || topMeta.quotaExhausted || st.agyStepQuotaExhausted || st.quota5hSignal) {
+      st.quotaExhaustedSignal = true;
+    }
+    if (resultMeta.authError || topMeta.authError || st.agyStepAuthError) {
+      st.authErrorSignal = true;
+    }
+    if (resultMeta.rejected || topMeta.rejected || st.agyStepRejected) {
+      st.rejectedSignal = true;
+    }
+    if (!st.quotaResetAt) {
+      st.quotaResetAt = resultMeta.quotaResetAt || topMeta.quotaResetAt;
     }
     const summary = resultMeta.quota5h
       ? resultMeta.summary
@@ -1761,6 +1931,12 @@ export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
         turns: 0,
         strict: false,
         quota5h: false,
+        quotaExhausted: false,
+        quotaResetAt: '',
+        authError: false,
+        rejected: false,
+        notSentConfirmed: true,
+        failureCategory: 'NOT_SENT_CONFIRMED',
         readOnlyToolDenied: false,
       });
       return;
@@ -1855,6 +2031,33 @@ export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
       if (permissionDenial) {
         reason = `只读工具权限被拒（${permissionDenial.deniedTools.join(', ')}；零已执行工具、零副作用；终态=${permissionDenial.terminalStatus}）`;
       }
+      const trustedQuota5h =
+        claudeTrustedQuota5h(st, l, status, timedOut, exitCode) ||
+        agyTrustedQuota5h(st, l, status, timedOut, exitCode);
+      const trustedTerminalFail =
+        !timedOut &&
+        exitCode !== null &&
+        status === 'failed' &&
+        st.terminals === 1 &&
+        !st.dupTerminal &&
+        !st.modelConflict &&
+        !st.sessionConflict;
+      const trustedQuotaExhausted = trustedQuota5h || (trustedTerminalFail && st.quotaExhaustedSignal);
+      const trustedAuthError = !trustedQuotaExhausted && trustedTerminalFail && st.authErrorSignal;
+      const trustedRejected =
+        permissionDenial !== undefined ||
+        (!trustedQuotaExhausted && !trustedAuthError && trustedTerminalFail && st.rejectedSignal);
+      const failureCategory: RecoveryCategory = ok
+        ? 'TERMINAL_SUCCESS'
+        : st.terminal === '' || timedOut
+          ? 'DISPATCHED_NO_TERMINAL'
+          : trustedQuotaExhausted
+            ? 'QUOTA_EXHAUSTED'
+            : trustedAuthError
+              ? 'AUTH_ERROR'
+              : trustedRejected
+                ? 'REJECTED'
+                : 'TERMINAL_FAILED';
       resolve({
         status,
         exitCode,
@@ -1877,9 +2080,13 @@ export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
             : l.client === 'claude' && l.stage === 'review' && l.strictReview === true
               ? claudeStrictOk(st, l)
               : false,
-        quota5h:
-          claudeTrustedQuota5h(st, l, status, timedOut, exitCode) ||
-          agyTrustedQuota5h(st, l, status, timedOut, exitCode),
+        quota5h: trustedQuota5h,
+        quotaExhausted: trustedQuotaExhausted,
+        quotaResetAt: trustedQuotaExhausted ? st.quotaResetAt : '',
+        authError: trustedAuthError,
+        rejected: trustedRejected,
+        notSentConfirmed: false,
+        failureCategory,
         readOnlyToolDenied: permissionDenial !== undefined,
         ...(permissionDenial ? { permissionDenial } : {}),
       });
