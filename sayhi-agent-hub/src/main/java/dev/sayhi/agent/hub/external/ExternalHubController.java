@@ -160,6 +160,29 @@ public class ExternalHubController {
     return autonomyService.executeRecovery(projectId, runId, body);
   }
 
+  /** SH-05 单工单软预算只读快照：不改写额度、不触发调用。 */
+  @GetMapping("/api/external/projects/{projectId}/runs/{runId}/budget")
+  public ExternalHubModels.BudgetSnapshot budget(
+      HttpServletRequest request,
+      @PathVariable String projectId,
+      @PathVariable String runId) {
+    guard(request);
+    String allowed = autonomyService == null ? "" : autonomyService.allowedProject();
+    return service.budgetSnapshot(projectId, runId, allowed);
+  }
+
+  /** SH-05 单工单软预算显式调整：同源 JSON 保护 + 绝对值 + 乐观锁版本 + 仅当前单生效。 */
+  @PostMapping("/api/external/projects/{projectId}/runs/{runId}/budget")
+  public ExternalHubModels.BudgetSnapshot updateBudget(
+      HttpServletRequest request,
+      @PathVariable String projectId,
+      @PathVariable String runId,
+      @RequestBody ExternalHubModels.BudgetUpdateRequest body) {
+    guardDecision(request);
+    String allowed = autonomyService == null ? "" : autonomyService.allowedProject();
+    return service.updateBudget(projectId, runId, body, allowed);
+  }
+
   /** 主/子任务只读汇总；不包含也不接受任何审批写入。 */
   @GetMapping("/api/external/projects/{projectId}/runs/{runId}/aggregate")
   public ExternalHubModels.RunAggregate aggregate(

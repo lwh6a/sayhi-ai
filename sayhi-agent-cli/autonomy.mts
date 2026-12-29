@@ -8,26 +8,39 @@ import {
   os,
   path,
   proc,
+  setTimer,
   spawn,
   utf8Bytes,
   type Child,
   type SqliteDatabase,
 } from './node.mts';
 import {
+  ID_RE,
   MAX_ARTIFACT_BYTES,
+  STAGE_NAMES,
+  UUID_RE,
   VERSION,
   artifactPath,
   canonical,
+  ensureDir,
   hasSecret,
   homeRoot,
   inside,
   latestArtifact,
+  listDecisions,
+  listEvents,
+  listRuns,
+  loadManifest,
+  pidState,
   readText,
+  removeFile,
   runDir,
   scrub,
   writeJson,
+  type EventRecord,
   type Manifest,
   type ProjectRecord,
+  type Tokens,
 } from './store.mts';
 import { decodeAgyErrorDetailsProtobuf, isStrictLowerUuid } from './agy-design-denial-evidence.mts';
 
@@ -1156,4 +1169,982 @@ export async function collectWorktreePatch(
       // 临时索引未生成或已删除，忽略
     }
   }
+}
+
+// ---------- SH-05 单工单软预算存储、离线快照核算与下发前闸门（与 Hub ExternalBudgetStore / SH-01 账本同口径） ----------
+
+export const BUDGET_SCHEMA_VERSION = 1;
+export const BUDGET_MAX_TOKENS = 1_000_000_000_000;
+export const BUDGET_MAX_REASON_LENGTH = 300;
+export const BUDGET_MAX_HISTORY = 100;
+export const BUDGET_SCOPE_SINGLE_RUN = 'SINGLE_RUN';
+export const BUDGET_SCOPE_RUN_WITH_LINKED_REVISIONS = 'RUN_WITH_LINKED_REVISIONS';
+
+export type RunBudgetHistoryEntry = {
+  version: number;
+  updatedAt: string;
+  operator: string;
+  source: string;
+  scope: string;
+  prevSoftLimitTokens: number | null;
+  newSoftLimitTokens: number | null;
+  prevReviewReserveTokens: number | null;
+  newReviewReserveTokens: number | null;
+  includeScheduling: boolean;
+  includeLinkedRevisions: boolean;
+  reason: string;
+};
+
+export type RunBudgetRecord = {
+  schemaVersion: number;
+  projectId: string;
+  runId: string;
+  scope: string;
+  softLimitTokens: number;
+  reviewReserveTokens: number;
+  includeScheduling: boolean;
+  includeLinkedRevisions: boolean;
+  version: number;
+  updatedAt: string;
+  history: RunBudgetHistoryEntry[];
+};
+
+export type RunBudgetSnapshot = {
+  mode: 'offline-receipt-budget';
+  projectId: string;
+  runId: string;
+  targetStage: string;
+  configured: boolean;
+  scope: string;
+  scopeRunId: string;
+  inheritedFromParent: boolean;
+  version: number;
+  measuredAt: string;
+  latestReceiptAt: string;
+  softLimitTokens: number | null;
+  reviewReserveTokens: number | null;
+  knownExecutionTokens: number;
+  knownSchedulingTokens: number;
+  countedUsageTokens: number;
+  knownReceiptCount: number;
+  unconfirmedCount: number;
+  unconfirmedRefs: string[];
+  completeness: 'COMPLETE' | 'PARTIAL_UNCONFIRMED';
+  remainingTotalTokens: number | null;
+  remainingAfterReserveTokens: number | null;
+  overrunTokens: number;
+  reserveShortfallTokens: number;
+  nonReviewDispatchAllowed: boolean;
+  reviewDispatchAllowed: boolean;
+  stageAllowed: boolean;
+  status: 'UNCONFIGURED' | 'OK' | 'RESERVE_ONLY' | 'LIMIT_REACHED' | 'EXCEEDED';
+  statusLabel: string;
+  pendingSteps: string[];
+  deficitTokens: number;
+  pauseSummary: string;
+  nextStep: string;
+  accountingBasis: {
+    ledgerSource: 'SH-01';
+    unit: 'tokens';
+    includesExecution: true;
+    includesScheduling: boolean;
+    includesCache: true;
+    includesRetries: true;
+    includesShardedReviews: true;
+    includesSameRunRevisions: true;
+    includesLinkedRevisions: boolean;
+    dedupRule: string;
+    summaryText: string;
+  };
+  providerQuota5h: {
+    observed: boolean;
+    status: 'NONE' | 'ACTIVE' | 'EXPIRED' | 'OBSERVED';
+    resetAt: string;
+    summaryText: string;
+  };
+  history: RunBudgetHistoryEntry[];
+  notice: string;
+};
+
+const BUDGET_SOFT_LIMIT_NOTICE =
+  '软上限在下一次模型调用前生效，无法中途截断已发出的单次长调用；供应商五小时限额独立显示，未配置时不替用户决定充值或切换。';
+const BUDGET_PARTIAL_GROUP_RE = /.*\d+\s*\/\s*\d+\s*(?:组|终态|[：:]).*/;
+const BUDGET_REVIEW_PART_TITLE_RE = /^分片独立复核\s*\d+\s*\/\s*\d+.*|.*分片独立复核[\s\S]*非审批回执.*/;
+
+export function budgetFile(projectId: string, runId: string): string {
+  return path.join(homeRoot(), 'budgets', projectId, `${runId}.json`);
+}
+
+function budgetLockFile(projectId: string, runId: string): string {
+  return path.join(homeRoot(), 'budgets', '.locks', `${projectId}-${runId}.lock`);
+}
+
+function budgetCanonicalAgent(agent: string): string {
+  const a = (agent || '').trim();
+  switch (a.toLowerCase()) {
+    case 'claude':
+    case 'claude code':
+    case 'claude-code':
+      return 'Claude Code';
+    case 'mcode':
+    case 'minimax code':
+    case 'minimax-code':
+      return 'MiniMax Code';
+    case 'agy':
+    case 'antigravity':
+      return 'Antigravity';
+    case 'codex':
+      return 'Codex';
+    default:
+      return a;
+  }
+}
+
+function budgetStageLabel(stage: string): string {
+  if (stage === 'design') return '设计';
+  if (stage === 'develop') return '开发';
+  if (stage === 'review') return '复核';
+  if (stage === 'orchestrate') return '调度';
+  return stage;
+}
+
+function budgetFormatNum(n: number): string {
+  return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+function budgetNormalizeReason(raw: string): string {
+  if (typeof raw !== 'string') throw new Error('请填写变更依据（--reason）');
+  let cleaned = '';
+  let inBreak = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code === 9 || code === 10 || code === 13) {
+      if (!inBreak) {
+        cleaned += ' ';
+        inBreak = true;
+      }
+    } else if (code < 32 || (code >= 127 && code <= 159)) {
+      throw new Error('变更依据包含非法控制字符');
+    } else {
+      cleaned += raw[i]!;
+      inBreak = false;
+    }
+  }
+  const normalized = cleaned.trim();
+  if (!normalized) throw new Error('变更依据不能为空');
+  if (normalized.length > BUDGET_MAX_REASON_LENGTH) {
+    throw new Error(`变更依据不能超过 ${BUDGET_MAX_REASON_LENGTH} 字`);
+  }
+  if (hasSecret(normalized)) {
+    throw new Error('变更依据疑似包含凭据，已拒绝写入');
+  }
+  return normalized;
+}
+
+function parseBudgetRecord(raw: unknown, projectId: string, runId: string): RunBudgetRecord | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const v = raw as Record<string, unknown>;
+  if (v.schemaVersion !== BUDGET_SCHEMA_VERSION) return undefined;
+  if (v.projectId !== projectId || v.runId !== runId) return undefined;
+  const softLimit = v.softLimitTokens;
+  const reserve = v.reviewReserveTokens === undefined ? 0 : v.reviewReserveTokens;
+  const version = v.version;
+  if (
+    typeof softLimit !== 'number' ||
+    !Number.isSafeInteger(softLimit) ||
+    softLimit <= 0 ||
+    softLimit > BUDGET_MAX_TOKENS
+  ) {
+    return undefined;
+  }
+  if (typeof reserve !== 'number' || !Number.isSafeInteger(reserve) || reserve < 0 || reserve > softLimit) {
+    return undefined;
+  }
+  if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 1) return undefined;
+  const includeScheduling = v.includeScheduling === true;
+  const includeLinkedRevisions = v.includeLinkedRevisions === true;
+  const rawScope = typeof v.scope === 'string' ? v.scope : '';
+  const scope =
+    rawScope === BUDGET_SCOPE_SINGLE_RUN || rawScope === BUDGET_SCOPE_RUN_WITH_LINKED_REVISIONS
+      ? rawScope
+      : includeLinkedRevisions
+        ? BUDGET_SCOPE_RUN_WITH_LINKED_REVISIONS
+        : BUDGET_SCOPE_SINGLE_RUN;
+  const history: RunBudgetHistoryEntry[] = [];
+  if (Array.isArray(v.history)) {
+    for (const item of v.history) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const h = item as Record<string, unknown>;
+      history.push({
+        version: typeof h.version === 'number' && Number.isSafeInteger(h.version) ? h.version : 0,
+        updatedAt: typeof h.updatedAt === 'string' ? h.updatedAt : '',
+        operator: typeof h.operator === 'string' ? h.operator : '',
+        source: typeof h.source === 'string' ? h.source : '',
+        scope: typeof h.scope === 'string' ? h.scope : '',
+        prevSoftLimitTokens:
+          typeof h.prevSoftLimitTokens === 'number' && Number.isSafeInteger(h.prevSoftLimitTokens)
+            ? h.prevSoftLimitTokens
+            : null,
+        newSoftLimitTokens:
+          typeof h.newSoftLimitTokens === 'number' && Number.isSafeInteger(h.newSoftLimitTokens)
+            ? h.newSoftLimitTokens
+            : null,
+        prevReviewReserveTokens:
+          typeof h.prevReviewReserveTokens === 'number' && Number.isSafeInteger(h.prevReviewReserveTokens)
+            ? h.prevReviewReserveTokens
+            : null,
+        newReviewReserveTokens:
+          typeof h.newReviewReserveTokens === 'number' && Number.isSafeInteger(h.newReviewReserveTokens)
+            ? h.newReviewReserveTokens
+            : null,
+        includeScheduling: h.includeScheduling === true,
+        includeLinkedRevisions: h.includeLinkedRevisions === true,
+        reason: typeof h.reason === 'string' ? h.reason : '',
+      });
+    }
+  }
+  return {
+    schemaVersion: BUDGET_SCHEMA_VERSION,
+    projectId,
+    runId,
+    scope,
+    softLimitTokens: softLimit,
+    reviewReserveTokens: reserve,
+    includeScheduling,
+    includeLinkedRevisions,
+    version,
+    updatedAt: typeof v.updatedAt === 'string' ? v.updatedAt : '',
+    history,
+  };
+}
+
+export function loadRunBudget(projectId: string, runId: string): RunBudgetRecord | undefined {
+  if (!ID_RE.test(projectId) || !ID_RE.test(runId)) return undefined;
+  const text = readText(budgetFile(projectId, runId), 262144);
+  if (!text) return undefined;
+  try {
+    return parseBudgetRecord(JSON.parse(text), projectId, runId);
+  } catch {
+    return undefined;
+  }
+}
+
+function sleepBudgetMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimer(() => resolve(), ms);
+  });
+}
+
+function tryCreateBudgetLockFile(file: string, token: string): boolean {
+  let fd = -1;
+  try {
+    fd = fs.openSync(file, 'wx', 0o600);
+    fs.writeSync(fd, token + '\n');
+    fs.fsyncSync(fd);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (fd >= 0) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // 忽略
+      }
+    }
+  }
+}
+
+function releaseBudgetLockFile(file: string, token: string): void {
+  const cur = readText(file, 128);
+  if (cur !== undefined && cur.trim() === token) {
+    removeFile(file);
+  }
+}
+
+function tryReclaimDeadBudgetLock(lockFile: string, newToken: string): boolean {
+  const guardFile = `${lockFile}.recover`;
+  const guardToken = `${proc.pid}:${crypto.randomUUID()}`;
+  if (!tryCreateBudgetLockFile(guardFile, guardToken)) return false;
+  try {
+    const existing = readText(lockFile, 128);
+    if (!existing || !existing.trim()) return false;
+    const head = existing.trim().split(':')[0] ?? '';
+    const pid = Number.parseInt(head, 10);
+    if (!Number.isInteger(pid) || pid <= 0 || pid === proc.pid) return false;
+    if (pidState(pid) !== 'dead') return false;
+    if (readText(lockFile, 128) !== existing) return false;
+    removeFile(lockFile);
+    return tryCreateBudgetLockFile(lockFile, newToken);
+  } finally {
+    releaseBudgetLockFile(guardFile, guardToken);
+  }
+}
+
+async function withBudgetLock<T>(projectId: string, runId: string, fn: () => T): Promise<T> {
+  const file = budgetLockFile(projectId, runId);
+  ensureDir(path.dirname(file));
+  const token = `${proc.pid}:${crypto.randomUUID()}`;
+  const deadline = Date.now() + 1500;
+  let acquired = false;
+  while (true) {
+    if (tryCreateBudgetLockFile(file, token) || tryReclaimDeadBudgetLock(file, token)) {
+      acquired = true;
+      break;
+    }
+    if (Date.now() >= deadline) break;
+    await sleepBudgetMs(25);
+  }
+  if (!acquired) {
+    throw new Error('本单预算正被另一操作修改，请稍后核对后再试');
+  }
+  try {
+    return fn();
+  } finally {
+    releaseBudgetLockFile(file, token);
+  }
+}
+
+function isRunDecided(projectId: string, runId: string, manifest: Manifest): boolean {
+  if (manifest.state === 'approved' || manifest.state === 'rejected') return true;
+  const patch = latestArtifact(manifest, 'patch');
+  const receipt = latestArtifact(manifest, 'receipt');
+  if (!patch) return false;
+  return listDecisions(projectId, runId).some((d) => {
+    if (d.decision !== 'approve' && d.decision !== 'reject') return false;
+    if (d.patchSha256 !== patch.sha256) return false;
+    return d.decision === 'approve'
+      ? Boolean(receipt && d.reviewSha256 === receipt.sha256)
+      : !d.reviewSha256 || Boolean(receipt && d.reviewSha256 === receipt.sha256);
+  });
+}
+
+export async function updateRunBudget(
+  projectId: string,
+  runId: string,
+  input: {
+    softLimitTokens: number;
+    reviewReserveTokens: number;
+    includeScheduling?: boolean;
+    includeLinkedRevisions?: boolean;
+    expectedVersion: number;
+    reason: string;
+    source?: string;
+  },
+): Promise<RunBudgetRecord> {
+  if (!ID_RE.test(projectId) || !UUID_RE.test(runId)) {
+    throw new Error('非法项目或工单标识');
+  }
+  if (
+    !Number.isSafeInteger(input.softLimitTokens) ||
+    input.softLimitTokens <= 0 ||
+    input.softLimitTokens > BUDGET_MAX_TOKENS
+  ) {
+    throw new Error('本单软上限必须是正整数（Token）');
+  }
+  if (
+    !Number.isSafeInteger(input.reviewReserveTokens) ||
+    input.reviewReserveTokens < 0 ||
+    input.reviewReserveTokens > input.softLimitTokens
+  ) {
+    throw new Error('复核预留额度必须介于 0 与本单软上限之间');
+  }
+  if (!Number.isSafeInteger(input.expectedVersion) || input.expectedVersion < 0) {
+    throw new Error('--expected-version 必须是非负整数');
+  }
+  const reason = budgetNormalizeReason(input.reason);
+
+  return withBudgetLock(projectId, runId, () => {
+    const manifest = loadManifest(projectId, runId);
+    if (!manifest) throw new Error(`run ${runId} 不存在`);
+    if (isRunDecided(projectId, runId, manifest)) {
+      throw new Error('已审批或已决定工单不开放预算写入');
+    }
+    const existing = loadRunBudget(projectId, runId);
+    const currentVersion = existing ? existing.version : 0;
+    if (input.expectedVersion !== currentVersion) {
+      throw new Error(
+        `本单预算已被更新（当前版本 v${currentVersion}，提交版本 v${input.expectedVersion}），已阻止并发或旧版本重复修改；请先用 autonomy budget 查看最新版本号`,
+      );
+    }
+    const includeScheduling =
+      input.includeScheduling !== undefined ? input.includeScheduling : (existing?.includeScheduling ?? false);
+    const includeLinkedRevisions =
+      input.includeLinkedRevisions !== undefined
+        ? input.includeLinkedRevisions
+        : (existing?.includeLinkedRevisions ?? false);
+    if (
+      existing &&
+      existing.softLimitTokens === input.softLimitTokens &&
+      existing.reviewReserveTokens === input.reviewReserveTokens &&
+      existing.includeScheduling === includeScheduling &&
+      existing.includeLinkedRevisions === includeLinkedRevisions
+    ) {
+      throw new Error('本单预算数值与当前配置一致，未产生变更');
+    }
+    const nextVersion = currentVersion + 1;
+    const scope = includeLinkedRevisions ? BUDGET_SCOPE_RUN_WITH_LINKED_REVISIONS : BUDGET_SCOPE_SINGLE_RUN;
+    const now = new Date().toISOString();
+    const history: RunBudgetHistoryEntry[] = [...(existing?.history ?? [])];
+    history.push({
+      version: nextVersion,
+      updatedAt: now,
+      operator: 'local-user',
+      source: input.source ?? 'cli',
+      scope,
+      prevSoftLimitTokens: existing ? existing.softLimitTokens : null,
+      newSoftLimitTokens: input.softLimitTokens,
+      prevReviewReserveTokens: existing ? existing.reviewReserveTokens : null,
+      newReviewReserveTokens: input.reviewReserveTokens,
+      includeScheduling,
+      includeLinkedRevisions,
+      reason,
+    });
+    const trimmedHistory = history.length > BUDGET_MAX_HISTORY ? history.slice(history.length - BUDGET_MAX_HISTORY) : history;
+    const record: RunBudgetRecord = {
+      schemaVersion: BUDGET_SCHEMA_VERSION,
+      projectId,
+      runId,
+      scope,
+      softLimitTokens: input.softLimitTokens,
+      reviewReserveTokens: input.reviewReserveTokens,
+      includeScheduling,
+      includeLinkedRevisions,
+      version: nextVersion,
+      updatedAt: now,
+      history: trimmedHistory,
+    };
+    writeJson(budgetFile(projectId, runId), record);
+    return record;
+  });
+}
+
+function isBudgetValidKnown(t: Tokens | undefined): boolean {
+  return Boolean(t && t.known === true && typeof t.total === 'number' && Number.isSafeInteger(t.total) && t.total >= 0);
+}
+
+function isBudgetCodexMeter(e: EventRecord): boolean {
+  if (e.type !== 'usage') return false;
+  if (budgetCanonicalAgent(e.agent) !== 'Codex') return false;
+  if (e.stage !== 'orchestrate') return false;
+  if (e.provenance === 'hook' && e.source === 'codex-hook:PostModelRequest') return true;
+  return e.provenance === 'import' && e.source === 'codex-meter' && Boolean(e.eventId);
+}
+
+function budgetStageOf(e: EventRecord): string {
+  const s = e.stage || '';
+  if (STAGE_NAMES.includes(s)) return s;
+  if (e.type === 'review') return 'review';
+  const title = e.title || '';
+  if (title.startsWith('M4 开始处理') || title.startsWith('Claude Code 开始修订')) return 'develop';
+  if (title.startsWith('开始独立复核') || title.startsWith('开始完整复核 · ')) return 'review';
+  if (title === '设计已发起 · 只读分析') return 'design';
+  return s;
+}
+
+function isBudgetReviewPart(e: EventRecord): boolean {
+  if ((e.source || '').startsWith('review-part|')) return true;
+  if (e.type !== 'review' && budgetStageOf(e) !== 'review') return false;
+  const title = e.title || '';
+  return BUDGET_REVIEW_PART_TITLE_RE.test(title) || BUDGET_PARTIAL_GROUP_RE.test(title);
+}
+
+function isBudgetStartEvent(e: EventRecord): boolean {
+  const title = e.title || '';
+  if (e.type === 'meta' && title.startsWith('阶段开始：')) return true;
+  return (
+    e.type === 'step' &&
+    (title.startsWith('M4 开始处理') ||
+      title.startsWith('Claude Code 开始修订') ||
+      title.startsWith('开始独立复核') ||
+      title.startsWith('开始完整复核 · ') ||
+      title === '设计已发起 · 只读分析')
+  );
+}
+
+function budgetLaterIso(a: string, b: string): string {
+  const sa = (a || '').trim();
+  const sb = (b || '').trim();
+  if (!sb) return sa;
+  if (!sa) return sb;
+  const ta = Date.parse(sa);
+  const tb = Date.parse(sb);
+  if (Number.isFinite(ta) && Number.isFinite(tb)) return tb > ta ? sb : sa;
+  return sb >= sa ? sb : sa;
+}
+
+function budgetIsNotAfter(startIso: string, endIso: string): boolean {
+  const s = (startIso || '').trim();
+  const e = (endIso || '').trim();
+  if (!s || !e) return true;
+  const ts = Date.parse(s);
+  const te = Date.parse(e);
+  if (Number.isFinite(ts) && Number.isFinite(te)) return ts <= te;
+  return s <= e;
+}
+
+export function resolveEffectiveRunBudget(
+  projectId: string,
+  runId: string,
+  manifest: Manifest,
+): { config: RunBudgetRecord | undefined; inheritedFromParent: boolean } {
+  const own = loadRunBudget(projectId, runId);
+  if (own) return { config: own, inheritedFromParent: false };
+  const parentId = (manifest.parentRunId ?? '').trim();
+  if (parentId && parentId !== runId && UUID_RE.test(parentId)) {
+    const parentCfg = loadRunBudget(projectId, parentId);
+    const parentManifest = parentCfg ? loadManifest(projectId, parentId) : undefined;
+    if (parentCfg && parentCfg.includeLinkedRevisions && parentManifest && !isRunDecided(projectId, parentId, parentManifest)) {
+      return { config: parentCfg, inheritedFromParent: true };
+    }
+  }
+  return { config: undefined, inheritedFromParent: false };
+}
+
+/**
+ * 严格沿用 SH-01 账本同一去重与三态口径，基于本地已有回执离线计算单单软预算快照。
+ * 绝不把缺失回执折算为 0；绝不修改磁盘文件或发起模型调用。
+ */
+export function evaluateRunBudgetOffline(
+  projectId: string,
+  runId: string,
+  manifest: Manifest,
+  targetStage = '',
+): RunBudgetSnapshot {
+  const resolved = resolveEffectiveRunBudget(projectId, runId, manifest);
+  const cfg = resolved.config;
+  const configured = cfg !== undefined;
+  const includeScheduling = Boolean(cfg?.includeScheduling);
+  const includeLinked = Boolean(cfg?.includeLinkedRevisions);
+
+  const scopeRuns: { runId: string; manifest: Manifest; events: EventRecord[] }[] = [];
+  if (configured && includeLinked) {
+    const rootId = cfg.runId;
+    const rootManifest = rootId === runId ? manifest : loadManifest(projectId, rootId);
+    if (rootManifest) {
+      scopeRuns.push({ runId: rootId, manifest: rootManifest, events: listEvents(projectId, rootId) });
+      const seen = new Set<string>([rootId]);
+      for (const candidate of listRuns(projectId)) {
+        if (candidate.parentRunId === rootId && !seen.has(candidate.runId)) {
+          seen.add(candidate.runId);
+          scopeRuns.push({
+            runId: candidate.runId,
+            manifest: candidate,
+            events: listEvents(projectId, candidate.runId),
+          });
+        }
+      }
+    }
+  }
+  if (scopeRuns.length === 0) {
+    scopeRuns.push({ runId, manifest, events: listEvents(projectId, runId) });
+  }
+
+  type OwnedEv = { runId: string; ev: EventRecord };
+  type ExecSlot = { key: string; primary: OwnedEv; members: OwnedEv[] };
+  type SchedSlot = { key: string; primary: OwnedEv };
+
+  const knownExecMap = new Map<string, ExecSlot>();
+  const unknownExecMap = new Map<string, ExecSlot>();
+  const schedMap = new Map<string, SchedSlot>();
+
+  const execKey = (rid: string, e: EventRecord, known: boolean): string => {
+    const sid = (e.sessionId || '').trim();
+    if (sid) return `s:${sid}\n${budgetStageOf(e)}`;
+    if (!known) {
+      const aid = (e.attemptId || '').trim();
+      if (aid && !isBudgetReviewPart(e)) return `att:${rid}\n${budgetStageOf(e)}\n${aid}`;
+    }
+    const eid = (e.eventId || '').trim();
+    return `id:${rid}\n${eid || `fp:${e.time}|${e.type}|${budgetStageOf(e)}|${e.attemptId}|${e.model}|${e.title}`}`;
+  };
+
+  for (const r of scopeRuns) {
+    for (const e of r.events) {
+      const owned: OwnedEv = { runId: r.runId, ev: e };
+      if (isBudgetCodexMeter(e)) {
+        const sKey = e.eventId ? `id:${e.eventId}` : `k:${e.time}\n${e.attemptId}\n${e.sessionId}`;
+        const prev = schedMap.get(sKey);
+        if (!prev) {
+          schedMap.set(sKey, { key: sKey, primary: owned });
+        } else if (!isBudgetValidKnown(prev.primary.ev.tokens) && isBudgetValidKnown(e.tokens)) {
+          prev.primary = owned;
+        }
+        continue;
+      }
+      if (e.type !== 'terminal' && e.type !== 'review') continue;
+      const known = isBudgetValidKnown(e.tokens);
+      const k = execKey(r.runId, e, known);
+      const targetMap = known ? knownExecMap : unknownExecMap;
+      const prev = targetMap.get(k);
+      if (!prev) {
+        targetMap.set(k, { key: k, primary: owned, members: [owned] });
+      } else {
+        prev.members.push(owned);
+        if ((e.time || '') >= (prev.primary.ev.time || '')) prev.primary = owned;
+      }
+    }
+  }
+
+  for (const [k, kSlot] of knownExecMap) {
+    const removed = unknownExecMap.get(k);
+    if (removed) {
+      unknownExecMap.delete(k);
+      kSlot.members.push(...removed.members);
+    }
+  }
+
+  const knownByAttempt = new Map<string, ExecSlot>();
+  for (const slot of knownExecMap.values()) {
+    for (const m of slot.members) {
+      const aid = (m.ev.attemptId || '').trim();
+      if (aid && !isBudgetReviewPart(m.ev)) {
+        const ak = `${m.runId}\n${budgetStageOf(m.ev)}\n${aid}`;
+        if (!knownByAttempt.has(ak)) knownByAttempt.set(ak, slot);
+      }
+    }
+  }
+  for (const [k, uSlot] of [...unknownExecMap.entries()]) {
+    if ((uSlot.primary.ev.sessionId || '').trim() || isBudgetReviewPart(uSlot.primary.ev)) continue;
+    let match: ExecSlot | undefined;
+    for (const m of uSlot.members) {
+      if ((m.ev.sessionId || '').trim() || isBudgetReviewPart(m.ev)) continue;
+      const aid = (m.ev.attemptId || '').trim();
+      if (aid) {
+        match = knownByAttempt.get(`${m.runId}\n${budgetStageOf(m.ev)}\n${aid}`);
+        if (match) break;
+      }
+    }
+    if (match) {
+      unknownExecMap.delete(k);
+      match.members.push(...uSlot.members);
+    }
+  }
+
+  const coveredByAttempt = new Set<string>();
+  const coveredBySession = new Set<string>();
+  const coveredByAny = new Set<string>();
+  const coveredNoAttempt = new Map<string, string>();
+  const markCovered = (slot: ExecSlot): void => {
+    const withAtt = new Set<string>();
+    for (const m of slot.members) {
+      if ((m.ev.attemptId || '').trim()) withAtt.add(`${m.runId}\n${budgetStageOf(m.ev)}`);
+    }
+    for (const m of slot.members) {
+      const rs = `${m.runId}\n${budgetStageOf(m.ev)}`;
+      const aid = (m.ev.attemptId || '').trim();
+      const sid = (m.ev.sessionId || '').trim();
+      coveredByAny.add(rs);
+      if (m.ev.provenance === 'import' || m.ev.source === 'scheduler-review' || (!aid && !withAtt.has(rs))) {
+        const prev = coveredNoAttempt.get(rs);
+        coveredNoAttempt.set(rs, prev === undefined ? (m.ev.time || '').trim() : budgetLaterIso(prev, m.ev.time || ''));
+      }
+      if (aid) coveredByAttempt.add(`${rs}\n${aid}`);
+      if (sid) coveredBySession.add(`${rs}\n${sid}`);
+    }
+  };
+
+  let knownExecutionTokens = 0;
+  let knownSchedulingTokens = 0;
+  let knownReceiptCount = 0;
+  let unconfirmedCount = 0;
+  const unconfirmedRefs: string[] = [];
+  let latestReceiptAt = '';
+
+  const pushRef = (ref: string): void => {
+    if (ref && unconfirmedRefs.length < 8) unconfirmedRefs.push(ref);
+  };
+
+  for (const slot of knownExecMap.values()) {
+    markCovered(slot);
+    knownExecutionTokens += slot.primary.ev.tokens.total;
+    knownReceiptCount += 1;
+    latestReceiptAt = budgetLaterIso(latestReceiptAt, slot.primary.ev.time);
+  }
+  for (const slot of unknownExecMap.values()) {
+    markCovered(slot);
+    unconfirmedCount += 1;
+    const aid = (slot.primary.ev.attemptId || '').trim();
+    pushRef(`${budgetStageLabel(budgetStageOf(slot.primary.ev))}${aid ? `#${aid.slice(0, 8)}` : ''}`);
+  }
+  for (const slot of schedMap.values()) {
+    if (isBudgetValidKnown(slot.primary.ev.tokens)) {
+      knownSchedulingTokens += slot.primary.ev.tokens.total;
+      if (includeScheduling) knownReceiptCount += 1;
+      latestReceiptAt = budgetLaterIso(latestReceiptAt, slot.primary.ev.time);
+    } else if (includeScheduling) {
+      unconfirmedCount += 1;
+      pushRef('调度');
+    }
+  }
+
+  for (const r of scopeRuns) {
+    const stageMissingAdded = new Set<string>();
+    for (const sName of STAGE_NAMES) {
+      const sv = r.manifest.stages[sName];
+      if (!sv) continue;
+      const st = (sv.status || '').trim().toLowerCase();
+      const aid = (sv.attemptId || '').trim();
+      const sid = (sv.sessionId || '').trim();
+      const active =
+        (st !== '' && st !== 'pending') ||
+        Boolean(aid) ||
+        Boolean(sv.startedAt) ||
+        Boolean(sv.endedAt) ||
+        sv.exitCode !== null;
+      if (!active) continue;
+      const rs = `${r.runId}\n${sName}`;
+      const covered =
+        (aid !== '' && coveredByAttempt.has(`${rs}\n${aid}`)) ||
+        (sid !== '' && coveredBySession.has(`${rs}\n${sid}`)) ||
+        (aid === '' && coveredByAny.has(rs)) ||
+        (coveredNoAttempt.has(rs) && budgetIsNotAfter(sv.startedAt || '', coveredNoAttempt.get(rs)!));
+      if (covered) continue;
+      unconfirmedCount += 1;
+      stageMissingAdded.add(`${r.runId}|${sName}|${aid}`);
+      pushRef(`${budgetStageLabel(sName)}${aid ? `#${aid.slice(0, 8)}` : ''}`);
+    }
+    const unclosedStarts = new Map<string, EventRecord>();
+    for (const e of r.events) {
+      if (!isBudgetStartEvent(e)) continue;
+      const stg = budgetStageOf(e);
+      const aid = (e.attemptId || '').trim();
+      if (!STAGE_NAMES.includes(stg) || !aid) continue;
+      const rs = `${r.runId}\n${stg}`;
+      const aKey = `${rs}\n${aid}`;
+      const mKey = `${r.runId}|${stg}|${aid}`;
+      if (coveredByAttempt.has(aKey) || stageMissingAdded.has(mKey)) continue;
+      if (e.sessionId && coveredBySession.has(`${rs}\n${e.sessionId.trim()}`)) {
+        coveredByAttempt.add(aKey);
+        unclosedStarts.delete(aKey);
+        continue;
+      }
+      if (coveredNoAttempt.has(rs) && budgetIsNotAfter(e.time || '', coveredNoAttempt.get(rs)!)) {
+        unclosedStarts.delete(aKey);
+        continue;
+      }
+      if (!unclosedStarts.has(aKey)) unclosedStarts.set(aKey, e);
+    }
+    for (const e of unclosedStarts.values()) {
+      unconfirmedCount += 1;
+      pushRef(`${budgetStageLabel(budgetStageOf(e))}#${e.attemptId.slice(0, 8)}`);
+    }
+  }
+
+  const countedUsageTokens = includeScheduling
+    ? knownExecutionTokens + knownSchedulingTokens
+    : knownExecutionTokens;
+  const softLimit = configured ? cfg.softLimitTokens : null;
+  const reviewReserve = configured ? cfg.reviewReserveTokens : null;
+  const remainingTotalTokens = configured ? Math.max(0, cfg.softLimitTokens - countedUsageTokens) : null;
+  const remainingAfterReserveTokens = configured
+    ? Math.max(0, cfg.softLimitTokens - cfg.reviewReserveTokens - countedUsageTokens)
+    : null;
+  const overrunTokens = configured ? Math.max(0, countedUsageTokens - cfg.softLimitTokens) : 0;
+  const reserveShortfallTokens = configured
+    ? Math.max(0, countedUsageTokens + cfg.reviewReserveTokens - cfg.softLimitTokens)
+    : 0;
+  const nonReviewDispatchAllowed = !configured || cfg.softLimitTokens - cfg.reviewReserveTokens - countedUsageTokens > 0;
+  const reviewDispatchAllowed = !configured || cfg.softLimitTokens - countedUsageTokens > 0;
+
+  const effectiveStage =
+    targetStage && STAGE_NAMES.includes(targetStage)
+      ? targetStage
+      : STAGE_NAMES.find((s) => manifest.stages[s]?.status !== 'done') ?? (manifest.currentStage || 'design');
+  const stageAllowed = effectiveStage === 'review' ? reviewDispatchAllowed : nonReviewDispatchAllowed;
+
+  const pendingSteps: string[] = [];
+  let reached = false;
+  for (const s of STAGE_NAMES) {
+    if (s === effectiveStage) reached = true;
+    if (reached || manifest.stages[s]?.status !== 'done') pendingSteps.push(s);
+  }
+  const deficitTokens = configured
+    ? effectiveStage === 'review'
+      ? Math.max(0, countedUsageTokens - cfg.softLimitTokens)
+      : reserveShortfallTokens
+    : 0;
+
+  let status: RunBudgetSnapshot['status'] = 'UNCONFIGURED';
+  let statusLabel = '未设置预算';
+  if (configured) {
+    if (overrunTokens > 0) {
+      status = 'EXCEEDED';
+      statusLabel = '已超出软上限';
+    } else if (!reviewDispatchAllowed) {
+      status = 'LIMIT_REACHED';
+      statusLabel = '已达软上限';
+    } else if (!nonReviewDispatchAllowed) {
+      status = 'RESERVE_ONLY';
+      statusLabel = '仅余复核预留';
+    } else {
+      status = 'OK';
+      statusLabel = '额度充足';
+    }
+  }
+
+  let pauseSummary = '';
+  let nextStep = '';
+  if (configured && !stageAllowed) {
+    const stageZh = budgetStageLabel(effectiveStage);
+    if (effectiveStage === 'review') {
+      pauseSummary =
+        overrunTokens > 0
+          ? `本单已用 ${budgetFormatNum(countedUsageTokens)} Token，已超出软上限 ${budgetFormatNum(cfg.softLimitTokens)}（超出 ${budgetFormatNum(overrunTokens)}），已暂停下一次${stageZh}调用`
+          : `本单已用 ${budgetFormatNum(countedUsageTokens)} / ${budgetFormatNum(cfg.softLimitTokens)} Token，已达软上限（复核可用余额为 0），已暂停下一次${stageZh}调用`;
+    } else if (overrunTokens > 0) {
+      pauseSummary = `本单已用 ${budgetFormatNum(countedUsageTokens)} Token，已超出软上限 ${budgetFormatNum(cfg.softLimitTokens)}（超出 ${budgetFormatNum(overrunTokens)}；相对复核预留 ${budgetFormatNum(cfg.reviewReserveTokens)} 差额 ${budgetFormatNum(deficitTokens)}），已暂停下一次${stageZh}调用`;
+    } else if (deficitTokens > 0) {
+      pauseSummary = `本单已用 ${budgetFormatNum(countedUsageTokens)} Token，扣除复核预留 ${budgetFormatNum(cfg.reviewReserveTokens)} 后余额不足（差额 ${budgetFormatNum(deficitTokens)}），已暂停下一次${stageZh}调用以保护独立复核额度`;
+    } else {
+      pauseSummary = `本单已用 ${budgetFormatNum(countedUsageTokens)} Token，扣除复核预留 ${budgetFormatNum(cfg.reviewReserveTokens)} 后非复核可用量已为 0，已暂停下一次${stageZh}调用以保留独立复核额度`;
+    }
+    if (unconfirmedCount > 0) {
+      pauseSummary += `（另有 ${unconfirmedCount} 条未确认回执，未计为 0）`;
+    }
+    nextStep = `如需继续「${pendingSteps.map(budgetStageLabel).join(' → ')}」，请用 autonomy budget-set 或 8206 工作台调整本单预算并保存依据，再由本人确认恢复。`;
+  }
+
+  // 独立提取供应商五小时限额信息（不混入单单预算运算）
+  let quotaObserved = false;
+  let quotaResetAt = '';
+  const autoState = loadAutonomyStateDetail(projectId, runId);
+  if (autoState?.reasonCode === 'QUOTA_5H' || autoState?.reasonCode === 'QUOTA_EXHAUSTED') quotaObserved = true;
+  if (autoState?.reviewQuotaResetAt) {
+    quotaObserved = true;
+    quotaResetAt = autoState.reviewQuotaResetAt;
+  }
+  for (const sName of STAGE_NAMES) {
+    const sv = manifest.stages[sName];
+    if (!sv) continue;
+    if (sv.reasonCode === 'QUOTA_5H' || sv.reasonCode === 'QUOTA_EXHAUSTED') quotaObserved = true;
+    if (sv.quotaResetAt && !quotaResetAt) {
+      quotaObserved = true;
+      quotaResetAt = sv.quotaResetAt;
+    }
+  }
+  const ownEvents = scopeRuns.find((r) => r.runId === runId)?.events ?? [];
+  for (let i = ownEvents.length - 1; i >= 0; i -= 1) {
+    const ev = ownEvents[i]!;
+    if (ev.provenance === 'import') continue;
+    if (ev.reasonCode === 'QUOTA_5H' || ev.reasonCode === 'QUOTA_EXHAUSTED') {
+      quotaObserved = true;
+      if (!quotaResetAt) {
+        const m = NATIVE_PROBE_RESET_RE.exec(ev.body || '');
+        if (m?.[1]) quotaResetAt = m[1].trim().slice(0, 64);
+      }
+    }
+  }
+  let providerQuota5h: RunBudgetSnapshot['providerQuota5h'];
+  if (!quotaObserved) {
+    providerQuota5h = {
+      observed: false,
+      status: 'NONE',
+      resetAt: '',
+      summaryText: '供应商五小时限额独立于本单软预算；当前未观测到 5h 限额阻断，未配置时不替用户做充值或切换决定。',
+    };
+  } else if (quotaResetAt && Number.isFinite(Date.parse(quotaResetAt))) {
+    const active = Date.now() < Date.parse(quotaResetAt);
+    providerQuota5h = {
+      observed: true,
+      status: active ? 'ACTIVE' : 'EXPIRED',
+      resetAt: quotaResetAt,
+      summaryText: active
+        ? `供应商五小时限额独立提示：已触发 5h 限额，预计重置时间 ${quotaResetAt}（与本单软上限独立计算）。`
+        : `供应商五小时限额独立提示：曾触发 5h 限额，已过记录重置时间 ${quotaResetAt}（与本单软上限独立计算）。`,
+    };
+  } else {
+    providerQuota5h = {
+      observed: true,
+      status: 'OBSERVED',
+      resetAt: quotaResetAt,
+      summaryText: '供应商五小时限额独立提示：本单曾观测到 5h 限额回执（与本单软上限独立计算）。',
+    };
+  }
+
+  return {
+    mode: 'offline-receipt-budget',
+    projectId,
+    runId,
+    targetStage: effectiveStage,
+    configured,
+    scope: configured ? cfg.scope : BUDGET_SCOPE_SINGLE_RUN,
+    scopeRunId: configured ? cfg.runId : runId,
+    inheritedFromParent: resolved.inheritedFromParent,
+    version: configured && !resolved.inheritedFromParent ? cfg.version : 0,
+    measuredAt: new Date().toISOString(),
+    latestReceiptAt,
+    softLimitTokens: softLimit,
+    reviewReserveTokens: reviewReserve,
+    knownExecutionTokens,
+    knownSchedulingTokens,
+    countedUsageTokens,
+    knownReceiptCount,
+    unconfirmedCount,
+    unconfirmedRefs,
+    completeness: unconfirmedCount > 0 ? 'PARTIAL_UNCONFIRMED' : 'COMPLETE',
+    remainingTotalTokens,
+    remainingAfterReserveTokens,
+    overrunTokens,
+    reserveShortfallTokens,
+    nonReviewDispatchAllowed,
+    reviewDispatchAllowed,
+    stageAllowed,
+    status,
+    statusLabel,
+    pendingSteps,
+    deficitTokens,
+    pauseSummary,
+    nextStep,
+    accountingBasis: {
+      ledgerSource: 'SH-01',
+      unit: 'tokens',
+      includesExecution: true,
+      includesScheduling: includeScheduling,
+      includesCache: true,
+      includesRetries: true,
+      includesShardedReviews: true,
+      includesSameRunRevisions: true,
+      includesLinkedRevisions: includeLinked,
+      dedupRule: 'SH-01 同槽位去重（session+stage / attempt / eventId），复核终态与回执不双计',
+      summaryText:
+        `沿用 SH-01 账本同一口径（Token）：计入本单执行终态、同单修订、显式重试与分片复核，缓存按 SH-01 回执总计计入（不重复相加）；` +
+        `${includeScheduling ? '已计入 Codex 调度用量；' : '不含 Codex 调度用量（单独列示）；'}` +
+        `${includeLinked ? '已计入同项目直接关联修订子单。' : '不含其他关联子单（仅当前单生效）。'}`,
+    },
+    providerQuota5h,
+    history: configured ? cfg.history : [],
+    notice: BUDGET_SOFT_LIMIT_NOTICE,
+  };
+}
+
+export function formatBudgetSnapshotLines(snap: RunBudgetSnapshot): string[] {
+  const lines: string[] = [];
+  lines.push(`离线预算快照（SH-01 口径） project=${snap.projectId}  run=${snap.runId}  状态=${snap.statusLabel}`);
+  if (!snap.configured) {
+    lines.push('  本单未设置软预算（默认沿用原行为，不继承历史工单或他单额度）。');
+  } else {
+    lines.push(
+      `  软上限=${budgetFormatNum(snap.softLimitTokens!)}  复核预留=${budgetFormatNum(snap.reviewReserveTokens!)}  版本=v${snap.version}  范围=${snap.scope}`,
+    );
+    lines.push(
+      `  已知计入用量=${budgetFormatNum(snap.countedUsageTokens)}（执行 ${budgetFormatNum(snap.knownExecutionTokens)}，调度 ${budgetFormatNum(snap.knownSchedulingTokens)}${snap.accountingBasis.includesScheduling ? '，已计入' : '，未计入'}）`,
+    );
+    lines.push(
+      `  扣除复核预留后可用=${budgetFormatNum(snap.remainingAfterReserveTokens!)}  含预留总剩余=${budgetFormatNum(snap.remainingTotalTokens!)}${snap.overrunTokens > 0 ? `  已知超出=${budgetFormatNum(snap.overrunTokens)}` : ''}`,
+    );
+  }
+  if (snap.unconfirmedCount > 0) {
+    lines.push(
+      `  未确认回执=${snap.unconfirmedCount} 条（未计为 0：${snap.unconfirmedRefs.join('、') || '见明细'}）`,
+    );
+  }
+  if (snap.pauseSummary) {
+    lines.push(`  暂停提示：${snap.pauseSummary}`);
+    lines.push(`  待完成步骤：${snap.pendingSteps.map(budgetStageLabel).join(' → ')}`);
+    lines.push(`  下一步：${snap.nextStep}`);
+  }
+  lines.push(`  口径：${snap.accountingBasis.summaryText}`);
+  lines.push(`  供应商 5h 限额（独立）：${snap.providerQuota5h.summaryText}`);
+  return lines;
 }

@@ -27,6 +27,7 @@ export type QueueStatus =
   | 'APPROVED'
   | 'COMPLETED'
   | 'FAILED'
+  | 'BUDGET_PAUSED'
   | 'ABORTED'
   | 'REJECTED'
   | 'NEEDS_RECONCILE'
@@ -45,6 +46,9 @@ export type BudgetSpec = {
   maxRuns?: number | null;
   costLimit?: string;
   note?: string;
+  softLimitTokens?: number | null;
+  reviewReserveTokens?: number | null;
+  includeScheduling?: boolean;
 };
 
 export type BaseVersionSpec = {
@@ -170,6 +174,13 @@ export function computeQueueSpecHash(input: {
     `budget.maxRuns=${b.maxRuns != null ? String(b.maxRuns) : ''}`,
     `budget.costLimit=${j(b.costLimit)}`,
     `budget.note=${j(b.note)}`,
+    ...(b.softLimitTokens != null || b.reviewReserveTokens != null || b.includeScheduling === true
+      ? [
+          `budget.softLimitTokens=${b.softLimitTokens != null ? String(b.softLimitTokens) : ''}`,
+          `budget.reviewReserveTokens=${b.reviewReserveTokens != null ? String(b.reviewReserveTokens) : ''}`,
+          `budget.includeScheduling=${b.includeScheduling === true ? 'true' : 'false'}`,
+        ]
+      : []),
     `baseVersion.branch=${j(bv.branch)}`,
     `baseVersion.commit=${j(bv.commit)}`,
     '',

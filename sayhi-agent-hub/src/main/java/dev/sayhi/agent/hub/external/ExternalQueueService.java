@@ -549,7 +549,7 @@ public class ExternalQueueService {
           case ExternalQueueModels.STATUS_QUEUED -> queuedCount += 1;
           case ExternalQueueModels.STATUS_CLAIMING, ExternalQueueModels.STATUS_RUNNING ->
               runningCount += 1;
-          case ExternalQueueModels.STATUS_BLOCKED -> blockedCount += 1;
+          case ExternalQueueModels.STATUS_BLOCKED, ExternalQueueModels.STATUS_BUDGET_PAUSED -> blockedCount += 1;
           case ExternalQueueModels.STATUS_COMPLETED, ExternalQueueModels.STATUS_APPROVED ->
               completedCount += 1;
           case ExternalQueueModels.STATUS_WITHDRAWN -> withdrawnCount += 1;
@@ -658,6 +658,7 @@ public class ExternalQueueService {
             || ExternalQueueModels.STATUS_APPROVED.equals(status)
             || ExternalQueueModels.STATUS_COMPLETED.equals(status)
             || ExternalQueueModels.STATUS_FAILED.equals(status)
+            || ExternalQueueModels.STATUS_BUDGET_PAUSED.equals(status)
             || ExternalQueueModels.STATUS_ABORTED.equals(status)
             || ExternalQueueModels.STATUS_REJECTED.equals(status))) {
       return syncConfirmedRunStatus(projectId, task, projectJson);
@@ -720,13 +721,24 @@ public class ExternalQueueService {
     } else if (isRunActive(projectId, runId, runState, auto)) {
       nextStatus = ExternalQueueModels.STATUS_RUNNING;
     } else if (auto != null && auto.present() && "paused".equals(auto.status())) {
-      nextStatus = ExternalQueueModels.STATUS_FAILED;
-      blockCode = safe(auto.reasonCode()).isEmpty() ? "RUN_PAUSED" : auto.reasonCode();
-      blockReason =
-          "关联工单已暂停"
-              + (safe(auto.detail()).isEmpty() ? "" : "：" + auto.detail());
-      needsUser = true;
-      hint = "关联工单已暂停，请打开原工单核查后按需使用原单恢复命令";
+      if (ExternalBudgetEvaluator.REASON_BUDGET_PAUSED.equals(auto.reasonCode())) {
+        nextStatus = ExternalQueueModels.STATUS_BUDGET_PAUSED;
+        blockCode = ExternalBudgetEvaluator.REASON_BUDGET_PAUSED;
+        blockReason =
+            safe(auto.detail()).isEmpty()
+                ? "本单软预算余额不足，已暂停下一次调用（不占用队列执行槽）"
+                : auto.detail();
+        needsUser = true;
+        hint = "本单预算不足已暂停下一次调用，请打开原工单查看差额并明确调整本单预算后确认恢复";
+      } else {
+        nextStatus = ExternalQueueModels.STATUS_FAILED;
+        blockCode = safe(auto.reasonCode()).isEmpty() ? "RUN_PAUSED" : auto.reasonCode();
+        blockReason =
+            "关联工单已暂停"
+                + (safe(auto.detail()).isEmpty() ? "" : "：" + auto.detail());
+        needsUser = true;
+        hint = "关联工单已暂停，请打开原工单核查后按需使用原单恢复命令";
+      }
     } else if ("aborted".equals(runState) || "canceled".equals(runState) || "cancelled".equals(runState)) {
       nextStatus = ExternalQueueModels.STATUS_ABORTED;
       blockCode = "RUN_ABORTED";
@@ -991,6 +1003,7 @@ public class ExternalQueueService {
       if (ExternalQueueModels.STATUS_DRAFT.equals(ds)
           || ExternalQueueModels.STATUS_QUEUED.equals(ds)
           || ExternalQueueModels.STATUS_BLOCKED.equals(ds)
+          || ExternalQueueModels.STATUS_BUDGET_PAUSED.equals(ds)
           || ExternalQueueModels.STATUS_CLAIMING.equals(ds)
           || ExternalQueueModels.STATUS_RUNNING.equals(ds)
           || ExternalQueueModels.STATUS_NEEDS_RECONCILE.equals(ds)) {
@@ -1102,6 +1115,24 @@ public class ExternalQueueService {
               + "），但当前底层不支持单任务运行中 Token 硬截断，仅支持项目级累计已观测 Token 阈值（sayhi.hub.queue.max-project-tokens）与运行次数上限（maxRuns）；为避免静默突破已阻止执行",
           true,
           "请改用运行次数上限（maxRuns）或项目级 Token 阈值，或撤回并移除单任务 Token 上限");
+    }
+    if (b != null && b.softLimitTokens() != null) {
+      long soft = b.softLimitTokens();
+      long reserve = b.reviewReserveTokens() == null ? 0L : b.reviewReserveTokens();
+      if (soft <= 0L || soft > ExternalBudgetStore.MAX_BUDGET_TOKENS || reserve < 0L || reserve > soft) {
+        return EligibilityCheck.blocked(
+            "BUDGET_INVALID",
+            "任务声明的单单软上限或复核预留无效（软上限=" + soft + "，复核预留=" + reserve + "），已阻止领取",
+            true,
+            "请撤回并修正 --soft-budget-tokens / --review-reserve-tokens");
+      }
+      if (soft - reserve <= 0L) {
+        return EligibilityCheck.blocked(
+            "BUDGET_INSUFFICIENT",
+            "任务声明的软上限（" + soft + "）扣除复核预留（" + reserve + "）后非复核可用量为 0，已暂停领取以保护复核预留",
+            true,
+            "请撤回并调高软上限或降低复核预留后重新入队");
+      }
     }
     if (maxProjectTokens > 0L) {
       long projectUsed =
@@ -1664,6 +1695,16 @@ public class ExternalQueueService {
       store.writeJsonAtomic(manifestFile, manifest);
     }
 
+    // 1.5) 若队列任务显式声明了本单软上限与复核预留，仅为本次领取的新工单写入独立单单预算（绝不跨单继承）
+    if (task.budget() != null && task.budget().softLimitTokens() != null) {
+      long soft = task.budget().softLimitTokens();
+      long reserve =
+          task.budget().reviewReserveTokens() == null ? 0L : task.budget().reviewReserveTokens();
+      boolean includeSched = Boolean.TRUE.equals(task.budget().includeScheduling());
+      hubService.initQueueRunSoftBudgetIfAbsent(
+          projectId, runId, soft, reserve, includeSched, task.taskId());
+    }
+
     // 2) 写入标准 autonomy/requests/<projectId>/<runId>.json，交由既有 ExternalAutonomyService 接力
     Path reqDir = ensureSubDir(root, "autonomy", "requests", projectId);
     Path reqFile = reqDir.resolve(runId + ".json");
@@ -2082,7 +2123,7 @@ public class ExternalQueueService {
       case ExternalQueueModels.STATUS_NEEDS_RECONCILE -> 1;
       case ExternalQueueModels.STATUS_RUNNING, ExternalQueueModels.STATUS_CLAIMING -> 2;
       case ExternalQueueModels.STATUS_QUEUED -> 3;
-      case ExternalQueueModels.STATUS_BLOCKED -> 4;
+      case ExternalQueueModels.STATUS_BLOCKED, ExternalQueueModels.STATUS_BUDGET_PAUSED -> 4;
       case ExternalQueueModels.STATUS_DRAFT -> 5;
       case ExternalQueueModels.STATUS_APPROVED -> 6;
       case ExternalQueueModels.STATUS_FAILED, ExternalQueueModels.STATUS_ABORTED, ExternalQueueModels.STATUS_REJECTED -> 7;
@@ -2110,6 +2151,7 @@ public class ExternalQueueService {
       case ExternalQueueModels.STATUS_APPROVED -> "已同意（待合入）";
       case ExternalQueueModels.STATUS_COMPLETED -> "已完成";
       case ExternalQueueModels.STATUS_FAILED -> "执行异常";
+      case ExternalQueueModels.STATUS_BUDGET_PAUSED -> "预算暂停";
       case ExternalQueueModels.STATUS_ABORTED -> "已中止";
       case ExternalQueueModels.STATUS_REJECTED -> "已驳回";
       case ExternalQueueModels.STATUS_NEEDS_RECONCILE -> "待人工核对";
@@ -2122,7 +2164,9 @@ public class ExternalQueueService {
     return switch (safe(status)) {
       case ExternalQueueModels.STATUS_AWAITING_APPROVAL -> "approval";
       case ExternalQueueModels.STATUS_RUNNING, ExternalQueueModels.STATUS_CLAIMING -> "run";
-      case ExternalQueueModels.STATUS_BLOCKED, ExternalQueueModels.STATUS_NEEDS_RECONCILE -> "quota";
+      case ExternalQueueModels.STATUS_BLOCKED,
+          ExternalQueueModels.STATUS_BUDGET_PAUSED,
+          ExternalQueueModels.STATUS_NEEDS_RECONCILE -> "quota";
       case ExternalQueueModels.STATUS_FAILED, ExternalQueueModels.STATUS_ABORTED, ExternalQueueModels.STATUS_REJECTED -> "fail";
       case ExternalQueueModels.STATUS_COMPLETED, ExternalQueueModels.STATUS_APPROVED -> "done";
       default -> "muted";
@@ -2145,7 +2189,15 @@ public class ExternalQueueService {
     if (b == null) return "未设上限（以实际回执为准）";
     List<String> parts = new ArrayList<>();
     if (b.maxTokens() != null) {
-      parts.add("单任务 Token 上限 " + b.maxTokens() + "（底层未硬支持，将阻止执行）");
+      parts.add("单任务 Token 硬上限 " + b.maxTokens() + "（底层未硬支持，将阻止执行）");
+    }
+    if (b.softLimitTokens() != null) {
+      parts.add(
+          "单单软上限 "
+              + b.softLimitTokens()
+              + (b.reviewReserveTokens() != null && b.reviewReserveTokens() > 0
+                  ? "（预留复核 " + b.reviewReserveTokens() + "）"
+                  : ""));
     }
     if (b.maxRuns() != null) {
       parts.add("最多 " + b.maxRuns() + " 次");

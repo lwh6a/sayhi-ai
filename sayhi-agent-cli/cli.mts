@@ -62,6 +62,8 @@ import { CLIENT_NAMES, REVIEW_SETTINGS, runClient, type ClientName, type Launch,
 import {
   autonomyPrompt,
   collectWorktreePatch,
+  evaluateRunBudgetOffline,
+  formatBudgetSnapshotLines,
   loadAutonomyRequest,
   loadAutonomyState,
   loadAutonomyStateDetail,
@@ -69,6 +71,7 @@ import {
   prepareWorktree,
   probeAgyNativeSessionReadOnly,
   submitAutonomy,
+  updateRunBudget,
   verifyWorktreeStatic,
 } from './autonomy.mts';
 import { isStrictLowerUuid, verifyAgyNativeDesignReadDenial } from './agy-design-denial-evidence.mts';
@@ -101,6 +104,9 @@ const HELP = `sayhi-agent —— 外部执行时间线 CLI（与内部角色群�
   autonomy probe  --project P --run R [--stage S] [--json]   # 只读回查原会话与中断证据（不调用模型）
   autonomy reconcile --project P --run R --stage S [--expected-attempt A] [--json]  # 补读已有终态并收口（不调用模型）
   autonomy retry  --project P --run R --confirm-retry [--stage S] [--expected-attempt-no N]
+  autonomy budget --project P --run R [--stage S] [--json]   # 离线按 SH-01 回执核算单单软预算与预留后可用量
+  autonomy budget-set --project P --run R --soft-limit N [--review-reserve M] \\
+                      [--include-scheduling] [--include-linked-revisions] --expected-version V --reason 变更依据 [--json]
   autonomy inspect-design --project P --run R [--json]
   run status --project P --run R [--json]
   run events --project P --run R [--jsonl]
@@ -108,7 +114,9 @@ const HELP = `sayhi-agent —— 外部执行时间线 CLI（与内部角色群�
 顺序队列（默认关闭，不自动启动草稿，不影响单工单 autonomy submit）
   queue draft    --project P [--id 任务ID] --title 标题 (--goal 目标|--goal-file -) [--scope 范围] \\
                  [--depends-on ID[:MERGED|COMPLETED],...] [--priority high|normal|low] [--deliverables 交付物] \\
-                 [--budget-tokens N] [--budget-runs N] [--budget-cost 金额] [--base-branch B] [--base-commit SHA] [--repo R] [--update]
+                 [--budget-tokens N] [--budget-runs N] [--budget-cost 金额] \\
+                 [--soft-budget-tokens N] [--review-reserve-tokens M] [--budget-include-scheduling] \\
+                 [--base-branch B] [--base-commit SHA] [--repo R] [--update]
   queue submit   --project P --id 任务ID [--key 幂等键]     # 显式幂等入队（同键不同内容拒绝覆盖）
   queue list     --project P [--json]                       # 只读查看队列与控制状态
   queue show     --project P --id 任务ID [--json]           # 只读查看单条队列任务
@@ -983,6 +991,14 @@ async function cmdRunStart(args: Args): Promise<void> {
     if (!args.flags.has('confirm-retry') && hasImportedClientTerminal(projectId, runId, stage, manifest)) {
       fail(`阶段 ${stage} 已有外部导入的终态记录；确认重发请显式加 --confirm-retry`);
     }
+    // SH-05：发起新模型调用前按 SH-01 口径核验单单软预算与复核预留；余额不足仅暂停本次调用，不修改原任务状态。
+    const preBudget = evaluateRunBudgetOffline(projectId, runId, manifest, stage);
+    if (preBudget.configured && !preBudget.stageAllowed) {
+      out(preBudget.pauseSummary);
+      out(`待完成步骤：${preBudget.pendingSteps.join(' -> ')}`);
+      out(`下一步：${preBudget.nextStep}`);
+      fail(preBudget.pauseSummary, 1);
+    }
     const requestedModel = opt(args, 'model');
     if (autonomous && !requestedModel) fail('自主调度必须显式使用本机配置模型');
     let prompt = autonomous
@@ -1325,6 +1341,66 @@ async function cmdAutonomy(args: Args): Promise<void> {
     await cmdAutonomyInspectDesign(args, project, checkedManifest);
     return;
   }
+  if (sub === 'budget') {
+    const runId = need(args, 'run');
+    if (!UUID_RE.test(runId)) fail('--run 必须是 UUID');
+    const checkedManifest = requireRun(projectId, runId);
+    const stageArg = opt(args, 'stage') ?? '';
+    if (stageArg && !STAGE_NAMES.includes(stageArg)) fail(`--stage 必须是 ${STAGE_NAMES.join(' / ')}`);
+    const snap = evaluateRunBudgetOffline(projectId, runId, checkedManifest, stageArg);
+    if (args.flags.has('json')) {
+      reply(JSON.stringify(snap, null, 2));
+      return;
+    }
+    for (const line of formatBudgetSnapshotLines(snap)) reply(line);
+    return;
+  }
+  if (sub === 'budget-set') {
+    if (isReadOnlyProjectRecord(project)) fail('当前为只读历史项目，不开放预算写入');
+    const runId = need(args, 'run');
+    if (!UUID_RE.test(runId)) fail('--run 必须是 UUID');
+    const checkedManifest = requireRun(projectId, runId);
+    if (checkedManifest.state === 'approved' || checkedManifest.state === 'rejected' || patchAlreadyDecided(projectId, runId, checkedManifest)) {
+      fail('已审批或已决定工单不开放预算写入');
+    }
+    const softRaw = need(args, 'soft-limit');
+    const softLimitTokens = Number(softRaw.trim());
+    if (!Number.isSafeInteger(softLimitTokens) || softLimitTokens <= 0) fail('--soft-limit 必须是正整数');
+    const reserveRaw = opt(args, 'review-reserve');
+    const reviewReserveTokens = reserveRaw === undefined ? 0 : Number(reserveRaw.trim());
+    if (!Number.isSafeInteger(reviewReserveTokens) || reviewReserveTokens < 0) fail('--review-reserve 必须是非负整数');
+    const verRaw = need(args, 'expected-version');
+    const expectedVersion = Number(verRaw.trim());
+    if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0) fail('--expected-version 必须是非负整数');
+    const reason = need(args, 'reason');
+    const includeScheduling = args.flags.has('include-scheduling')
+      ? true
+      : args.opts.has('include-scheduling')
+        ? opt(args, 'include-scheduling') === 'true'
+        : undefined;
+    const includeLinkedRevisions = args.flags.has('include-linked-revisions')
+      ? true
+      : args.opts.has('include-linked-revisions')
+        ? opt(args, 'include-linked-revisions') === 'true'
+        : undefined;
+    await updateRunBudget(projectId, runId, {
+      softLimitTokens,
+      reviewReserveTokens,
+      includeScheduling,
+      includeLinkedRevisions,
+      expectedVersion,
+      reason,
+      source: 'cli',
+    });
+    const refreshed = evaluateRunBudgetOffline(projectId, runId, checkedManifest);
+    if (args.flags.has('json')) {
+      reply(JSON.stringify(refreshed, null, 2));
+      return;
+    }
+    out(`已更新本单软预算（仅对 ${runId} 生效，不继承到其他任务）：`);
+    for (const line of formatBudgetSnapshotLines(refreshed)) reply(line);
+    return;
+  }
   if (sub === 'probe') {
     const runId = need(args, 'run');
     if (!UUID_RE.test(runId)) fail('--run 必须是 UUID');
@@ -1409,6 +1485,10 @@ async function cmdAutonomy(args: Args): Promise<void> {
     }
     if (expectedAttemptNo !== undefined && expectedAttemptNo !== checkedManifest.attemptSeq) {
       fail(`当前尝试编号已变更为 ${checkedManifest.attemptSeq}（与期望 ${expectedAttemptNo} 不符），请先刷新核查`);
+    }
+    const retryBudget = evaluateRunBudgetOffline(projectId, runId, checkedManifest, targetStage);
+    if (retryBudget.configured && !retryBudget.stageAllowed) {
+      fail(`${retryBudget.pauseSummary}。${retryBudget.nextStep}`);
     }
     cmdRunResume(args);
     submitAutonomy(projectId, runId, true, hubState.pauseId, hubState.pausedAt, {
@@ -2595,12 +2675,21 @@ function cmdRunStatus(args: Args): void {
   const runId = need(args, 'run');
   const manifest = requireRun(projectId, runId);
   const decisions = listDecisions(projectId, runId);
+  const budget = evaluateRunBudgetOffline(projectId, runId, manifest);
   if (args.flags.has('json')) {
-    reply(JSON.stringify({ manifest, decisions }, null, 2));
+    reply(JSON.stringify({ manifest, decisions, ...(budget.configured ? { budget } : {}) }, null, 2));
     return;
   }
   out(`run ${runId}  状态=${manifest.state}  当前阶段=${manifest.currentStage}`);
   out(`标题：${manifest.title}`);
+  if (budget.configured) {
+    out(
+      `预算：软上限=${budget.softLimitTokens}  复核预留=${budget.reviewReserveTokens}  已用=${budget.countedUsageTokens}  ` +
+        `预留后可用=${budget.remainingAfterReserveTokens}` +
+        `${budget.overrunTokens > 0 ? `  超出=${budget.overrunTokens}` : ''}` +
+        `${budget.unconfirmedCount > 0 ? `  未确认=${budget.unconfirmedCount}条(非0)` : ''}`,
+    );
+  }
   for (const name of STAGE_NAMES) {
     const st = manifest.stages[name];
     if (!st) continue;
@@ -3670,6 +3759,7 @@ async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
   let finalResult: ParsedReviewResult | undefined;
   let failure = '';
   let splitChangesRequested = false;
+  let budgetPaused = false;
 
   for (const part of c.plan.parts) {
     const isFinal = part.index === part.count;
@@ -3689,6 +3779,13 @@ async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
         out(`复用同补丁已核实分片 ${part.index}/${part.count}，不会自动重发`);
         continue;
       }
+    }
+    // SH-05：每个实际外发的分片独立复核调用前都重算 SH-01 预算快照，防止前片耗尽后继续发包。
+    const partBudget = evaluateRunBudgetOffline(c.projectId, c.runId, c.manifest, 'review');
+    if (partBudget.configured && !partBudget.reviewDispatchAllowed) {
+      budgetPaused = true;
+      failure = `分片 ${part.index}/${part.count} 下发前预算拦截：${partBudget.pauseSummary}`;
+      break;
     }
     const history = isFinal ? buildSplitHistory(passed) : '';
     if (utf8Bytes(history) > REVIEW_HISTORY_RESERVE) {
@@ -3781,13 +3878,13 @@ async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
   st.exitCode = lastOutcome?.exitCode ?? null;
   st.terminal = lastOutcome?.terminal ?? '';
   st.reason = completed ? (lastOutcome?.reason ?? '') : failure || lastOutcome?.reason || '分片复核未完成';
-  st.reasonCode = changesRequested ? 'CHANGES_REQUESTED' : quota5h ? 'QUOTA_5H' : '';
+  st.reasonCode = changesRequested ? 'CHANGES_REQUESTED' : budgetPaused ? 'BUDGET_PAUSED' : quota5h ? 'QUOTA_5H' : '';
   if (changesRequested) st.patchSha256 = c.plan.patchSha;
   else delete st.patchSha256;
   st.tokens = lastOutcome?.tokens ?? unknownTokens('本次没有新的客户端终态');
   c.manifest.activeAttemptId = '';
   c.manifest.pid = 0;
-  c.manifest.state = interrupted ? 'interrupted' : 'failed';
+  c.manifest.state = budgetPaused ? 'paused' : interrupted ? 'interrupted' : 'failed';
 
   if (finalOutcome) {
     appendEvent(

@@ -25,6 +25,11 @@
     recoveryFrozen: null,
     recoveryBusy: false,
     recoveryFeedback: null,
+    budgetFormOpen: false,
+    budgetDraft: null,
+    budgetBusy: false,
+    budgetFeedback: null,
+    budgetHistoryOpen: false,
     sortOrder: 'asc',
     pendingHash: '',
     typeFilter: 'all',
@@ -398,6 +403,180 @@
   function isQuota5h(code) {
     var up = String(code || '').toUpperCase();
     return up === 'QUOTA_5H' || up === 'QUOTA_EXHAUSTED';
+  }
+
+  function isBudgetPausedCode(code) {
+    return String(code || '').toUpperCase() === 'BUDGET_PAUSED';
+  }
+
+  var BASE_INBOX_TITLE = '统一收件箱 · 外部执行';
+
+  function isInboxItemPendingApproval(item) {
+    if (!item || item.archived) return false;
+    if (!item.canApprove) return false;
+    var autoSt = String(item.autonomyStatus || '').toLowerCase();
+    if (autoSt === 'paused' || autoSt === 'running' || autoSt === 'launching' || autoSt === 'queued') return false;
+    if (item.approvalState === 'approved' || item.approvalState === 'rejected' || item.approvalState === 'changes_requested') return false;
+    return true;
+  }
+
+  function updateInboxTabTitle(data) {
+    if (state.viewMode !== 'inbox') return;
+    var items = (data && Array.isArray(data.items)) ? data.items : [];
+    var pendingCount = 0;
+    for (var i = 0; i < items.length; i += 1) {
+      if (isInboxItemPendingApproval(items[i])) pendingCount += 1;
+    }
+    document.title = pendingCount > 0
+      ? ('(' + num(pendingCount) + ' 待审批) ' + BASE_INBOX_TITLE)
+      : BASE_INBOX_TITLE;
+  }
+
+  function isDetailBudgetPaused(d) {
+    if (!d) return false;
+    if (d.budget && d.budget.pauseInfo && d.budget.pauseInfo.paused === true) return true;
+    var auto = d.autonomy && d.autonomy.present ? d.autonomy : null;
+    if (auto && String(auto.status || '').toLowerCase() === 'paused' && isBudgetPausedCode(auto.reasonCode)) {
+      return true;
+    }
+    return false;
+  }
+
+  function isDetailArchived(d) {
+    var entries = d && d.usage && d.usage.ledger && d.usage.ledger.entries;
+    if (!Array.isArray(entries)) return false;
+    for (var i = 0; i < entries.length; i += 1) {
+      if (entries[i] && entries[i].archived === true) return true;
+    }
+    return false;
+  }
+
+  /**
+   * 8206 详情页唯一状态派生纯函数（预算暂停 / 执行中 / 待本人审批 / 其他）。
+   * 严格防误标：只有当前版本有效、本人未决定、非只读/非归档、非退回/失败/暂停/执行中时才标记待本人审批与蓝点。
+   */
+  function deriveTicketStatusBadge(d, aggregate, evList, sitOpt) {
+    if (!d || !d.run) {
+      return { kind: 'other', label: '', tabPrefix: '', blueDot: false, showApprovalJump: false };
+    }
+    var sit = sitOpt || computeSituation(d, aggregate, evList || []);
+    var auto = d.autonomy && d.autonomy.present ? d.autonomy : null;
+    var autoLow = auto ? String(auto.status || '').toLowerCase() : '';
+    var decided = sit.decided || currentDecision(d);
+    var runLow = String((d.run && d.run.state) || '').toLowerCase();
+
+    if (!decided && isDetailBudgetPaused(d)) {
+      return {
+        kind: 'budget_paused',
+        label: '预算暂停',
+        tabPrefix: '[预算暂停] ',
+        blueDot: false,
+        showApprovalJump: false
+      };
+    }
+
+    var isRunning = !decided && sit.tone === 'run';
+    if (isRunning) {
+      return {
+        kind: 'running',
+        label: '执行中',
+        tabPrefix: '[执行中] ',
+        blueDot: false,
+        showApprovalJump: false
+      };
+    }
+
+    var gate = d.gate || null;
+    var rev = d.review || null;
+    var currentVersionValid = !!(
+      gate &&
+      gate.ready === true &&
+      gate.blocked !== true &&
+      (!gate.problems || gate.problems.length === 0) &&
+      gate.patchSha256 &&
+      gate.reviewSha256 &&
+      rev &&
+      rev.present === true &&
+      String(rev.verdict || '').toUpperCase() === 'PASS' &&
+      Number(rev.blocking || 0) === 0 &&
+      rev.patchSha256 === gate.patchSha256 &&
+      rev.sha256 === gate.reviewSha256
+    );
+    var isReadOnlyOrNonActionable =
+      d.readOnlyProject === true ||
+      isDetailArchived(d) ||
+      runLow === 'approved' ||
+      runLow === 'rejected' ||
+      runLow === 'changes-requested' ||
+      runLow === 'changes_requested' ||
+      isFailState(runLow) ||
+      autoLow === 'paused' ||
+      autoLow === 'running' ||
+      autoLow === 'launching' ||
+      autoLow === 'queued';
+
+    if (currentVersionValid && !decided && !isReadOnlyOrNonActionable) {
+      return {
+        kind: 'pending_approval',
+        label: '待本人审批',
+        tabPrefix: '[待审批] ',
+        blueDot: true,
+        showApprovalJump: true
+      };
+    }
+
+    return {
+      kind: 'other',
+      label: sit.stateLabel || '',
+      tabPrefix: '',
+      blueDot: false,
+      showApprovalJump: false
+    };
+  }
+
+  function syncApprovalNavReminder(badge) {
+    var nav = qs('detailNav');
+    if (!nav) return;
+    var link = nav.querySelector('a[href="#approval"]');
+    if (!link) return;
+    var showBlue = !!(badge && badge.blueDot === true && state.viewMode === 'detail');
+    clear(link);
+    if (showBlue) {
+      var dot = el('span', 'approval-blue-dot');
+      dot.setAttribute('aria-hidden', 'true');
+      link.appendChild(dot);
+      link.appendChild(document.createTextNode('待本人审批'));
+      link.classList.add('is-approval-pending');
+    } else {
+      link.textContent = '人工审批';
+      link.classList.remove('is-approval-pending');
+    }
+  }
+
+  function updateDetailTabTitle(d, badge) {
+    if (state.viewMode !== 'detail' || !d || !d.run) return;
+    var baseTitle = (d.run.title || ('工单 ' + short(d.run.runId))) + ' · 外部执行';
+    var prefix = badge && badge.tabPrefix ? badge.tabPrefix : '';
+    document.title = prefix + baseTitle;
+    syncApprovalNavReminder(badge);
+  }
+
+  function focusApprovalSection(smooth) {
+    if (!revealSection('#approval', smooth)) return false;
+    requestAnimationFrame(function () {
+      var card = qs('approval');
+      if (!card) return;
+      var btn = card.querySelector('.actions button.btn-primary, .actions button');
+      if (btn && !btn.disabled) {
+        try { btn.focus({ preventScroll: true }); } catch (e) { try { btn.focus(); } catch (e2) { /* 忽略 */ } }
+        return;
+      }
+      var sum = card.querySelector('summary');
+      if (sum) {
+        try { sum.focus({ preventScroll: true }); } catch (e) { /* 忽略 */ }
+      }
+    });
+    return true;
   }
 
   function isDesignReadDenied(code) {
@@ -1618,7 +1797,8 @@
     state.inboxQuery = query || '';
     if (viewMode === 'flat' || viewMode === 'grouped') state.inboxViewMode = viewMode;
     if (archiveScope === 'archived' || archiveScope === 'active') state.inboxArchiveScope = archiveScope;
-    document.title = '统一收件箱 · 外部执行';
+    syncApprovalNavReminder(null);
+    document.title = BASE_INBOX_TITLE;
     var ctrl = ensureInboxController();
     if (ctrl) {
       ctrl.setState({
@@ -1706,6 +1886,7 @@
         });
       }
       var c = (data && data.counts) || {};
+      updateInboxTabTitle(data);
       var pendingNote = c.pendingApproval > 0 ? (' · 待我审批 ' + num(c.pendingApproval)) : '';
       var archivedNote = c.archivedCount > 0 ? (' · 已归档 ' + num(c.archivedCount)) : '';
       setStatus('统一收件箱' + pendingNote + archivedNote + ' · 更新于 ' + clock(), false);
@@ -1754,6 +1935,7 @@
     state.queued = false;
     state.pendingHash = '';
     closeConfirm();
+    syncApprovalNavReminder(null);
     if (window.SayHiExternalAtlas) window.SayHiExternalAtlas.destroy();
     setViewMode('error');
     document.title = (info.title || '目标不可用') + ' · 外部执行';
@@ -2045,7 +2227,13 @@
     state.recoveryFrozen = null;
     state.recoveryBusy = false;
     state.recoveryFeedback = null;
+    state.budgetFormOpen = false;
+    state.budgetDraft = null;
+    state.budgetBusy = false;
+    state.budgetFeedback = null;
+    state.budgetHistoryOpen = false;
     state.queued = false;
+    syncApprovalNavReminder(null);
     state.usageScope = 'task';
     state.usageTraceOpen = false;
     state.usageFilterRun = 'all';
@@ -2134,14 +2322,14 @@
       }
       state.detail = d;
       if (d.cursor) state.cursor = d.cursor;
-      document.title = (d.run.title || ('工单 ' + short(d.run.runId))) + ' · 外部执行';
       render(d, aggregate);
       checkFrozen(d);
       checkRecoveryFrozen(d);
       if (state.pendingHash) {
         var h = state.pendingHash;
         state.pendingHash = '';
-        revealSection(h, false);
+        if (h === '#approval') focusApprovalSection(false);
+        else revealSection(h, false);
       }
       setStatus('已连接 · 更新于 ' + clock(), false);
     } catch (e) {
@@ -2199,12 +2387,36 @@
   function renderIfChanged(key, sig, node, build) {
     if (state.sigs[key] === sig) return;
     state.sigs[key] = sig;
+    var focusInfo = null;
+    var active = document.activeElement;
+    if (active && node && node.contains(active) && active.getAttribute) {
+      var bField = active.getAttribute('data-budget-field');
+      if (bField) {
+        focusInfo = { field: bField, start: null, end: null, dir: null };
+        try {
+          if (typeof active.selectionStart === 'number') {
+            focusInfo.start = active.selectionStart;
+            focusInfo.end = active.selectionEnd;
+            focusInfo.dir = active.selectionDirection || 'none';
+          }
+        } catch (_e) {}
+      }
+    }
     var top = node.scrollTop;
     var left = node.scrollLeft;
     clear(node);
     build(node);
     node.scrollTop = top;
     node.scrollLeft = left;
+    if (focusInfo && node) {
+      var target = node.querySelector('[data-budget-field="' + focusInfo.field + '"]');
+      if (target && !target.disabled && typeof target.focus === 'function') {
+        try { target.focus({ preventScroll: true }); } catch (_e1) { target.focus(); }
+        if (focusInfo.start !== null && typeof target.setSelectionRange === 'function') {
+          try { target.setSelectionRange(focusInfo.start, focusInfo.end, focusInfo.dir || 'none'); } catch (_e2) {}
+        }
+      }
+    }
   }
 
   function syncRunOption(d, aggregate, evList) {
@@ -2315,6 +2527,9 @@
     }
     state.aggregate = aggregate;
     var evList = aggregateEventList(d, aggregate);
+    var sit = computeSituation(d, aggregate, evList);
+    var statusBadge = deriveTicketStatusBadge(d, aggregate, evList, sit);
+    updateDetailTabTitle(d, statusBadge);
     syncRunOption(d, aggregate, evList);
     renderSummary(d, aggregate, evList);
     renderFlow(d, aggregate, evList);
@@ -2666,6 +2881,9 @@
     if (code === 'AUTH_ERROR') {
       return '客户端登录或鉴权异常，已暂停；请重新登录后再确认重试';
     }
+    if (isBudgetPausedCode(code)) {
+      return raw || '本单预算余额不足，已暂停下一次模型调用';
+    }
     if (code === 'NOT_SENT_CONFIRMED') {
       return '已确认请求在发包前被阻断（未发起模型调用），排查后可确认重试';
     }
@@ -2694,7 +2912,8 @@
     var run = d.run || {};
     var auto = d.autonomy && d.autonomy.present ? d.autonomy : null;
     var decided = currentDecision(d);
-    var gateReady = !!(d.gate && d.gate.ready && !decided);
+    var budgetPaused = !decided && isDetailBudgetPaused(d);
+    var gateReady = !!(d.gate && d.gate.ready && !decided && !budgetPaused && d.readOnlyProject !== true && !isDetailArchived(d));
     var runState = decided ? (decided.decision === 'approve' ? 'approved' : 'rejected') : (run.state || '');
     var runLow = String(runState || '').toLowerCase();
     var autoLow = auto ? String(auto.status || '').toLowerCase() : '';
@@ -2734,6 +2953,9 @@
     var tone = 'handoff';
     if (decided) {
       tone = decided.decision === 'approve' ? 'done' : 'fail';
+    } else if (budgetPaused) {
+      tone = 'quota';
+      stateLabel = '预算暂停';
     } else if (gateReady) {
       tone = 'approval';
       stateLabel = '待本人审批';
@@ -2776,6 +2998,9 @@
     var statusDesc = '';
     if (decided) {
       statusDesc = decided.decision === 'approve' ? '已同意当前补丁，记录已保存' : '已驳回当前补丁，需修改后重审';
+    } else if (budgetPaused) {
+      statusLead = '';
+      statusDesc = '本单余额不足，已暂停下一次模型调用（差额与待完成步骤见下方预算卡片）';
     } else if (gateReady) {
       statusDesc = '补丁与独立复核已就绪，请核对后决定';
     } else if (activeStage) {
@@ -3634,6 +3859,11 @@
   function renderRecoveryCard(d) {
     var r = d && d.recovery;
     if (!r || r.visible !== true || r.completed === true) return null;
+    // 预算暂停且尚未放行重试时，由预算卡片展示唯一一条清晰暂停提示，避免重复堆叠两条提示。
+    var allowedPre = Array.isArray(r.allowedActions) ? r.allowedActions : [];
+    if (isDetailBudgetPaused(d) && allowedPre.indexOf('RETRY_STAGE') < 0 && allowedPre.indexOf('PROBE') < 0 && allowedPre.indexOf('RECONCILE') < 0) {
+      return null;
+    }
 
     var card = el('section', 'recovery-card tone-' + recoveryCategoryTone(r.recoveryCategory));
     card.id = 'recoveryPanel';
@@ -3752,15 +3982,494 @@
     return card;
   }
 
+  function budgetStatusTone(status) {
+    if (status === 'OK') return 'done';
+    if (status === 'RESERVE_ONLY' || status === 'PAUSED' || status === 'LIMIT_REACHED') return 'quota';
+    if (status === 'EXCEEDED') return 'fail';
+    return 'handoff';
+  }
+
+  function budgetScopeLabel(b) {
+    if (!b) return '仅当前单';
+    if (b.inheritedFromParent) {
+      return '跟随主单关联修订（主单 ' + short(b.scopeRunId) + '）';
+    }
+    return b.scope === 'RUN_WITH_LINKED_REVISIONS'
+      ? '当前需求（含直接关联修订子单）'
+      : '仅当前单';
+  }
+
+  function budgetSig(b) {
+    if (!b) return null;
+    var out = {};
+    for (var k in b) {
+      if (Object.prototype.hasOwnProperty.call(b, k) && k !== 'measuredAt') out[k] = b[k];
+    }
+    return out;
+  }
+
+  function budgetOwnVersion(b) {
+    return (b && !b.inheritedFromParent && typeof b.version === 'number') ? b.version : 0;
+  }
+
+  function clearBudgetDraft() {
+    state.budgetFormOpen = false;
+    state.budgetDraft = null;
+  }
+
+  function initBudgetDraft(b) {
+    var inherited = !!(b && b.inheritedFromParent);
+    var configured = !!(b && b.configured);
+    state.budgetDraft = {
+      runKey: state.runKey,
+      expectedVersion: budgetOwnVersion(b),
+      soft: (configured && b.softLimitTokens !== null && b.softLimitTokens !== undefined)
+        ? String(b.softLimitTokens) : '',
+      reserve: (configured && b.reviewReserveTokens !== null && b.reviewReserveTokens !== undefined)
+        ? String(b.reviewReserveTokens) : '0',
+      includeScheduling: !!(b && b.accountingBasis && b.accountingBasis.includesScheduling),
+      includeLinkedRevisions: !!(b && !inherited && b.accountingBasis && b.accountingBasis.includesLinkedRevisions),
+      reason: ''
+    };
+    return state.budgetDraft;
+  }
+
+  function getBudgetDraft(b) {
+    if (!state.budgetDraft || state.budgetDraft.runKey !== state.runKey) return initBudgetDraft(b);
+    return state.budgetDraft;
+  }
+
+  function closeBudgetForm() {
+    clearBudgetDraft();
+    state.sigs.summary = '';
+    if (state.detail) renderSummary(state.detail, state.aggregate, aggregateEventList(state.detail, state.aggregate));
+  }
+
+  function toggleBudgetForm(b) {
+    if (state.budgetFormOpen) { closeBudgetForm(); return; }
+    state.budgetFormOpen = true;
+    initBudgetDraft(b);
+    state.sigs.summary = '';
+    if (state.detail) renderSummary(state.detail, state.aggregate, aggregateEventList(state.detail, state.aggregate));
+  }
+
+  function jumpToBudgetParentRun(parentRunId) {
+    if (!parentRunId) return;
+    var sel = qs('run');
+    if (sel && sel.options) {
+      for (var i = 0; i < sel.options.length; i += 1) {
+        if (sel.options[i].value === parentRunId) {
+          sel.value = parentRunId;
+          sel.dispatchEvent(new Event('change'));
+          return;
+        }
+      }
+    }
+    if (window.location && window.location.search) {
+      var sp = new URLSearchParams(window.location.search);
+      if (sp.has('run')) { sp.set('run', parentRunId); window.location.search = '?' + sp.toString(); return; }
+      if (sp.has('runId')) { sp.set('runId', parentRunId); window.location.search = '?' + sp.toString(); return; }
+    }
+    setStatus('请在顶部工单选择中切换到主单 ' + short(parentRunId) + ' 调整预算', false);
+  }
+
+  async function submitBudgetUpdate(d, payload) {
+    if (!d || !detailFresh(d) || state.budgetBusy) return;
+    var capturedGen = state.gen;
+    var capturedViewKey = state.activeViewKey;
+    var capturedRunKey = state.runKey;
+    state.budgetBusy = true;
+    state.budgetFeedback = null;
+    state.sigs.summary = '';
+    renderSummary(d, state.aggregate, aggregateEventList(d, state.aggregate));
+    setStatus('正在保存本单软预算设置…', false);
+    try {
+      var endpoint = '/api/external/projects/' + encodeURIComponent(state.projectId) +
+        '/runs/' + encodeURIComponent(state.runId) + '/budget';
+      await api(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (capturedGen !== state.gen || capturedViewKey !== state.activeViewKey) return;
+      clearBudgetDraft();
+      state.budgetFeedback = {
+        runKey: capturedRunKey,
+        isError: false,
+        text: '已保存本单软预算（仅影响当前单，不自动启动调用；如处于暂停态请确认恢复）。'
+      };
+      setStatus(state.budgetFeedback.text, false);
+      await loadDetail(true);
+    } catch (e) {
+      if (capturedGen !== state.gen || capturedViewKey !== state.activeViewKey) return;
+      var msg = (e && e.status === 409)
+        ? ('预算已被更新或冲突（' + (e.detail || e.message) + '），已自动刷新最新额度，请核对后再保存。')
+        : ('保存本单预算失败：' + ((e && (e.detail || e.message)) || '未知错误'));
+      state.budgetFeedback = {
+        runKey: capturedRunKey,
+        isError: true,
+        text: msg
+      };
+      setStatus(msg, true);
+      if (e && (e.status === 409 || e.status === 403)) {
+        await loadDetail(true);
+        if (capturedGen === state.gen && capturedViewKey === state.activeViewKey) {
+          var latestB = state.detail && state.detail.budget;
+          if (e.status === 403 || !latestB || !latestB.writable) clearBudgetDraft();
+          else if (state.budgetDraft && state.budgetDraft.runKey === capturedRunKey) {
+            state.budgetDraft.expectedVersion = budgetOwnVersion(latestB);
+          }
+        }
+      }
+    } finally {
+      if (capturedGen === state.gen && capturedViewKey === state.activeViewKey) {
+        state.budgetBusy = false;
+        if (state.detail) {
+          state.sigs.summary = '';
+          renderSummary(state.detail, state.aggregate, aggregateEventList(state.detail, state.aggregate));
+        }
+      }
+    }
+  }
+
+  function renderBudgetForm(d, b) {
+    var draft = getBudgetDraft(b);
+    var inherited = !!(b && b.inheritedFromParent);
+    var expectedVer = inherited ? 0 : draft.expectedVersion;
+    var curOwnVer = budgetOwnVersion(b);
+    var form = el('form', 'budget-form');
+    form.setAttribute('aria-label', inherited ? '设置本单独立软预算' : '调整本单软预算');
+    var fields = el('div', 'budget-form-grid');
+
+    var softLb = el('label', 'budget-field');
+    softLb.appendChild(el('span', null, '本单软上限（Token，必填）'));
+    var softInput = el('input');
+    softInput.type = 'number';
+    softInput.min = '1';
+    softInput.step = '1';
+    softInput.required = true;
+    softInput.placeholder = '例如 300000';
+    softInput.setAttribute('data-budget-field', 'soft');
+    softInput.value = draft.soft;
+    softInput.addEventListener('input', function () { draft.soft = softInput.value; });
+    softLb.appendChild(softInput);
+    fields.appendChild(softLb);
+
+    var reserveLb = el('label', 'budget-field');
+    reserveLb.appendChild(el('span', null, '独立复核预留（Token，默认 0）'));
+    var reserveInput = el('input');
+    reserveInput.type = 'number';
+    reserveInput.min = '0';
+    reserveInput.step = '1';
+    reserveInput.placeholder = '例如 60000';
+    reserveInput.setAttribute('data-budget-field', 'reserve');
+    reserveInput.value = draft.reserve;
+    reserveInput.addEventListener('input', function () { draft.reserve = reserveInput.value; });
+    reserveLb.appendChild(reserveInput);
+    fields.appendChild(reserveLb);
+
+    form.appendChild(fields);
+
+    var checks = el('div', 'budget-form-checks');
+    var schedLb = el('label', 'budget-check');
+    var schedInput = el('input');
+    schedInput.type = 'checkbox';
+    schedInput.setAttribute('data-budget-field', 'includeScheduling');
+    schedInput.checked = !!draft.includeScheduling;
+    schedInput.addEventListener('change', function () { draft.includeScheduling = schedInput.checked; });
+    schedLb.appendChild(schedInput);
+    schedLb.appendChild(el('span', null, '计入 Codex 调度用量（默认不含，仅计执行用量）'));
+    checks.appendChild(schedLb);
+
+    var linkedLb = el('label', 'budget-check');
+    var linkedInput = el('input');
+    linkedInput.type = 'checkbox';
+    linkedInput.setAttribute('data-budget-field', 'includeLinkedRevisions');
+    linkedInput.checked = !!draft.includeLinkedRevisions;
+    linkedInput.addEventListener('change', function () { draft.includeLinkedRevisions = linkedInput.checked; });
+    linkedLb.appendChild(linkedInput);
+    linkedLb.appendChild(el('span', null, '计入同项目直接关联修订子单（默认仅当前单）'));
+    checks.appendChild(linkedLb);
+    form.appendChild(checks);
+
+    var reasonLb = el('label', 'budget-field');
+    reasonLb.appendChild(el('span', null, '变更依据（必填，留痕仅作用于当前单）'));
+    var reasonInput = el('input');
+    reasonInput.type = 'text';
+    reasonInput.maxLength = 300;
+    reasonInput.required = true;
+    reasonInput.placeholder = '例如：为本单独立复核预留 60,000 Token';
+    reasonInput.setAttribute('data-budget-field', 'reason');
+    reasonInput.value = draft.reason;
+    reasonInput.addEventListener('input', function () { draft.reason = reasonInput.value; });
+    reasonLb.appendChild(reasonInput);
+    form.appendChild(reasonLb);
+
+    var errNode = el('div', 'budget-form-error', '');
+    errNode.setAttribute('role', 'alert');
+    errNode.hidden = true;
+    form.appendChild(errNode);
+
+    var acts = el('div', 'budget-form-actions');
+    var saveBtn = el('button', 'btn-primary is-xs',
+      state.budgetBusy ? '保存中…' : (inherited ? '保存为本单独立预算（目标绝对值）' : '保存本单预算（目标绝对值）'));
+    saveBtn.type = 'submit';
+    saveBtn.disabled = !!state.budgetBusy;
+    var cancelBtn = el('button', 'btn-ghost is-xs', '取消');
+    cancelBtn.type = 'button';
+    cancelBtn.disabled = !!state.budgetBusy;
+    cancelBtn.addEventListener('click', closeBudgetForm);
+    acts.appendChild(saveBtn);
+    acts.appendChild(cancelBtn);
+    var verHint = inherited
+      ? '本单独立初始版本 v0 · 保存后仅作用于当前子单，不改主单'
+      : ('版本 v' + num(expectedVer) + (curOwnVer !== expectedVer ? ('（最新 v' + num(curOwnVer) + '）') : '') + ' · 仅影响当前单，不带到新任务');
+    acts.appendChild(el('span', 'budget-version-hint', verHint));
+    form.appendChild(acts);
+
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      errNode.hidden = true;
+      var softVal = Number(String(softInput.value || '').trim());
+      var resVal = Number(String(reserveInput.value || '0').trim());
+      var reasonVal = String(reasonInput.value || '').trim();
+      if (!isFinite(softVal) || Math.floor(softVal) !== softVal || softVal <= 0) {
+        errNode.textContent = '本单软上限必须为正整数（Token）';
+        errNode.hidden = false;
+        return;
+      }
+      if (!isFinite(resVal) || Math.floor(resVal) !== resVal || resVal < 0 || resVal > softVal) {
+        errNode.textContent = '复核预留必须介于 0 与本单软上限之间';
+        errNode.hidden = false;
+        return;
+      }
+      if (!reasonVal) {
+        errNode.textContent = '请填写本次预算调整的变更依据';
+        errNode.hidden = false;
+        return;
+      }
+      submitBudgetUpdate(d, {
+        softLimitTokens: softVal,
+        reviewReserveTokens: resVal,
+        includeScheduling: schedInput.checked,
+        includeLinkedRevisions: linkedInput.checked,
+        expectedVersion: expectedVer,
+        reason: reasonVal
+      });
+    });
+
+    return form;
+  }
+
+  function renderBudgetPanel(d) {
+    var b = d && d.budget;
+    if (!b) return null;
+    if (!b.writable && state.budgetFormOpen) clearBudgetDraft();
+    var feedback = (state.budgetFeedback && state.budgetFeedback.runKey === state.runKey)
+      ? state.budgetFeedback : null;
+
+    // 按需显示：未设置预算的工单保持单行紧凑，不堆大块文案
+    if (!b.configured) {
+      var compact = el('section', 'budget-compact-strip');
+      compact.id = 'budgetPanel';
+      compact.setAttribute('aria-label', '本单软预算');
+      var row = el('div', 'budget-compact-row');
+      var left = el('div', 'budget-compact-left');
+      left.appendChild(el('span', 'budget-compact-title', '本单预算：未设置'));
+      left.appendChild(el('span', 'budget-compact-note', '沿用原行为，不继承他单额度'));
+      if (b.providerQuota5h && b.providerQuota5h.observed) {
+        left.appendChild(el('span', 'pill tone-quota',
+          '供应商 5h 限额（独立）' + (b.providerQuota5h.resetAt ? (' · 重置 ' + b.providerQuota5h.resetAt) : '')));
+      }
+      row.appendChild(left);
+      if (b.writable) {
+        var openBtn = el('button', 'btn-ghost is-xs', state.budgetFormOpen ? '收起设置' : '设置本单预算');
+        openBtn.type = 'button';
+        openBtn.addEventListener('click', function () { toggleBudgetForm(b); });
+        row.appendChild(openBtn);
+      }
+      compact.appendChild(row);
+      if (feedback) {
+        compact.appendChild(el('div', 'budget-feedback ' + (feedback.isError ? 'is-error' : 'is-ok'), feedback.text));
+      }
+      if (b.writable && state.budgetFormOpen) {
+        compact.appendChild(renderBudgetForm(d, b));
+      }
+      return compact;
+    }
+
+    var panel = el('section', 'budget-panel tone-' + budgetStatusTone(b.status));
+    panel.id = 'budgetPanel';
+    panel.setAttribute('aria-label', '本单软预算与复核预留');
+
+    var head = el('div', 'budget-head');
+    var titleWrap = el('div', 'budget-title-wrap');
+    titleWrap.appendChild(el('strong', 'budget-title', '本单软预算'));
+    titleWrap.appendChild(el('span', 'pill tone-' + budgetStatusTone(b.status), b.statusLabel || b.status));
+    titleWrap.appendChild(el('span', 'chip',
+      b.inheritedFromParent ? budgetScopeLabel(b) : (budgetScopeLabel(b) + ' · v' + num(budgetOwnVersion(b)))));
+    head.appendChild(titleWrap);
+
+    if (b.inheritedFromParent) {
+      var headActs = el('div', 'budget-form-actions');
+      if (b.scopeRunId) {
+        var parentBtn = el('button', 'btn-primary is-xs', '前往主单调整');
+        parentBtn.type = 'button';
+        parentBtn.addEventListener('click', function () { jumpToBudgetParentRun(b.scopeRunId); });
+        headActs.appendChild(parentBtn);
+      }
+      if (b.writable) {
+        var indepBtn = el('button', 'btn-ghost is-xs', state.budgetFormOpen ? '收起独立设置' : '改为本单独立设置');
+        indepBtn.type = 'button';
+        indepBtn.addEventListener('click', function () { toggleBudgetForm(b); });
+        headActs.appendChild(indepBtn);
+      } else if (b.writeBlockedReason) {
+        headActs.appendChild(el('span', 'pill tone-archived', b.writeBlockedReason));
+      }
+      head.appendChild(headActs);
+    } else if (b.writable) {
+      var editBtn = el('button', 'btn-ghost is-xs', state.budgetFormOpen ? '收起调整' : '调整本单预算');
+      editBtn.type = 'button';
+      editBtn.addEventListener('click', function () { toggleBudgetForm(b); });
+      head.appendChild(editBtn);
+    } else if (b.writeBlockedReason) {
+      head.appendChild(el('span', 'pill tone-archived', b.writeBlockedReason));
+    }
+    panel.appendChild(head);
+
+    if (b.inheritedFromParent && b.scopeRunId) {
+      panel.appendChild(el('p', 'budget-basis-note',
+        '当前沿用主单 ' + short(b.scopeRunId) + ' 关联预算，建议前往主单统一调整；若需单独设限可点「改为本单独立设置」（以本单 v0 写入，不改主单）。'));
+    }
+
+    if (feedback) {
+      panel.appendChild(el('div', 'budget-feedback ' + (feedback.isError ? 'is-error' : 'is-ok'), feedback.text));
+    }
+
+    // 预算暂停时展示唯一一条清晰提示（含暂停原因、差额/超出值、待完成步骤、下一步）
+    var runLow = String((d && d.run && d.run.state) || '').toLowerCase();
+    var decided = !!(currentDecision(d) || runLow === 'approved' || runLow === 'rejected');
+    var pause = b.pauseInfo;
+    if (!decided && pause && pause.paused) {
+      var banner = el('div', 'budget-pause-banner');
+      banner.setAttribute('role', 'status');
+      banner.appendChild(el('div', 'budget-pause-title', '预算暂停 · ' + (pause.summaryMessage || '余额不足，已暂停下一次调用')));
+      var stepText = (pause.pendingSteps && pause.pendingSteps.length)
+        ? pause.pendingSteps.map(function (s) { return label(STAGE_LABEL, s); }).join(' → ')
+        : label(STAGE_LABEL, pause.blockedStage || '');
+      var detailBits = [];
+      if (stepText) detailBits.push('待完成步骤：' + stepText);
+      if (Number(pause.deficitTokens || 0) > 0) detailBits.push('当前差额：' + num(pause.deficitTokens) + ' Token');
+      if (Number(pause.overrunTokens || 0) > 0) detailBits.push('已知超出软上限：+' + num(pause.overrunTokens) + ' Token');
+      if (detailBits.length) {
+        banner.appendChild(el('div', 'budget-pause-meta', detailBits.join(' · ')));
+      }
+      if (pause.nextStep) {
+        banner.appendChild(el('div', 'budget-pause-next', '下一步：' + pause.nextStep));
+      }
+      panel.appendChild(banner);
+    }
+
+    // 首屏四格：已用 · 预留后可用 · 复核预留 · 超出值/总剩余
+    var kpis = el('div', 'budget-kpi-grid');
+
+    var unk = Number(b.unconfirmedCount || 0);
+    var cUsed = el('div', 'budget-kpi' + (unk > 0 ? ' is-warn' : ''));
+    cUsed.appendChild(el('div', 'budget-kpi-k', '已知已用'));
+    var usedMain = (Number(b.knownReceiptCount || 0) === 0 && unk > 0)
+      ? '待核实（非 0）'
+      : (num(b.countedUsageTokens || 0) + ' Token');
+    cUsed.appendChild(el('div', 'budget-kpi-v', usedMain));
+    var usedSub = '执行 ' + num(b.knownExecutionTokens || 0) +
+      (b.accountingBasis && b.accountingBasis.includesScheduling ? (' + 调度 ' + num(b.knownSchedulingTokens || 0)) : '（不含调度）');
+    if (unk > 0) usedSub += ' · 另有 ' + num(unk) + ' 条未确认（未计为 0）';
+    cUsed.appendChild(el('div', 'budget-kpi-sub', usedSub));
+    kpis.appendChild(cUsed);
+
+    var cAvail = el('div', 'budget-kpi' + (!b.nonReviewDispatchAllowed ? ' is-warn' : ''));
+    cAvail.appendChild(el('div', 'budget-kpi-k', '可用（扣除复核预留）'));
+    cAvail.appendChild(el('div', 'budget-kpi-v', num(b.remainingAfterReserveTokens || 0) + ' Token'));
+    cAvail.appendChild(el('div', 'budget-kpi-sub',
+      b.nonReviewDispatchAllowed
+        ? '设计/开发/修订可用余额'
+        : (b.reviewDispatchAllowed ? '已触发预留保护，剩余额度留给独立复核' : '非复核与复核均无可用余额')));
+    kpis.appendChild(cAvail);
+
+    var cRes = el('div', 'budget-kpi');
+    cRes.appendChild(el('div', 'budget-kpi-k', '复核预留'));
+    cRes.appendChild(el('div', 'budget-kpi-v', num(b.reviewReserveTokens || 0) + ' Token'));
+    cRes.appendChild(el('div', 'budget-kpi-sub',
+      '软上限 ' + num(b.softLimitTokens || 0) + ' · 复核总剩余 ' + num(b.remainingTotalTokens || 0)));
+    kpis.appendChild(cRes);
+
+    var overrun = Number(b.overrunTokens || 0);
+    var cOver = el('div', 'budget-kpi' + (overrun > 0 ? ' is-fail' : ''));
+    cOver.appendChild(el('div', 'budget-kpi-k', overrun > 0 ? '已知超出软上限' : '超限状态'));
+    cOver.appendChild(el('div', 'budget-kpi-v', overrun > 0 ? ('+' + num(overrun) + ' Token') : '未超出'));
+    cOver.appendChild(el('div', 'budget-kpi-sub',
+      overrun > 0
+        ? '单次长调用可能跨过软上限，已如实展示'
+        : (Number(b.reserveShortfallTokens || 0) > 0
+          ? ('已挤占复核预留 ' + num(b.reserveShortfallTokens) + ' Token')
+          : '单次长调用不可中途截断，下发前生效')));
+    kpis.appendChild(cOver);
+
+    panel.appendChild(kpis);
+
+    if (b.providerQuota5h) {
+      var q5 = el('div', 'budget-quota5h-row' + (b.providerQuota5h.observed ? ' is-observed' : ''));
+      q5.appendChild(el('span', 'budget-quota5h-k', '供应商 5 小时限额（独立）'));
+      q5.appendChild(el('span', 'budget-quota5h-v', b.providerQuota5h.summaryText || ''));
+      panel.appendChild(q5);
+    }
+
+    if (b.writable && state.budgetFormOpen) {
+      panel.appendChild(renderBudgetForm(d, b));
+    }
+
+    var det = el('details', 'budget-details');
+    det.open = !!state.budgetHistoryOpen;
+    det.appendChild(el('summary', null,
+      '统计口径与本单变更留痕（' + num((b.history || []).length) + ' 条）'));
+    det.addEventListener('toggle', function () { state.budgetHistoryOpen = det.open; });
+    var detBody = el('div', 'budget-details-body');
+    if (b.accountingBasis && b.accountingBasis.summaryText) {
+      detBody.appendChild(el('p', 'budget-basis-note', '口径：' + b.accountingBasis.summaryText));
+    }
+    if (b.unconfirmedRefs && b.unconfirmedRefs.length) {
+      detBody.appendChild(el('p', 'budget-basis-note',
+        '未确认回执参考（未计为 0）：' + b.unconfirmedRefs.join('、')));
+    }
+    if (b.history && b.history.length) {
+      detBody.appendChild(table(['版本', '时间', '软上限', '复核预留', '范围', '变更依据'], b.history.map(function (h) {
+        return [
+          'v' + num(h.version || 0),
+          shortTime(h.updatedAt),
+          (h.prevSoftLimitTokens !== null && h.prevSoftLimitTokens !== undefined ? (num(h.prevSoftLimitTokens) + ' → ') : '') + num(h.newSoftLimitTokens || 0),
+          (h.prevReviewReserveTokens !== null && h.prevReviewReserveTokens !== undefined ? (num(h.prevReviewReserveTokens) + ' → ') : '') + num(h.newReviewReserveTokens || 0),
+          h.scope === 'RUN_WITH_LINKED_REVISIONS' ? '含关联修订' : '仅当前单',
+          h.reason || '-'
+        ];
+      })));
+    }
+    det.appendChild(detBody);
+    panel.appendChild(det);
+
+    return panel;
+  }
+
   function renderSummary(d, aggregate, evList) {
     var body = qs('summary').querySelector('.body');
     var sit = computeSituation(d, aggregate, evList);
+    var statusBadge = deriveTicketStatusBadge(d, aggregate, evList, sit);
     var designResume = deriveDesignReadDeniedSummary(d, sit);
     var targetInfo = describeTargetIdentity(d);
     var sig = JSON.stringify([
-      d.project, d.run, d.brief, d.url, d.eventsTotal, d.waitingOn, d.autonomy, d.recovery,
+      d.project, d.run, d.brief, d.url, d.eventsTotal, d.waitingOn, d.autonomy, d.recovery, budgetSig(d.budget), d.readOnlyProject,
       state.recoveryBusy,
       state.recoveryFeedback && state.recoveryFeedback.runKey === state.runKey ? state.recoveryFeedback : null,
+      state.budgetFormOpen, state.budgetBusy, state.budgetHistoryOpen,
+      state.budgetFeedback && state.budgetFeedback.runKey === state.runKey ? state.budgetFeedback : null,
       d.stages, d.gate, d.review, d.decisions,
       ledgerSig(d.usage && d.usage.ledger),
       ledgerSig(aggregate && aggregate.usage && aggregate.usage.ledger),
@@ -3768,6 +4477,7 @@
       state.usageScope,
       state.usageFilterRun, state.usageFilterCategory, state.usageFilterActor, state.usageFilterStage, state.usageFilterStatus,
       sit.tone, sit.stateLabel, sit.waiting, sit.hasQuota5h, sit.activeFailNote,
+      statusBadge,
       sit.activeLocal ? [sit.activeLocal.attemptId, sit.activeLocal.agent, sit.activeLocal.stage] : null,
       sit.activeChild ? [sit.activeChild.runId, sit.activeChild.agent, sit.activeChild.stage, sit.activeChild.title, sit.activeChild.count] : null,
       sit.otherReadyRun && sit.otherReadyRun.run.runId,
@@ -3819,9 +4529,18 @@
       var bar = el('div', 'hero-status-bar tone-' + sit.tone);
       var mainBox = el('div', 'hero-status-main');
       var topRow = el('div', 'hero-status-top');
-      var stPill = el('span', 'pill tone-' + sit.tone);
-      stPill.appendChild(el('span', dotClass(sit.gateReady ? 'awaiting_user' : (sit.tone === 'run' ? 'running' : (sit.tone === 'fail' ? 'failed' : (sit.tone === 'quota' ? 'changes_requested' : sit.runState))))));
-      stPill.appendChild(el('span', null, sit.stateLabel));
+      var stPill = el('span', 'pill tone-' + sit.tone + (statusBadge.blueDot ? ' is-approval-reminder' : ''));
+      if (statusBadge.blueDot) {
+        stPill.setAttribute('role', 'status');
+        stPill.setAttribute('aria-live', 'polite');
+        var bDot = el('span', 'approval-blue-dot');
+        bDot.setAttribute('aria-hidden', 'true');
+        stPill.appendChild(bDot);
+        stPill.appendChild(el('span', null, '待本人审批'));
+      } else {
+        stPill.appendChild(el('span', dotClass(sit.gateReady ? 'awaiting_user' : (sit.tone === 'run' ? 'running' : (sit.tone === 'fail' ? 'failed' : (sit.tone === 'quota' ? 'changes_requested' : sit.runState))))));
+        stPill.appendChild(el('span', null, sit.stateLabel));
+      }
       topRow.appendChild(stPill);
 
       var waitEl = el('span', 'hero-waiting');
@@ -3843,10 +4562,10 @@
       bar.appendChild(mainBox);
 
       var cta = el('div', 'hero-cta');
-      if (sit.gateReady) {
-        var goApprove = el('button', 'btn-approval', '前往人工审批');
+      if (statusBadge.showApprovalJump) {
+        var goApprove = el('button', 'btn-approval', '待本人审批 · 定位到审批区');
         goApprove.type = 'button';
-        goApprove.addEventListener('click', function () { revealSection('#approval', true); });
+        goApprove.addEventListener('click', function () { focusApprovalSection(true); });
         cta.appendChild(goApprove);
       } else if (sit.otherReadyRun) {
         var subApprove = el('a', 'btn-approval', '去原工单审批');
@@ -3913,6 +4632,11 @@
           track.appendChild(sp);
         }
         node.appendChild(track);
+      }
+
+      var budgetPanel = renderBudgetPanel(d);
+      if (budgetPanel) {
+        node.appendChild(budgetPanel);
       }
 
       var recoveryCard = renderRecoveryCard(d);
@@ -5685,6 +6409,7 @@
     if (ev.agent) head.appendChild(el('span', 'chip', agentName(ev.agent)));
     if (ev.stage) head.appendChild(el('span', 'chip', label(STAGE_LABEL, ev.stage)));
     if (isQuotaFailEvent(ev)) head.appendChild(el('span', 'pill tone-quota', '遇到五小时限额'));
+    else if (isBudgetPausedCode(ev.reasonCode)) head.appendChild(el('span', 'pill tone-quota', '预算暂停'));
     else if (isQuotaSwitchEvent(ev)) head.appendChild(el('span', 'pill tone-quota', '限额切换'));
     else if (isHubDesignAutoResumeEvent(ev)) head.appendChild(el('span', 'pill tone-handoff', '自动接续（1/1）'));
     else if (ev.type === 'terminal' && isDesignReadDenied(ev.reasonCode)) head.appendChild(el('span', 'pill tone-fail', '只读被拒（DESIGN_READ_DENIED）'));
@@ -6391,7 +7116,7 @@
       if (state.viewMode !== 'detail') return;
       var href = a.getAttribute('href');
       if (!href || href.length < 2) return;
-      if (revealSection(href, true)) {
+      if (href === '#approval' ? focusApprovalSection(true) : revealSection(href, true)) {
         e.preventDefault();
         try {
           history.replaceState(null, '', location.pathname + location.search + href);
@@ -6401,7 +7126,10 @@
       }
     });
     window.addEventListener('hashchange', function () {
-      if (state.viewMode === 'detail') revealSection(location.hash, true);
+      if (state.viewMode === 'detail') {
+        if (location.hash === '#approval') focusApprovalSection(true);
+        else revealSection(location.hash, true);
+      }
     });
     window.addEventListener('popstate', function () {
       if (!state.enabledReady) return;

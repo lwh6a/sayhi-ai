@@ -62,6 +62,7 @@ const STATUS_ZH: Record<string, string> = {
   APPROVED: '已同意（待合入）',
   COMPLETED: '已完成',
   FAILED: '执行异常',
+  BUDGET_PAUSED: '预算暂停',
   ABORTED: '已中止',
   REJECTED: '已驳回',
   NEEDS_RECONCILE: '待人工核对',
@@ -124,11 +125,32 @@ function parseBudget(ctx: QueueCliContext, args: QueueCliArgs): BudgetSpec {
   const maxRuns = parsePositiveIntOpt(ctx, ctx.opt(args, 'budget-runs'), 'budget-runs');
   const costLimit = (ctx.opt(args, 'budget-cost') ?? '').trim();
   const note = (ctx.opt(args, 'budget-note') ?? ctx.opt(args, 'budget') ?? '').trim();
+  const softLimitTokens = parsePositiveIntOpt(ctx, ctx.opt(args, 'soft-budget-tokens'), 'soft-budget-tokens');
+  const reserveRaw = ctx.opt(args, 'review-reserve-tokens');
+  let reviewReserveTokens: number | undefined;
+  if (reserveRaw !== undefined) {
+    const n = Number(reserveRaw.trim());
+    if (!Number.isSafeInteger(n) || n < 0) ctx.fail('--review-reserve-tokens 必须是非负整数');
+    reviewReserveTokens = n;
+  }
+  const includeScheduling = args.flags.has('budget-include-scheduling');
+  if (reviewReserveTokens !== undefined && softLimitTokens === undefined) {
+    ctx.fail('设置 --review-reserve-tokens 时必须同时指定 --soft-budget-tokens');
+  }
+  if (softLimitTokens !== undefined && reviewReserveTokens !== undefined && reviewReserveTokens > softLimitTokens) {
+    ctx.fail('--review-reserve-tokens 不能超过 --soft-budget-tokens');
+  }
+  if (includeScheduling && softLimitTokens === undefined) {
+    ctx.fail('设置 --budget-include-scheduling 时必须同时指定 --soft-budget-tokens');
+  }
   const outBudget: BudgetSpec = {};
   if (maxTokens !== undefined) outBudget.maxTokens = maxTokens;
   if (maxRuns !== undefined) outBudget.maxRuns = maxRuns;
   if (costLimit) outBudget.costLimit = costLimit;
   if (note) outBudget.note = clip(note, 300);
+  if (softLimitTokens !== undefined) outBudget.softLimitTokens = softLimitTokens;
+  if (reviewReserveTokens !== undefined) outBudget.reviewReserveTokens = reviewReserveTokens;
+  if (includeScheduling) outBudget.includeScheduling = true;
   return outBudget;
 }
 
@@ -147,12 +169,14 @@ function hasAnySpecOption(args: QueueCliArgs): boolean {
     'budget-runs',
     'budget-cost',
     'budget-note',
+    'soft-budget-tokens',
+    'review-reserve-tokens',
     'base-branch',
     'base-commit',
     'base',
     'repo',
   ];
-  return keys.some((k) => args.opts.has(k));
+  return keys.some((k) => args.opts.has(k)) || args.flags.has('budget-include-scheduling');
 }
 
 async function resolveGoal(ctx: QueueCliContext, args: QueueCliArgs): Promise<string> {
@@ -240,7 +264,13 @@ function formatBase(bv: BaseVersionSpec | undefined): string {
 function formatBudget(b: BudgetSpec | undefined): string {
   if (!b) return '未设上限';
   const parts: string[] = [];
-  if (b.maxTokens != null) parts.push(`单任务 Token≤${b.maxTokens}（底层未硬支持，将阻止执行）`);
+  if (b.maxTokens != null) parts.push(`单任务 Token 硬上限≤${b.maxTokens}（底层未硬支持，将阻止执行）`);
+  if (b.softLimitTokens != null) {
+    parts.push(
+      `单单软上限≤${b.softLimitTokens}` +
+        (b.reviewReserveTokens != null && b.reviewReserveTokens > 0 ? `（复核预留 ${b.reviewReserveTokens}）` : ''),
+    );
+  }
   if (b.maxRuns != null) parts.push(`次数≤${b.maxRuns}`);
   if (b.costLimit) parts.push(`费用≤${b.costLimit}（底层未硬支持，将阻止执行）`);
   if (b.note) parts.push(b.note);

@@ -66,6 +66,7 @@ public class ExternalHubService {
   private final int maxDiffLines;
   private final Path root;
   private final ExternalInboxArchiveStore archiveStore;
+  private final ExternalBudgetStore budgetStore;
   private final Map<String, Map<String, ExternalHubModels.EventView>> eventCache = new ConcurrentHashMap<>();
   private final Map<String, PatchStat> patchStatCache = new ConcurrentHashMap<>();
   private final ThreadLocal<Boolean> eventsTruncated = new ThreadLocal<>();
@@ -114,6 +115,7 @@ public class ExternalHubService {
     }
     this.root = resolved;
     this.archiveStore = new ExternalInboxArchiveStore(this.root, this.mapper, this.maxFileBytes);
+    this.budgetStore = new ExternalBudgetStore(this.root, this.mapper, this.maxFileBytes);
   }
 
   private static Set<String> parseExtraProjects(String raw) {
@@ -160,13 +162,18 @@ public class ExternalHubService {
     return pid != null && extraProjectIds.contains(pid);
   }
 
+  static boolean isExplicitReadOnlyProject(JsonNode projectJson) {
+    if (projectJson == null) {
+      return false;
+    }
+    return projectJson.path("historical").asBoolean(false)
+        || projectJson.path("archived").asBoolean(false)
+        || projectJson.path("readOnly").asBoolean(false);
+  }
+
   boolean isReadOnlyProject(String pid, JsonNode projectJson, String autonomyAllowedProject) {
-    if (projectJson != null) {
-      if (projectJson.path("historical").asBoolean(false)
-          || projectJson.path("archived").asBoolean(false)
-          || projectJson.path("readOnly").asBoolean(false)) {
-        return true;
-      }
+    if (isExplicitReadOnlyProject(projectJson)) {
+      return true;
     }
     if (isExtraProject(pid) && !isPrimaryProject(pid)) {
       return true;
@@ -213,6 +220,13 @@ public class ExternalHubService {
 
   ExternalHubModels.RunDetail withRecovery(
       ExternalHubModels.RunDetail base, ExternalHubModels.RecoveryView recovery) {
+    return withRecoveryAndBudget(base, recovery, base == null ? null : base.budget());
+  }
+
+  ExternalHubModels.RunDetail withRecoveryAndBudget(
+      ExternalHubModels.RunDetail base,
+      ExternalHubModels.RecoveryView recovery,
+      ExternalHubModels.BudgetSnapshot budget) {
     if (base == null) {
       return null;
     }
@@ -233,7 +247,9 @@ public class ExternalHubService {
         base.usage(),
         base.autonomy(),
         base.waitingOn(),
-        recovery);
+        recovery,
+        budget,
+        base.readOnlyProject());
   }
 
   boolean isAllowedProject(String pid) {
@@ -657,33 +673,6 @@ public class ExternalHubService {
       autonomy = reconcileAutonomyView(autonomyState, m, bundle, stages, currentStage);
     }
 
-    boolean gatePassReady =
-        bundle.gate().ready()
-            && !bundle.gate().blocked()
-            && (bundle.gate().problems() == null || bundle.gate().problems().isEmpty())
-            && reviewPassed;
-    boolean canApprove = gatePassReady && decidedState.isEmpty();
-
-    String approvalState;
-    if ("approved".equals(decidedState)) {
-      approvalState = "approved";
-    } else if ("rejected".equals(decidedState)) {
-      approvalState = "rejected";
-    } else if (canApprove) {
-      approvalState = "pending";
-    } else if (reviewChanges
-        || "changes-requested".equalsIgnoreCase(state)
-        || "changes_requested".equalsIgnoreCase(state)
-        || (autonomy.present()
-            && "paused".equals(autonomy.status())
-            && "CHANGES_REQUESTED".equals(autonomy.reasonCode()))) {
-      approvalState = "changes_requested";
-    } else if (latest(m, "patch") != null) {
-      approvalState = "review_invalid";
-    } else {
-      approvalState = "none";
-    }
-
     boolean stageRunning = false;
     boolean stageQueued = false;
     boolean stageAttention = false;
@@ -719,6 +708,41 @@ public class ExternalHubService {
     boolean pendingAutonomyRequest =
         !requestCreatedAt.isBlank()
             && !requestCreatedAt.equals(autonomyState.lastRequestCreatedAt());
+    boolean explicitReadOnly = isExplicitReadOnlyProject(readProjectRecord(pid).orElse(null));
+
+    boolean gatePassReady =
+        bundle.gate().ready()
+            && !bundle.gate().blocked()
+            && (bundle.gate().problems() == null || bundle.gate().problems().isEmpty())
+            && reviewPassed;
+    boolean canApprove =
+        gatePassReady
+            && decidedState.isEmpty()
+            && !explicitReadOnly
+            && !activeAttempt
+            && !stageRunning
+            && !autonomyRunning
+            && !autonomyPaused;
+
+    String approvalState;
+    if ("approved".equals(decidedState)) {
+      approvalState = "approved";
+    } else if ("rejected".equals(decidedState)) {
+      approvalState = "rejected";
+    } else if (canApprove) {
+      approvalState = "pending";
+    } else if (reviewChanges
+        || "changes-requested".equalsIgnoreCase(state)
+        || "changes_requested".equalsIgnoreCase(state)
+        || (autonomy.present()
+            && "paused".equals(autonomy.status())
+            && "CHANGES_REQUESTED".equals(autonomy.reasonCode()))) {
+      approvalState = "changes_requested";
+    } else if (latest(m, "patch") != null) {
+      approvalState = "review_invalid";
+    } else {
+      approvalState = "none";
+    }
 
     String rawBucket;
     if (canApprove) {
@@ -3097,7 +3121,13 @@ public class ExternalHubService {
       waitingOn = bundle.gate().ready() || "awaiting-approval".equals(state) ? "user" : "";
     }
     boolean archived = isRunArchivedReadOnly(pid, rid, m, bundle, decidedState, state);
-    Long budgetLimit = readOptionalBudgetTokens(m);
+    ResolvedBudget resolvedBudget = resolveEffectiveBudgetConfig(pid, rid, m);
+    Long budgetLimit;
+    if (resolvedBudget.config() != null) {
+      budgetLimit = Long.valueOf(resolvedBudget.config().softLimitTokens());
+    } else {
+      budgetLimit = readOptionalBudgetTokens(m);
+    }
     ExternalHubModels.UsageView usage =
         ExternalUsageLedgerBuilder.buildSingleUsage(
             new ExternalUsageLedgerBuilder.RunInput(
@@ -3113,6 +3143,21 @@ public class ExternalHubService {
     JsonNode rawAutonomyState = readRawAutonomyState(pid, rid);
     JsonNode projectJson = readProjectRecord(pid).orElse(null);
     boolean readOnly = isReadOnlyProject(pid, projectJson, "");
+    boolean explicitReadOnly = isExplicitReadOnlyProject(projectJson);
+    ExternalHubModels.BudgetSnapshot budgetSnapshot =
+        evaluateBudgetSnapshotInternal(
+            pid,
+            rid,
+            m,
+            resolvedBudget,
+            usage.ledger(),
+            rawAutonomyState,
+            autonomy,
+            stages,
+            all,
+            decidedState,
+            projectJson,
+            "");
     ExternalHubModels.RecoveryView recovery =
         ExternalRecoveryEvaluator.evaluate(
             pid,
@@ -3126,7 +3171,17 @@ public class ExternalHubService {
             bundle.review(),
             decisionViews,
             state,
-            new ExternalRecoveryEvaluator.RuntimeContext(readOnly, false, false, false, false));
+            new ExternalRecoveryEvaluator.RuntimeContext(
+                readOnly,
+                false,
+                false,
+                false,
+                false,
+                ExternalBudgetEvaluator.isStageAllowed(
+                    budgetSnapshot,
+                    autonomy.present() && !autonomy.currentStage().isBlank()
+                        ? autonomy.currentStage()
+                        : currentStage)));
     return new ExternalHubModels.RunDetail(
         project,
         summary(pid, rid, m, state, currentStage),
@@ -3144,7 +3199,452 @@ public class ExternalHubService {
         usage,
         autonomy,
         waitingOn,
-        recovery);
+        recovery,
+        budgetSnapshot,
+        explicitReadOnly);
+  }
+
+  private record ResolvedBudget(
+      ExternalBudgetStore.BudgetRecord config, boolean inheritedFromParent) {}
+
+  private ResolvedBudget resolveEffectiveBudgetConfig(String pid, String rid, JsonNode manifest) {
+    Optional<ExternalBudgetStore.BudgetRecord> own = budgetStore.read(pid, rid);
+    if (own.isPresent()) {
+      return new ResolvedBudget(own.get(), false);
+    }
+    String parentRunId = text(manifest, "parentRunId").trim();
+    if (!parentRunId.isEmpty()
+        && !parentRunId.equals(rid)
+        && UUID_RE.matcher(parentRunId).matches()) {
+      Optional<ExternalBudgetStore.BudgetRecord> parentCfg = budgetStore.read(pid, parentRunId);
+      if (parentCfg.isPresent()
+          && parentCfg.get().includeLinkedRevisions()
+          && !isRunDecidedReadOnly(pid, parentRunId)) {
+        return new ResolvedBudget(parentCfg.get(), true);
+      }
+    }
+    return new ResolvedBudget(null, false);
+  }
+
+  private boolean isRunDecidedReadOnly(String pid, String rid) {
+    try {
+      Path runDir = safeResolve("projects", pid, "runs", rid);
+      JsonNode m = readJson(safeChild(runDir, "manifest.json"));
+      checkOwnership(m, pid, rid);
+      String st = text(m, "state");
+      if ("approved".equalsIgnoreCase(st) || "rejected".equalsIgnoreCase(st)) {
+        return true;
+      }
+      Bundle b = review(runDir, m, null, false, true);
+      List<ExternalHubModels.DecisionView> dvs =
+          decisions(
+              pid,
+              rid,
+              b.gate().patchSha256(),
+              b.gate().reviewSha256(),
+              b.gate().ready());
+      return !decisionState(dvs).isEmpty();
+    } catch (RuntimeException ignored) {
+      return false;
+    }
+  }
+
+  private ExternalHubModels.UsageLedger buildLinkedBudgetLedger(
+      String pid,
+      String rootRunId,
+      String currentRunId,
+      ExternalUsageLedgerBuilder.RunInput currentRunInput) {
+    try {
+      Path runsDir = safeResolve("projects", pid, "runs");
+      Map<String, JsonNode> manifests = new LinkedHashMap<>();
+      List<String> childIds = new ArrayList<>();
+      try (DirectoryStream<Path> ds = Files.newDirectoryStream(runsDir)) {
+        for (Path dirPath : ds) {
+          String candidate = dirPath.getFileName().toString();
+          if (!ID.matcher(candidate).matches()
+              || !Files.isDirectory(dirPath, LinkOption.NOFOLLOW_LINKS)) {
+            continue;
+          }
+          try {
+            JsonNode manifest = readJson(safeChild(dirPath, "manifest.json"));
+            checkOwnership(manifest, pid, candidate);
+            manifests.put(candidate, manifest);
+            if (rootRunId.equals(text(manifest, "parentRunId")) && !rootRunId.equals(candidate)) {
+              childIds.add(candidate);
+            }
+          } catch (RuntimeException ignored) {
+            // 忽略无关损坏 run
+          }
+        }
+      }
+      childIds.sort(
+          Comparator.comparing((String id) -> text(manifests.get(id), "createdAt"))
+              .thenComparing(id -> id));
+      List<ExternalUsageLedgerBuilder.RunInput> inputs = new ArrayList<>();
+      ExternalUsageLedgerBuilder.RunInput rootInput =
+          rootRunId.equals(currentRunId) && currentRunInput != null
+              ? currentRunInput
+              : readRunInputForBudget(pid, rootRunId, false);
+      if (rootInput == null) {
+        return null;
+      }
+      inputs.add(rootInput);
+      Set<String> visited = new java.util.HashSet<>();
+      visited.add(rootRunId);
+      for (String cid : childIds) {
+        if (!visited.add(cid)) {
+          continue;
+        }
+        ExternalUsageLedgerBuilder.RunInput childInput =
+            cid.equals(currentRunId) && currentRunInput != null
+                ? new ExternalUsageLedgerBuilder.RunInput(
+                    currentRunInput.projectId(),
+                    currentRunInput.runId(),
+                    currentRunInput.runTitle(),
+                    true,
+                    currentRunInput.archived(),
+                    currentRunInput.incompleteRecords(),
+                    currentRunInput.budgetLimitTokens(),
+                    currentRunInput.stages(),
+                    currentRunInput.events())
+                : readRunInputForBudget(pid, cid, true);
+        if (childInput != null) {
+          inputs.add(childInput);
+        }
+      }
+      return ExternalUsageLedgerBuilder.buildGroupUsage(inputs).ledger();
+    } catch (Exception ignored) {
+      return null;
+    }
+  }
+
+  private ExternalUsageLedgerBuilder.RunInput readRunInputForBudget(
+      String pid, String rid, boolean isChildRun) {
+    try {
+      Path runDir = safeResolve("projects", pid, "runs", rid);
+      JsonNode m = readJson(safeChild(runDir, "manifest.json"));
+      checkOwnership(m, pid, rid);
+      eventsTruncated.set(Boolean.FALSE);
+      List<ExternalHubModels.EventView> all;
+      boolean incomplete;
+      try {
+        all = events(runDir, pid, rid);
+        incomplete = Boolean.TRUE.equals(eventsTruncated.get());
+      } finally {
+        eventsTruncated.remove();
+      }
+      List<ExternalHubModels.EventView> finals =
+          ExternalUsageLedgerBuilder.knownFinalEvents(pid, rid, all);
+      Bundle b = review(runDir, m, all, false, true);
+      List<ExternalHubModels.StageView> stgs =
+          deriveStages(m, all, finals, currentReviewPassed(b), currentReviewChanges(b));
+      return new ExternalUsageLedgerBuilder.RunInput(
+          pid, rid, text(m, "title"), isChildRun, false, incomplete, null, stgs, all);
+    } catch (RuntimeException ignored) {
+      return null;
+    }
+  }
+
+  private ExternalHubModels.BudgetSnapshot evaluateBudgetSnapshotInternal(
+      String pid,
+      String rid,
+      JsonNode manifest,
+      ResolvedBudget resolved,
+      ExternalHubModels.UsageLedger singleLedger,
+      JsonNode rawAutonomyState,
+      ExternalHubModels.AutonomyView autonomy,
+      List<ExternalHubModels.StageView> stages,
+      List<ExternalHubModels.EventView> events,
+      String decidedState,
+      JsonNode projectJson,
+      String autonomyAllowedProject) {
+    boolean readOnly = isReadOnlyProject(pid, projectJson, autonomyAllowedProject);
+    String manifestState = text(manifest, "state");
+    boolean decided =
+        !decidedState.isEmpty()
+            || "approved".equalsIgnoreCase(manifestState)
+            || "rejected".equalsIgnoreCase(manifestState);
+    boolean writable = !readOnly && !decided;
+    String writeBlockedReason = "";
+    if (readOnly) {
+      writeBlockedReason = "历史附加或只读项目不开放预算写入";
+    } else if (decided) {
+      writeBlockedReason = "已审批或已决定工单不开放预算写入";
+    }
+    ExternalHubModels.UsageLedger effectiveLedger = singleLedger;
+    if (resolved.config() != null && resolved.config().includeLinkedRevisions()) {
+      boolean incomplete =
+          singleLedger != null
+              && singleLedger.reconciliation() != null
+              && singleLedger.reconciliation().incompleteRecords();
+      ExternalUsageLedgerBuilder.RunInput curInput =
+          new ExternalUsageLedgerBuilder.RunInput(
+              pid,
+              rid,
+              text(manifest, "title"),
+              false,
+              false,
+              incomplete,
+              resolved.config().softLimitTokens(),
+              stages,
+              events);
+      ExternalHubModels.UsageLedger groupLedger =
+          buildLinkedBudgetLedger(pid, resolved.config().runId(), rid, curInput);
+      if (groupLedger != null) {
+        effectiveLedger = groupLedger;
+      }
+    }
+    return ExternalBudgetEvaluator.evaluate(
+        new ExternalBudgetEvaluator.EvalInput(
+            pid,
+            rid,
+            resolved.config(),
+            resolved.inheritedFromParent(),
+            writable,
+            writeBlockedReason,
+            effectiveLedger,
+            manifest,
+            rawAutonomyState,
+            autonomy,
+            stages,
+            events));
+  }
+
+  /** 只读获取单工单可追溯软预算快照（不修改任何状态或额度）。 */
+  public ExternalHubModels.BudgetSnapshot budgetSnapshot(
+      String pid, String rid, String autonomyAllowedProject) {
+    ExternalHubModels.RunDetail d = detail(pid, rid, null);
+    return budgetSnapshotForDetail(d, autonomyAllowedProject);
+  }
+
+  ExternalHubModels.BudgetSnapshot budgetSnapshotForDetail(
+      ExternalHubModels.RunDetail detail, String autonomyAllowedProject) {
+    if (detail == null || detail.project() == null || detail.run() == null) {
+      return null;
+    }
+    String pid = detail.project().projectId();
+    String rid = detail.run().runId();
+    JsonNode manifest = readManifestReadOnly(pid, rid);
+    JsonNode rawState = readRawAutonomyState(pid, rid);
+    JsonNode projectJson = readProjectRecord(pid).orElse(null);
+    String decidedState = decisionState(detail.decisions() == null ? List.of() : detail.decisions());
+    ResolvedBudget resolved = resolveEffectiveBudgetConfig(pid, rid, manifest);
+    ExternalHubModels.UsageLedger singleLedger =
+        detail.usage() == null ? null : detail.usage().ledger();
+    return evaluateBudgetSnapshotInternal(
+        pid,
+        rid,
+        manifest,
+        resolved,
+        singleLedger,
+        rawState,
+        detail.autonomy(),
+        detail.stages(),
+        detail.events(),
+        decidedState,
+        projectJson,
+        autonomyAllowedProject);
+  }
+
+  /** 单工单软预算显式调整（绝对值 + 乐观锁 expectedVersion + 变更依据 + 仅当前单生效）。 */
+  public ExternalHubModels.BudgetSnapshot updateBudget(
+      String pid,
+      String rid,
+      ExternalHubModels.BudgetUpdateRequest req,
+      String autonomyAllowedProject) {
+    requireEnabled();
+    checkProjectAccess(pid);
+    if (rid == null || !ID.matcher(rid).matches()) {
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "非法工单标识");
+    }
+    JsonNode projectJson = readProjectRecord(pid).orElse(null);
+    if (isReadOnlyProject(pid, projectJson, autonomyAllowedProject)) {
+      throw new ResponseStatusException(HttpStatus.FORBIDDEN, "历史附加或只读项目不开放预算写入");
+    }
+    if (req == null) {
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "缺少预算调整参数");
+    }
+    if (req.softLimitTokens() == null
+        || req.softLimitTokens() <= 0L
+        || req.softLimitTokens() > ExternalBudgetStore.MAX_BUDGET_TOKENS) {
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "本单软上限必须为正整数（Token）");
+    }
+    long softLimit = req.softLimitTokens();
+    long reviewReserve = req.reviewReserveTokens() == null ? 0L : req.reviewReserveTokens();
+    if (reviewReserve < 0L || reviewReserve > softLimit) {
+      throw new ResponseStatusException(
+          HttpStatus.BAD_REQUEST, "复核预留额度必须介于 0 与本单软上限之间");
+    }
+    if (req.expectedVersion() == null || req.expectedVersion() < 0) {
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "缺少有效的预算版本号，请刷新后重试");
+    }
+    int expectedVersion = req.expectedVersion();
+    String reason = ExternalBudgetStore.normalizeReason(req.reason());
+
+    budgetStore.withRunLock(
+        pid,
+        rid,
+        () -> {
+          Path runDir;
+          try {
+            runDir = safeResolve("projects", pid, "runs", rid);
+          } catch (ResponseStatusException e) {
+            if (e.getStatusCode() == HttpStatus.NOT_FOUND) {
+              throw new ResponseStatusException(
+                  HttpStatus.NOT_FOUND, "工单不存在或不属于项目 " + pid);
+            }
+            throw e;
+          }
+          JsonNode m = readJson(safeChild(runDir, "manifest.json"));
+          checkOwnership(m, pid, rid);
+          String manifestState = text(m, "state");
+          Bundle b = review(runDir, m, null, false, true);
+          List<ExternalHubModels.DecisionView> dvs =
+              decisions(
+                  pid,
+                  rid,
+                  b.gate().patchSha256(),
+                  b.gate().reviewSha256(),
+                  b.gate().ready());
+          if ("approved".equalsIgnoreCase(manifestState)
+              || "rejected".equalsIgnoreCase(manifestState)
+              || !decisionState(dvs).isEmpty()) {
+            throw new ResponseStatusException(
+                HttpStatus.CONFLICT, "已审批或已决定工单不开放预算写入");
+          }
+
+          Optional<ExternalBudgetStore.BudgetRecord> existingOpt =
+              budgetStore.readForWrite(pid, rid);
+          int currentVersion = existingOpt.map(ExternalBudgetStore.BudgetRecord::version).orElse(0);
+          if (expectedVersion != currentVersion) {
+            throw new ResponseStatusException(
+                HttpStatus.CONFLICT,
+                "本单预算已被更新（当前版本 v"
+                    + currentVersion
+                    + "），已阻止旧页面或并发重复修改；请刷新核对最新额度后再保存");
+          }
+
+          boolean includeScheduling =
+              req.includeScheduling() != null
+                  ? req.includeScheduling()
+                  : existingOpt
+                      .map(ExternalBudgetStore.BudgetRecord::includeScheduling)
+                      .orElse(false);
+          boolean includeLinked =
+              req.includeLinkedRevisions() != null
+                  ? req.includeLinkedRevisions()
+                  : existingOpt
+                      .map(ExternalBudgetStore.BudgetRecord::includeLinkedRevisions)
+                      .orElse(false);
+
+          if (existingOpt.isPresent()) {
+            ExternalBudgetStore.BudgetRecord prev = existingOpt.get();
+            if (prev.softLimitTokens() == softLimit
+                && prev.reviewReserveTokens() == reviewReserve
+                && prev.includeScheduling() == includeScheduling
+                && prev.includeLinkedRevisions() == includeLinked) {
+              throw new ResponseStatusException(
+                  HttpStatus.CONFLICT, "本单预算数值与当前配置一致，未产生变更");
+            }
+          }
+
+          int nextVersion = currentVersion + 1;
+          String scope = ExternalBudgetStore.scopeFor(includeLinked);
+          String now = Instant.now().toString();
+          List<ExternalHubModels.BudgetHistoryEntry> history = new ArrayList<>();
+          if (existingOpt.isPresent() && existingOpt.get().history() != null) {
+            history.addAll(existingOpt.get().history());
+          }
+          history.add(
+              new ExternalHubModels.BudgetHistoryEntry(
+                  nextVersion,
+                  now,
+                  "local-user",
+                  "web",
+                  scope,
+                  existingOpt.map(ExternalBudgetStore.BudgetRecord::softLimitTokens).orElse(null),
+                  softLimit,
+                  existingOpt.map(ExternalBudgetStore.BudgetRecord::reviewReserveTokens).orElse(null),
+                  reviewReserve,
+                  includeScheduling,
+                  includeLinked,
+                  reason));
+
+          budgetStore.write(
+              new ExternalBudgetStore.BudgetRecord(
+                  ExternalBudgetStore.SCHEMA_VERSION,
+                  pid,
+                  rid,
+                  scope,
+                  softLimit,
+                  reviewReserve,
+                  includeScheduling,
+                  includeLinked,
+                  nextVersion,
+                  now,
+                  List.copyOf(history)));
+          return null;
+        });
+
+    return budgetSnapshot(pid, rid, autonomyAllowedProject);
+  }
+
+  /** 仅用于队列任务显式声明软预算后首次派发到单个新工单时初始化；绝不覆盖已有配置或跨单继承。 */
+  void initQueueRunSoftBudgetIfAbsent(
+      String pid,
+      String rid,
+      long softLimitTokens,
+      long reviewReserveTokens,
+      boolean includeScheduling,
+      String queueTaskId) {
+    if (!budgetStore.isAvailable()
+        || softLimitTokens <= 0L
+        || softLimitTokens > ExternalBudgetStore.MAX_BUDGET_TOKENS
+        || reviewReserveTokens < 0L
+        || reviewReserveTokens > softLimitTokens) {
+      return;
+    }
+    budgetStore.withRunLock(
+        pid,
+        rid,
+        () -> {
+          if (budgetStore.read(pid, rid).isPresent()) {
+            return null;
+          }
+          String now = Instant.now().toString();
+          String scope = ExternalBudgetStore.SCOPE_SINGLE_RUN;
+          String reason =
+              "队列任务 " + (queueTaskId == null ? "" : queueTaskId.trim()) + " 显式声明本单软上限与复核预留";
+          List<ExternalHubModels.BudgetHistoryEntry> history =
+              List.of(
+                  new ExternalHubModels.BudgetHistoryEntry(
+                      1,
+                      now,
+                      "queue-dispatch",
+                      "queue",
+                      scope,
+                      null,
+                      softLimitTokens,
+                      null,
+                      reviewReserveTokens,
+                      includeScheduling,
+                      false,
+                      reason));
+          budgetStore.write(
+              new ExternalBudgetStore.BudgetRecord(
+                  ExternalBudgetStore.SCHEMA_VERSION,
+                  pid,
+                  rid,
+                  scope,
+                  softLimitTokens,
+                  reviewReserveTokens,
+                  includeScheduling,
+                  false,
+                  1,
+                  now,
+                  history));
+          return null;
+        });
   }
 
   private boolean isRunArchivedReadOnly(

@@ -82,7 +82,17 @@ final class ExternalRecoveryEvaluator {
       boolean autonomyEnabled,
       boolean autonomyManagedProject,
       boolean neonOnlyRoute,
-      boolean inMemoryBusy) {}
+      boolean inMemoryBusy,
+      boolean budgetAllowsStage) {
+    RuntimeContext(
+        boolean readOnlyProject,
+        boolean autonomyEnabled,
+        boolean autonomyManagedProject,
+        boolean neonOnlyRoute,
+        boolean inMemoryBusy) {
+      this(readOnlyProject, autonomyEnabled, autonomyManagedProject, neonOnlyRoute, inMemoryBusy, true);
+    }
+  }
 
   static boolean isAllNeonRoute(boolean configNeonOnly, String routeSummary) {
     if (configNeonOnly) {
@@ -685,8 +695,15 @@ final class ExternalRecoveryEvaluator {
                     && stageTerminal.isEmpty()
                     && terminalReasonCode.isEmpty()));
 
+    boolean budgetPaused =
+        "paused".equals(autoStatus)
+            && ExternalBudgetEvaluator.REASON_BUDGET_PAUSED.equals(autoReason)
+            && !launchNonEmpty
+            && !processAlive;
+
     boolean hasExplicitNotSentEvidence =
         freshNextStageAfterReconcile
+            || budgetPaused
             || (!processAlive
                 && !unknownLatestOutcome
                 && !liveIdentityConflict
@@ -806,6 +823,33 @@ final class ExternalRecoveryEvaluator {
         } else if (canRetryAutonomy) {
           allowedActions.add(ACTION_RETRY_STAGE);
         }
+      }
+    } else if (budgetPaused) {
+      category = CAT_NOT_SENT_CONFIRMED;
+      hasNativeResult = "NO";
+      String detailText = sanitizeText(autonomy == null ? "" : autonomy.detail(), 160);
+      shortReason =
+          detailText.isEmpty()
+              ? "本单预算余额不足，已在下发" + stageLabel + "阶段前暂停（未发起新的模型调用）"
+              : detailText;
+      evidenceType = "下发前预算闸门拦截";
+      if (runtime.budgetAllowsStage()) {
+        recommendedAction = "MANUAL_RISK_RETRY";
+        billingRisk = "HIGH_POSSIBLE_REBILL";
+        recoveryHint =
+            "本单预算调整后已满足「"
+                + stageLabel
+                + "」阶段下发条件；沿用 SH-04 本人确认要求，确认后可继续当前阶段（已完成阶段不重跑）。";
+        if (canRetryAutonomy) {
+          allowedActions.add(ACTION_RETRY_STAGE);
+        }
+      } else {
+        recommendedAction = "NONE";
+        billingRisk = "NOT_APPLICABLE";
+        recoveryHint =
+            "当前剩余额度仍不足以发起「"
+                + stageLabel
+                + "」阶段，请先在上方预算卡片中明确调整本单软上限或复核预留，随后再由本人确认恢复。";
       }
     } else if (hasExplicitNotSentEvidence) {
       category = CAT_NOT_SENT_CONFIRMED;

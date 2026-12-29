@@ -108,6 +108,20 @@ final class ExternalQueueStore {
             + "budget.maxRuns=" + (b != null && b.maxRuns() != null ? b.maxRuns() : "") + "\n"
             + "budget.costLimit=" + jsonStr(b == null ? "" : b.costLimit()) + "\n"
             + "budget.note=" + jsonStr(b == null ? "" : b.note()) + "\n"
+            + (b != null
+                    && (b.softLimitTokens() != null
+                        || b.reviewReserveTokens() != null
+                        || Boolean.TRUE.equals(b.includeScheduling()))
+                ? ("budget.softLimitTokens="
+                        + (b.softLimitTokens() != null ? b.softLimitTokens() : "")
+                        + "\n"
+                        + "budget.reviewReserveTokens="
+                        + (b.reviewReserveTokens() != null ? b.reviewReserveTokens() : "")
+                        + "\n"
+                        + "budget.includeScheduling="
+                        + Boolean.TRUE.equals(b.includeScheduling())
+                        + "\n")
+                : "")
             + "baseVersion.branch=" + jsonStr(bv == null ? "" : bv.branch()) + "\n"
             + "baseVersion.commit=" + jsonStr(bv == null ? "" : bv.commit()) + "\n";
     return sha256(canonical);

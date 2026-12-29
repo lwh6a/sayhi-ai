@@ -61,6 +61,7 @@ public class ExternalAutonomyService {
   private static final String AUTH_ERROR = "AUTH_ERROR";
   private static final String NOT_SENT_CONFIRMED = "NOT_SENT_CONFIRMED";
   private static final String REJECTED = "REJECTED";
+  private static final String BUDGET_PAUSED = ExternalBudgetEvaluator.REASON_BUDGET_PAUSED;
   private static final String DESIGN_READ_DENIED = "DESIGN_READ_DENIED";
   private static final String EVIDENCE_READ_ONLY_TOOL_DENIED = "READ_ONLY_TOOL_DENIED";
   private static final Set<String> READ_ONLY_TOOLS = Set.of(
@@ -348,6 +349,14 @@ public class ExternalAutonomyService {
     boolean readOnly = isReadOnlyProject(pid);
     boolean managed = enabled && !readOnly && ID.matcher(allowedProject).matches() && allowedProject.equals(pid);
     boolean busy = isRunBusyInMemory(pid, rid);
+    ExternalHubModels.BudgetSnapshot budgetSnapshot =
+        hubService.budgetSnapshotForDetail(detail, allowedProject);
+    String budgetTargetStage =
+        detail.autonomy() != null && detail.autonomy().present() && !detail.autonomy().currentStage().isBlank()
+            ? detail.autonomy().currentStage()
+            : detail.run().currentStage();
+    boolean budgetAllowsStage =
+        ExternalBudgetEvaluator.isStageAllowed(budgetSnapshot, budgetTargetStage);
     ExternalHubModels.RecoveryView recovery =
         ExternalRecoveryEvaluator.evaluate(
             pid,
@@ -361,8 +370,9 @@ public class ExternalAutonomyService {
             detail.review(),
             detail.decisions(),
             detail.run().state(),
-            new ExternalRecoveryEvaluator.RuntimeContext(readOnly, enabled, managed, neonOnly, busy));
-    return hubService.withRecovery(detail, recovery);
+            new ExternalRecoveryEvaluator.RuntimeContext(
+                readOnly, enabled, managed, neonOnly, busy, budgetAllowsStage));
+    return hubService.withRecoveryAndBudget(detail, recovery, budgetSnapshot);
   }
 
   /**
@@ -481,6 +491,14 @@ public class ExternalAutonomyService {
       ExternalHubModels.RunDetail detail) {
     boolean readOnly = isReadOnlyProject(projectId);
     boolean managed = enabled && !readOnly && ID.matcher(allowedProject).matches() && allowedProject.equals(projectId);
+    ExternalHubModels.BudgetSnapshot budgetSnapshot =
+        hubService.budgetSnapshotForDetail(detail, allowedProject);
+    String budgetTargetStage =
+        detail.autonomy() != null && detail.autonomy().present() && !detail.autonomy().currentStage().isBlank()
+            ? detail.autonomy().currentStage()
+            : detail.run().currentStage();
+    boolean budgetAllowsStage =
+        ExternalBudgetEvaluator.isStageAllowed(budgetSnapshot, budgetTargetStage);
     return ExternalRecoveryEvaluator.evaluate(
         projectId,
         runId,
@@ -493,7 +511,8 @@ public class ExternalAutonomyService {
         detail.review(),
         detail.decisions(),
         detail.run().state(),
-        new ExternalRecoveryEvaluator.RuntimeContext(readOnly, enabled, managed, neonOnly, false));
+        new ExternalRecoveryEvaluator.RuntimeContext(
+            readOnly, enabled, managed, neonOnly, false, budgetAllowsStage));
   }
 
   private ExternalHubModels.RecoveryActionResult handleRecoveryProbeLocked(
@@ -708,6 +727,23 @@ public class ExternalAutonomyService {
       throw new ResponseStatusException(HttpStatus.CONFLICT, "未知终态必须先执行只读回查原会话，确认无结果后再决定是否重试");
     }
 
+    // SH-05：恢复重试发起前先用当前可核实预算快照检查；余额不足直接拒绝，不写无效请求、不丢失原任务。
+    ExternalHubModels.BudgetSnapshot budgetSnap =
+        hubService.budgetSnapshot(projectId, runId, allowedProject);
+    if (!ExternalBudgetEvaluator.isStageAllowed(budgetSnap, current.stage())) {
+      ExternalHubModels.BudgetPauseInfo pauseInfo =
+          ExternalBudgetEvaluator.buildPauseInfoForBlockedDispatch(
+              budgetSnap,
+              current.stage(),
+              current.stage(),
+              ExternalBudgetEvaluator.pendingStepsFromManifest(manifest, current.stage()),
+              pauseId,
+              Instant.now().toString());
+      throw new ResponseStatusException(
+          HttpStatus.CONFLICT,
+          pauseInfo.summaryMessage() + "；请先明确调整本单预算后再确认恢复");
+    }
+
     String idempotencyKey =
         "retry|" + runId + "|" + current.stage() + "|" + current.attemptNo() + "|" + pauseId;
     if (idempotencyKey.equals(context.state.path("lastRecoveryIdempotencyKey").asText(""))
@@ -918,6 +954,7 @@ public class ExternalAutonomyService {
         state.put("confirmRetry", true);
         state.put("retryStage", state.path("currentStage").asText("design"));
         state.remove("pauseReason");
+        state.remove("budgetPause");
         clearPendingDesignRecheck(state);
         saveState(context);
         event(projectId, runId, state.path("currentStage").asText("design"), "meta", "本机已显式确认恢复",
@@ -1135,6 +1172,9 @@ public class ExternalAutonomyService {
         context.state.put("currentStage", "develop");
         if (!retryAllowed(context, develop)) return;
         if (!Files.isRegularFile(worktreeFile(context), LinkOption.NOFOLLOW_LINKS)) {
+          if (!checkBudgetBeforeDispatch(context, new Action("develop", "develop", "hub", "", ""), manifest)) {
+            return;
+          }
           start(context, new Action("prepare", "develop", "hub", "", ""), manifest);
         } else if (neonOnly) {
           start(context, new Action("develop", "develop", "agy", NEON_MODEL, UUID.randomUUID().toString()), manifest);
@@ -1374,6 +1414,7 @@ public class ExternalAutonomyService {
     state.remove("pauseId");
     state.remove("pausedAt");
     state.remove("pauseReason");
+    state.remove("budgetPause");
     resetOpusReviewFallback(state);
     state.put("route", routeSummary(state));
     saveState(context);
@@ -2743,6 +2784,22 @@ public class ExternalAutonomyService {
       return;
     }
     String stageReasonCode = stage.path("reasonCode").asText("");
+    if (BUDGET_PAUSED.equals(stageReasonCode)) {
+      ExternalHubModels.BudgetSnapshot snap =
+          hubService.budgetSnapshot(context.projectId, context.runId, allowedProject);
+      if (snap != null && snap.configured() && !ExternalBudgetEvaluator.isStageAllowed(snap, stageName)) {
+        pauseForBudget(context, stageName, action, manifest, snap);
+        return;
+      }
+      pause(
+          context,
+          stageName,
+          stage.path("reason").asText("").isBlank()
+              ? "本单预算余额不足，已暂停下一次调用（保留已完成阶段与已回传分片）"
+              : stage.path("reason").asText(""),
+          BUDGET_PAUSED);
+      return;
+    }
     boolean designReadDenied = "design".equals(stageName)
         && DESIGN_READ_DENIED.equals(stageReasonCode);
     boolean quotaExhausted = quota || ("failed".equals(stageStatus) && QUOTA_EXHAUSTED.equals(stageReasonCode));
@@ -2804,7 +2861,11 @@ public class ExternalAutonomyService {
 
   private void start(Context context, Action action, JsonNode manifest, boolean forceConfirmRetry) throws IOException {
     boolean hubAction = "prepare".equals(action.action) || "collect".equals(action.action);
+    if (!hubAction && !checkBudgetBeforeDispatch(context, action, manifest)) {
+      return;
+    }
     ObjectNode state = context.state;
+    state.remove("budgetPause");
     boolean passConfirmRetry = !hubAction
         && (forceConfirmRetry
             || (state.path("confirmRetry").asBoolean(false)
@@ -2909,6 +2970,103 @@ public class ExternalAutonomyService {
     }
   }
 
+  /**
+   * SH-05 下发前软预算闸门：在所有付费模型调用发起前用当前可核实的 SH-01 账本快照检查。
+   * 未配置时直接放行；余额不足时只暂停下一次调用，保留原任务、待完成步骤与单条清晰提示，不写入 launch 占位。
+   */
+  private boolean checkBudgetBeforeDispatch(Context context, Action action, JsonNode manifest)
+      throws IOException {
+    ExternalHubModels.BudgetSnapshot snap;
+    try {
+      snap = hubService.budgetSnapshot(context.projectId, context.runId, allowedProject);
+    } catch (RuntimeException ignored) {
+      pause(context, action.stage, "预算检查异常，已暂停下发模型调用", "BUDGET_CHECK_FAILED");
+      return false;
+    }
+    if (snap == null || !snap.configured() || ExternalBudgetEvaluator.isStageAllowed(snap, action.stage)) {
+      return true;
+    }
+    pauseForBudget(context, action.stage, action.action, manifest, snap);
+    return false;
+  }
+
+  private void pauseForBudget(
+      Context context,
+      String stage,
+      String actionName,
+      JsonNode manifest,
+      ExternalHubModels.BudgetSnapshot snap)
+      throws IOException {
+    ObjectNode state = context.state;
+    state.putObject("launch");
+    List<String> pendingSteps = ExternalBudgetEvaluator.pendingStepsFromManifest(manifest, stage);
+    boolean isReview = "review".equals(stage);
+    long softLimit = snap.softLimitTokens() == null ? 0L : snap.softLimitTokens();
+    long reserve = snap.reviewReserveTokens() == null ? 0L : snap.reviewReserveTokens();
+    long used = snap.countedUsageTokens();
+    long expectedDeficit =
+        isReview ? Math.max(0L, used - softLimit) : Math.max(0L, used + reserve - softLimit);
+
+    JsonNode existingBp = state.path("budgetPause");
+    if ("paused".equals(state.path("status").asText(""))
+        && BUDGET_PAUSED.equals(state.path("reasonCode").asText(""))
+        && UUID_RE.matcher(state.path("pauseId").asText("")).matches()
+        && existingBp.isObject()
+        && stage.equals(existingBp.path("blockedStage").asText(""))
+        && existingBp.path("budgetVersionAtPause").asInt(-1) == snap.version()
+        && existingBp.path("deficitTokens").asLong(-1L) == expectedDeficit) {
+      return; // 相同状态与版本已暂停，保持唯一一条清晰提示，不重复落盘或追加事件
+    }
+
+    Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+    Instant prevPaused = parseInstant(state.path("pausedAt").asText(""));
+    if (prevPaused != null && !now.isAfter(prevPaused)) now = prevPaused.plusMillis(1);
+    String pauseId = UUID.randomUUID().toString();
+    String pausedAt = now.toString();
+    ExternalHubModels.BudgetPauseInfo info =
+        ExternalBudgetEvaluator.buildPauseInfoForBlockedDispatch(
+            snap, stage, actionName, pendingSteps, pauseId, pausedAt);
+
+    state.put("status", "paused");
+    state.put("waitingOn", "human-check");
+    state.put("currentStage", stage);
+    state.put("route", routeSummary(state));
+    state.put("pauseReason", info.summaryMessage());
+    state.put("reasonCode", BUDGET_PAUSED);
+    state.put("pauseId", pauseId);
+    state.put("pausedAt", pausedAt);
+    state.put("confirmRetry", false);
+    state.remove("retryStage");
+    ObjectNode bp = state.putObject("budgetPause");
+    bp.put("pausedAt", pausedAt);
+    bp.put("pauseId", pauseId);
+    bp.put("blockedStage", info.blockedStage());
+    bp.put("blockedAction", info.blockedAction());
+    bp.put("reasonCode", info.reasonCode());
+    bp.put("deficitTokens", info.deficitTokens());
+    bp.put("overrunTokens", info.overrunTokens());
+    bp.put("summaryMessage", info.summaryMessage());
+    bp.put("nextStep", info.nextStep());
+    bp.put("budgetVersionAtPause", info.budgetVersionAtPause());
+    com.fasterxml.jackson.databind.node.ArrayNode stepsNode = bp.putArray("pendingSteps");
+    for (String step : info.pendingSteps()) {
+      stepsNode.add(step);
+    }
+    saveState(context);
+    event(
+        context.projectId,
+        context.runId,
+        stage,
+        "meta",
+        "预算暂停：" + ExternalBudgetEvaluator.stageLabel(stage),
+        info.summaryMessage()
+            + "。待完成步骤："
+            + ExternalBudgetEvaluator.formatStepsZh(info.pendingSteps())
+            + "。"
+            + info.nextStep(),
+        BUDGET_PAUSED);
+  }
+
   private void pause(Context context, String stage, String reason, String code) throws IOException {
     Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
     Instant prevPaused = parseInstant(context.state.path("pausedAt").asText(""));
@@ -2923,6 +3081,9 @@ public class ExternalAutonomyService {
     context.state.put("pausedAt", now.toString());
     context.state.put("confirmRetry", false);
     context.state.remove("retryStage");
+    if (!BUDGET_PAUSED.equals(code)) {
+      context.state.remove("budgetPause");
+    }
     saveState(context);
     event(context.projectId, context.runId, stage, "meta", "自主调度暂停：" + code,
         reason + "。请在原工单核查；显式恢复只使用本机 CLI。", code);
@@ -2940,6 +3101,7 @@ public class ExternalAutonomyService {
     context.state.remove("pauseId");
     context.state.remove("pausedAt");
     context.state.remove("pauseReason");
+    context.state.remove("budgetPause");
     saveState(context);
     event(context.projectId, context.runId, stage, "meta", "等待人工审批",
         reason, "WAITING_APPROVAL");

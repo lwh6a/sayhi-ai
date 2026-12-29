@@ -293,6 +293,98 @@ public final class ExternalHubModels {
       boolean triggeredModelCall,
       RecoveryView recovery) {}
 
+  /** SH-05 预算快照统计口径说明（沿用 SH-01 账本同一口径）。 */
+  public record BudgetAccountingBasis(
+      String ledgerSource,
+      String unit,
+      boolean includesExecution,
+      boolean includesScheduling,
+      boolean includesCache,
+      boolean includesRetries,
+      boolean includesShardedReviews,
+      boolean includesSameRunRevisions,
+      boolean includesLinkedRevisions,
+      String dedupRule,
+      String summaryText) {}
+
+  /** SH-05 单工单预算调整留痕条目。 */
+  public record BudgetHistoryEntry(
+      int version,
+      String updatedAt,
+      String operator,
+      String source,
+      String scope,
+      Long prevSoftLimitTokens,
+      Long newSoftLimitTokens,
+      Long prevReviewReserveTokens,
+      Long newReviewReserveTokens,
+      boolean includeScheduling,
+      boolean includeLinkedRevisions,
+      String reason) {}
+
+  /** SH-05 预算暂停结构化信息（仅暂停下一次调用，保留原任务与待完成步骤）。 */
+  public record BudgetPauseInfo(
+      boolean paused,
+      String pausedAt,
+      String pauseId,
+      String blockedStage,
+      String blockedAction,
+      String reasonCode,
+      long deficitTokens,
+      long overrunTokens,
+      List<String> pendingSteps,
+      String summaryMessage,
+      String nextStep,
+      int budgetVersionAtPause) {}
+
+  /** 供应商五小时限额独立展示区（绝不混入单单软预算运算）。 */
+  public record ProviderQuota5hInfo(
+      boolean observed, String status, String resetAt, String summaryText) {}
+
+  /** SH-05 单工单可追溯软预算快照。 */
+  public record BudgetSnapshot(
+      boolean configured,
+      boolean writable,
+      String writeBlockedReason,
+      String scope,
+      String scopeRunId,
+      boolean inheritedFromParent,
+      int version,
+      String measuredAt,
+      String latestReceiptAt,
+      Long softLimitTokens,
+      Long reviewReserveTokens,
+      long knownExecutionTokens,
+      long knownSchedulingTokens,
+      long countedUsageTokens,
+      int knownReceiptCount,
+      int unconfirmedCount,
+      List<String> unconfirmedRefs,
+      boolean incompleteRecords,
+      String completeness,
+      Long remainingTotalTokens,
+      Long remainingAfterReserveTokens,
+      long overrunTokens,
+      long reserveShortfallTokens,
+      boolean nonReviewDispatchAllowed,
+      boolean reviewDispatchAllowed,
+      String status,
+      String statusLabel,
+      BudgetAccountingBasis accountingBasis,
+      BudgetPauseInfo pauseInfo,
+      ProviderQuota5hInfo providerQuota5h,
+      List<BudgetHistoryEntry> history,
+      String notice) {}
+
+  /** SH-05 单工单预算显式调整请求（绝对值 + 乐观锁版本 + 必填变更依据）。 */
+  public record BudgetUpdateRequest(
+      Long softLimitTokens,
+      Long reviewReserveTokens,
+      Boolean includeScheduling,
+      Boolean includeLinkedRevisions,
+      Integer expectedVersion,
+      String reason) {}
+
   public record RunDetail(
       ProjectView project,
       RunSummary run,
@@ -310,7 +402,49 @@ public final class ExternalHubModels {
       UsageView usage,
       AutonomyView autonomy,
       String waitingOn,
-      RecoveryView recovery) {
+      RecoveryView recovery,
+      BudgetSnapshot budget,
+      boolean readOnlyProject) {
+    public RunDetail(
+        ProjectView project,
+        RunSummary run,
+        String brief,
+        List<StageView> stages,
+        List<EventView> events,
+        List<ArtifactView> artifacts,
+        List<DiffLine> diff,
+        ReviewView review,
+        Gate gate,
+        List<DecisionView> decisions,
+        String cursor,
+        String url,
+        int eventsTotal,
+        UsageView usage,
+        AutonomyView autonomy,
+        String waitingOn,
+        RecoveryView recovery) {
+      this(
+          project,
+          run,
+          brief,
+          stages,
+          events,
+          artifacts,
+          diff,
+          review,
+          gate,
+          decisions,
+          cursor,
+          url,
+          eventsTotal,
+          usage,
+          autonomy,
+          waitingOn,
+          recovery,
+          null,
+          false);
+    }
+
     public RunDetail(
         ProjectView project,
         RunSummary run,
@@ -345,7 +479,9 @@ public final class ExternalHubModels {
           usage,
           autonomy,
           waitingOn,
-          null);
+          null,
+          null,
+          false);
     }
   }
 

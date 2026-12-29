@@ -690,8 +690,15 @@
     }
 
     function itemStatusMeta(item) {
-      if (item.canApprove) {
-        return { text: '待我审批', tone: 'approval', dot: 'dot approval' };
+      var stLow = String(item.state || '').toLowerCase();
+      var autoLow = String(item.autonomyStatus || '').toLowerCase();
+      var decided = item.approvalState === 'approved' || item.approvalState === 'rejected'
+        || stLow === 'approved' || stLow === 'rejected';
+      if (!decided && autoLow === 'paused' && String(item.reasonCode || '').toUpperCase() === 'BUDGET_PAUSED') {
+        return { text: '预算暂停', tone: 'quota', dot: 'dot warn', isBudgetPaused: true };
+      }
+      if (item.canApprove && !item.archived) {
+        return { text: '待本人审批', tone: 'approval', dot: 'dot approval-blue', isPendingApproval: true };
       }
       if (item.approvalState === 'approved') {
         return { text: '已同意', tone: 'done', dot: 'dot ok' };
@@ -703,7 +710,7 @@
         return { text: '复核需修改', tone: 'quota', dot: 'dot warn' };
       }
       if (item.bucket === 'running') {
-        var st = item.currentStage ? helpers.stageLabel(item.currentStage) + '进行中' : '进行中';
+        var st = item.currentStage ? helpers.stageLabel(item.currentStage) + '进行中' : '执行中';
         return { text: st, tone: 'run', dot: 'dot run' };
       }
       if (item.bucket === 'attention' || (item.archived && item.originalBucket === 'attention')) {
@@ -1337,7 +1344,11 @@
         nextStep = '等待当前执行阶段返回终态';
       } else if (actionables.length) {
         var firstAtt = actionables[0].item;
-        if (firstAtt.approvalState === 'changes_requested') {
+        if (String(firstAtt.reasonCode || '').toUpperCase() === 'BUDGET_PAUSED') {
+          nextStep = firstAtt.autonomyDetail
+            ? clipText(firstAtt.autonomyDetail, 120)
+            : '本单预算余额不足已暂停，请打开原工单查看差额并调整本单预算后确认恢复';
+        } else if (firstAtt.approvalState === 'changes_requested') {
           nextStep = '查看独立复核修改意见，修改补丁后重新复核';
         } else if (firstAtt.approvalState === 'review_invalid') {
           nextStep = '当前补丁缺少有效独立复核，需完成独立复核后再审批';
@@ -2058,9 +2069,12 @@
         }
         card.appendChild(diffBox);
       } else if (item.autonomyStatus === 'paused' || item.reasonCode) {
-        var noteText = String(item.reasonCode || '').toUpperCase() === 'QUOTA_5H'
-          ? '遇到五小时限额，已暂停自动推进'
-          : (item.autonomyDetail ? clipText(item.autonomyDetail, 120) : (item.autonomyStatus === 'paused' ? '自主调度已暂停，请打开工单查看原因' : ''));
+        var rcUp = String(item.reasonCode || '').toUpperCase();
+        var noteText = rcUp === 'BUDGET_PAUSED'
+          ? (item.autonomyDetail ? clipText(item.autonomyDetail, 140) : '本单预算余额不足，已暂停下一次调用')
+          : (rcUp === 'QUOTA_5H'
+            ? '遇到五小时限额，已暂停自动推进'
+            : (item.autonomyDetail ? clipText(item.autonomyDetail, 120) : (item.autonomyStatus === 'paused' ? '自主调度已暂停，请打开工单查看原因' : '')));
         if (noteText) card.appendChild(el('div', 'inbox-item-note', noteText));
       }
 

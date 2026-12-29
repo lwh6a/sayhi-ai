@@ -22,6 +22,7 @@ public final class ExternalQueueModels {
   public static final String STATUS_APPROVED = "APPROVED";
   public static final String STATUS_COMPLETED = "COMPLETED";
   public static final String STATUS_FAILED = "FAILED";
+  public static final String STATUS_BUDGET_PAUSED = "BUDGET_PAUSED";
   public static final String STATUS_ABORTED = "ABORTED";
   public static final String STATUS_REJECTED = "REJECTED";
   public static final String STATUS_NEEDS_RECONCILE = "NEEDS_RECONCILE";
@@ -46,7 +47,17 @@ public final class ExternalQueueModels {
 
   @JsonIgnoreProperties(ignoreUnknown = true)
   public record BudgetSpec(
-      Long maxTokens, Integer maxRuns, String costLimit, String note) {}
+      Long maxTokens,
+      Integer maxRuns,
+      String costLimit,
+      String note,
+      Long softLimitTokens,
+      Long reviewReserveTokens,
+      Boolean includeScheduling) {
+    public BudgetSpec(Long maxTokens, Integer maxRuns, String costLimit, String note) {
+      this(maxTokens, maxRuns, costLimit, note, null, null, null);
+    }
+  }
 
   @JsonIgnoreProperties(ignoreUnknown = true)
   public record BaseVersionSpec(String branch, String commit) {}
