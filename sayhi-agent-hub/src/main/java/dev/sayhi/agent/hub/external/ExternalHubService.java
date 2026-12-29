@@ -669,6 +669,37 @@ public class ExternalHubService {
         project.name() == null || project.name().isBlank() ? pid : project.name();
     String updatedAt = text(m, "updatedAt");
     String createdAt = text(m, "createdAt");
+    String title = text(m, "title");
+    String goalSummary = extractGoalSummary(text(m, "brief"), title);
+    boolean terminalWaiting =
+        !decidedState.isEmpty()
+            || "completed".equalsIgnoreCase(state)
+            || "discussion-complete".equalsIgnoreCase(state);
+    String waitingOn =
+        terminalWaiting
+            ? ""
+            : (autonomy.present() && !autonomy.waitingOn().isBlank()
+                ? autonomy.waitingOn()
+                : (canApprove ? "user" : ""));
+    String activeClient = "";
+    String activeModel = "";
+    String lastCompletedStage = "";
+    String lastCompletedClient = "";
+    for (ExternalHubModels.StageView sv : stages) {
+      String st = sv.status() == null ? "" : sv.status().trim().toLowerCase();
+      if ("running".equals(st) && activeClient.isEmpty()) {
+        activeClient = sv.client() == null ? "" : sv.client();
+        activeModel = sv.model() == null ? "" : sv.model();
+      }
+      if (isStageDoneStatus(st)) {
+        lastCompletedStage = sv.stage() == null ? "" : sv.stage();
+        lastCompletedClient = sv.client() == null ? "" : sv.client();
+      }
+    }
+    String autonomyAction = autonomy.present() ? autonomy.action() : "";
+    String autonomyDetail = autonomy.present() ? autonomy.detail() : "";
+    String supersededByRunId =
+        firstNonBlank(text(m, "supersededByRunId"), text(m, "supersededBy"), text(m, "successorRunId"));
 
     ExternalHubModels.InboxItem baseItem =
         new ExternalHubModels.InboxItem(
@@ -676,7 +707,7 @@ public class ExternalHubService {
             projectName,
             rid,
             shortSha(rid),
-            text(m, "title"),
+            title,
             state,
             currentStage,
             createdAt,
@@ -707,9 +738,79 @@ public class ExternalHubService {
             "",
             "",
             "",
-            stateVersion);
+            stateVersion,
+            goalSummary,
+            waitingOn,
+            activeClient,
+            activeModel,
+            lastCompletedStage,
+            lastCompletedClient,
+            autonomyAction,
+            autonomyDetail,
+            supersededByRunId);
     return new InboxEvaluation(
         baseItem, rawBucket, decidedState, activeOrQueued, eligibleForArchive, stateVersion);
+  }
+
+  private static boolean isStageDoneStatus(String status) {
+    return "done".equals(status)
+        || "completed".equals(status)
+        || "success".equals(status)
+        || "succeeded".equals(status)
+        || "finished".equals(status);
+  }
+
+  private static String firstNonBlank(String... values) {
+    if (values == null) {
+      return "";
+    }
+    for (String v : values) {
+      if (v != null && !v.isBlank()) {
+        return v.trim();
+      }
+    }
+    return "";
+  }
+
+  private static String extractGoalSummary(String brief, String title) {
+    if (brief == null || brief.isBlank()) {
+      return "";
+    }
+    String[] lines = brief.split("\\r?\\n");
+    StringBuilder kept = new StringBuilder();
+    int keptLines = 0;
+    for (String raw : lines) {
+      String line = raw == null ? "" : raw.trim().replaceFirst("^#+\\s*", "");
+      if (line.isEmpty()) {
+        if (keptLines > 0) {
+          break;
+        }
+        continue;
+      }
+      if (line.matches("^[-=*_]{3,}$")) {
+        continue;
+      }
+      String stripped = line.replaceFirst("^(?:公开需求|公开简报|需求目标|目标)[：:]\\s*", "").trim();
+      if (stripped.isEmpty()) {
+        continue;
+      }
+      if (kept.length() > 0) {
+        kept.append(' ');
+      }
+      kept.append(stripped);
+      keptLines += 1;
+      if (kept.length() >= 140 || keptLines >= 2) {
+        break;
+      }
+    }
+    String out = kept.toString().trim();
+    if (out.isEmpty()) {
+      return "";
+    }
+    if (title != null && out.equals(title.trim())) {
+      return "";
+    }
+    return out.length() > 160 ? out.substring(0, 158) + " …" : out;
   }
 
   private static boolean isValidArchive(
@@ -779,7 +880,16 @@ public class ExternalHubService {
         activeArchive.reason(),
         activeArchive.archivedAt(),
         eval.rawBucket(),
-        archivedStateVersion(eval.stateVersion(), activeArchive));
+        archivedStateVersion(eval.stateVersion(), activeArchive),
+        base.goalSummary(),
+        "",
+        base.activeClient(),
+        base.activeModel(),
+        base.lastCompletedStage(),
+        base.lastCompletedClient(),
+        base.autonomyAction(),
+        base.autonomyDetail(),
+        base.supersededByRunId());
   }
 
   /**

@@ -38,6 +38,9 @@
     inboxProjectFilter: '',
     inboxBucket: 'all',
     inboxQuery: '',
+    inboxViewMode: 'grouped',
+    inboxArchiveScope: 'active',
+    lastViewedRunKey: '',
     usageScope: 'task',
     usageTraceOpen: false,
     usageFilterRun: 'all',
@@ -1481,17 +1484,25 @@
     }
   }
 
-  function buildInboxUrl(project, bucket, query) {
+  function buildInboxUrl(project, bucket, query, viewMode, archiveScope) {
     var p = new URLSearchParams();
     if (project) p.set('project', project);
     if (bucket && bucket !== 'all') p.set('bucket', bucket);
     if (query && String(query).trim()) p.set('q', String(query).trim());
+    if (viewMode === 'flat') p.set('view', 'flat');
+    if (archiveScope === 'archived') p.set('archive', 'archived');
     var qsText = p.toString();
     return qsText ? ('/external.html?' + qsText) : '/external.html';
   }
 
   function syncInboxUrl(replace) {
-    var url = buildInboxUrl(state.inboxProjectFilter, state.inboxBucket, state.inboxQuery);
+    var url = buildInboxUrl(
+      state.inboxProjectFilter,
+      state.inboxBucket,
+      state.inboxQuery,
+      state.inboxViewMode,
+      state.inboxArchiveScope
+    );
     try {
       if (replace) history.replaceState(null, '', url);
       else history.pushState(null, '', url);
@@ -1511,6 +1522,7 @@
         timeOf: timeOf,
         statusText: statusText,
         dotClass: dotClass,
+        agentName: agentName,
         stageLabel: function (s) { return label(STAGE_LABEL, s); },
         verdictLabel: function (v) { return label(VERDICT_LABEL, v); }
       },
@@ -1526,6 +1538,8 @@
         if (filters) {
           if (typeof filters.bucket === 'string') state.inboxBucket = filters.bucket || 'all';
           if (typeof filters.query === 'string') state.inboxQuery = filters.query;
+          if (typeof filters.viewMode === 'string') state.inboxViewMode = filters.viewMode === 'flat' ? 'flat' : 'grouped';
+          if (typeof filters.archiveScope === 'string') state.inboxArchiveScope = filters.archiveScope === 'archived' ? 'archived' : 'active';
         }
         syncInboxUrl(true);
         loadInbox(true);
@@ -1533,6 +1547,8 @@
       onFilterStateChange: function (filters) {
         state.inboxBucket = (filters && filters.bucket) || 'all';
         state.inboxQuery = (filters && filters.query) || '';
+        state.inboxViewMode = (filters && filters.viewMode === 'flat') ? 'flat' : 'grouped';
+        state.inboxArchiveScope = (filters && filters.archiveScope === 'archived') ? 'archived' : 'active';
         syncInboxUrl(true);
       },
       onArchiveAction: async function (mode, payload) {
@@ -1555,7 +1571,7 @@
     return state.inbox;
   }
 
-  function enterInboxMode(projectFilter, bucket, query) {
+  function enterInboxMode(projectFilter, bucket, query, viewMode, archiveScope) {
     state.gen += 1;
     state.activeViewKey = 'inbox';
     state.projectId = '';
@@ -1573,6 +1589,8 @@
     state.inboxProjectFilter = projectFilter || '';
     state.inboxBucket = validBuckets[bucket] ? bucket : 'all';
     state.inboxQuery = query || '';
+    if (viewMode === 'flat' || viewMode === 'grouped') state.inboxViewMode = viewMode;
+    if (archiveScope === 'archived' || archiveScope === 'active') state.inboxArchiveScope = archiveScope;
     document.title = '统一收件箱 · 外部执行';
     var ctrl = ensureInboxController();
     if (ctrl) {
@@ -1580,6 +1598,9 @@
         bucket: state.inboxBucket,
         project: state.inboxProjectFilter,
         query: state.inboxQuery,
+        viewMode: state.inboxViewMode,
+        archiveScope: state.inboxArchiveScope,
+        focusRunKey: state.lastViewedRunKey,
         loading: true,
         error: ''
       });
@@ -1589,14 +1610,26 @@
   }
 
   function navigateToInbox(projectFilter, bucket, query, replace) {
-    var url = buildInboxUrl(projectFilter || '', bucket || 'all', query || '');
+    var url = buildInboxUrl(
+      projectFilter || '',
+      bucket || 'all',
+      query || '',
+      state.inboxViewMode,
+      state.inboxArchiveScope
+    );
     try {
       if (replace) history.replaceState(null, '', url);
       else history.pushState(null, '', url);
     } catch (e) {
       /* 忽略 */
     }
-    enterInboxMode(projectFilter || '', bucket || 'all', query || '');
+    enterInboxMode(
+      projectFilter || '',
+      bucket || 'all',
+      query || '',
+      state.inboxViewMode,
+      state.inboxArchiveScope
+    );
   }
 
   async function loadInbox(manual) {
@@ -1630,7 +1663,9 @@
           error: '',
           project: state.inboxProjectFilter,
           bucket: state.inboxBucket,
-          query: state.inboxQuery
+          query: state.inboxQuery,
+          viewMode: state.inboxViewMode,
+          archiveScope: state.inboxArchiveScope
         });
       }
       var c = (data && data.counts) || {};
@@ -1793,6 +1828,7 @@
     resetRun(key);
     state.projectId = projectId;
     state.runId = runId;
+    state.lastViewedRunKey = projectId + '::' + runId;
     state.activeViewKey = viewKey;
     state.pendingHash = hash || '';
     setViewMode('detail');
@@ -1872,7 +1908,17 @@
     var r = (params.get('run') || '').trim();
     var h = location.hash || '';
     if (!r) {
-      enterInboxMode(p, (params.get('bucket') || '').trim(), (params.get('q') || '').trim());
+      var v = (params.get('view') || '').trim();
+      var a = (params.get('archive') || '').trim();
+      var focus = (params.get('focus') || '').trim();
+      if (focus && p) state.lastViewedRunKey = p + '::' + focus;
+      enterInboxMode(
+        p,
+        (params.get('bucket') || '').trim(),
+        (params.get('q') || '').trim(),
+        v === 'flat' ? 'flat' : 'grouped',
+        a === 'archived' ? 'archived' : 'active'
+      );
       return;
     }
     if (!p) {
