@@ -39,6 +39,7 @@
 </nav>
 
 <main id="main">
+  <section id="queueView" class="queue-view" aria-label="长任务顺序队列（只读）" hidden></section>
   <section id="inboxView" class="inbox-view" aria-label="统一工单收件箱" hidden></section>
 
   <section id="detailError" class="card target-error-card" aria-label="目标工单不可用" hidden></section>
@@ -191,6 +192,7 @@
   </form>
 </dialog>
 
+<script src="/external-queue.js" defer></script>
 <script src="/external-inbox.js" defer></script>
 <script src="/external-atlas-data.js" defer></script>
 <script src="/external-atlas.js" defer></script>

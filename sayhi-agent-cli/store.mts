@@ -145,6 +145,9 @@ export type ProjectRecord = {
   name: string;
   externalId: string;
   createdAt: string;
+  historical?: boolean;
+  archived?: boolean;
+  readOnly?: boolean;
 };
 
 export type SessionBinding = {

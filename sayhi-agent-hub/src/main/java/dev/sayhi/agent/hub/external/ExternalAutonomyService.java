@@ -286,6 +286,30 @@ public class ExternalAutonomyService {
     }
   }
 
+  boolean isEnabled() {
+    return enabled;
+  }
+
+  String allowedProject() {
+    return allowedProject;
+  }
+
+  String gitBin() {
+    return gitBin;
+  }
+
+  Path root() {
+    return root;
+  }
+
+  synchronized boolean isRunBusyInMemory(String projectId, String runId) {
+    return contexts.containsKey(projectId + "/" + runId);
+  }
+
+  synchronized <T> T withSchedulerLock(java.util.function.Supplier<T> action) {
+    return action.get();
+  }
+
   private void processRequest(Path file) throws IOException {
     JsonNode request = readJson(file, 16384);
     String projectId = request.path("projectId").asText("");

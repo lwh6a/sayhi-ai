@@ -33,6 +33,8 @@
     queued: false,
     inbox: null,
     inboxData: null,
+    queue: null,
+    queueData: null,
     inboxLoading: false,
     inboxQueued: false,
     inboxProjectFilter: '',
@@ -1474,6 +1476,10 @@
     var isResolving = mode === 'resolving';
     var isError = mode === 'error';
     if (qs('inboxView')) qs('inboxView').hidden = !isInbox;
+    if (!isInbox && qs('queueView')) qs('queueView').hidden = true;
+    if (state.queue && state.queue.setVisible) {
+      state.queue.setVisible(isInbox);
+    }
     if (qs('detailView')) qs('detailView').hidden = !(isDetail || isResolving);
     if (qs('detailError')) qs('detailError').hidden = !isError;
     if (qs('detailNav')) qs('detailNav').hidden = !isDetail;
@@ -1509,6 +1515,23 @@
     } catch (e) {
       /* 忽略 */
     }
+  }
+
+  function ensureQueueController() {
+    if (state.queue || !window.SayHiExternalQueue || !qs('queueView')) return state.queue;
+    state.queue = window.SayHiExternalQueue.create({
+      container: qs('queueView'),
+      helpers: {
+        num: num,
+        short: short,
+        shortTime: shortTime
+      },
+      onOpenRun: function (item, hash) {
+        if (!item || !item.projectId || !item.runId) return;
+        navigateToDetail(item.projectId, item.runId, hash || '', false);
+      }
+    });
+    return state.queue;
   }
 
   function ensureInboxController() {
@@ -1646,7 +1669,12 @@
       var endpoint = filterProj
         ? ('/api/external/inbox?project=' + encodeURIComponent(filterProj))
         : '/api/external/inbox';
+      var queueEndpoint = filterProj
+        ? ('/api/external/queue?project=' + encodeURIComponent(filterProj))
+        : '/api/external/queue';
+      var queuePromise = api(queueEndpoint).catch(function () { return null; });
       var data = await api(endpoint);
+      var queueData = await queuePromise;
       if (gen !== state.gen || viewKey !== state.activeViewKey || state.viewMode !== 'inbox') {
         return;
       }
@@ -1655,6 +1683,11 @@
         return;
       }
       state.inboxData = data;
+      state.queueData = queueData;
+      var qCtrl = ensureQueueController();
+      if (qCtrl) {
+        qCtrl.setData(queueData, true);
+      }
       var ctrl = ensureInboxController();
       if (ctrl) {
         ctrl.setState({
@@ -1687,6 +1720,11 @@
           error: errMsg,
           project: state.inboxProjectFilter
         });
+      }
+      if (e.status === 403 || e.status === 400) {
+        state.queueData = null;
+        var qCtrlErr = ensureQueueController();
+        if (qCtrlErr) qCtrlErr.setData(null, false);
       }
       setStatus(errMsg, true);
     } finally {

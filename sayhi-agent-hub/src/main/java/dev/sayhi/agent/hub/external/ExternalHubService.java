@@ -144,6 +144,43 @@ public class ExternalHubService {
     return root != null;
   }
 
+  Path root() {
+    return root;
+  }
+
+  String primaryProjectId() {
+    return projectId;
+  }
+
+  boolean isExtraProject(String pid) {
+    return pid != null && extraProjectIds.contains(pid);
+  }
+
+  boolean isAllowedProject(String pid) {
+    return isProjectAllowed(pid);
+  }
+
+  void requireQueueProjectAccess(String filterPid) {
+    requireEnabled();
+    String trimmed = filterPid == null ? "" : filterPid.trim();
+    if (!trimmed.isEmpty()) {
+      checkProjectAccess(trimmed);
+    }
+  }
+
+  Optional<JsonNode> readProjectRecord(String pid) {
+    if (root == null || pid == null || !ID.matcher(pid).matches()) {
+      return Optional.empty();
+    }
+    try {
+      Path projectsDir = safeResolve("projects");
+      Path file = safeChild(projectsDir, pid + ".json");
+      return Optional.of(readJson(file));
+    } catch (RuntimeException ignored) {
+      return Optional.empty();
+    }
+  }
+
   public String reason() {
     if (root != null) {
       return "已启用";

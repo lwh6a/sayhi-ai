@@ -4,8 +4,10 @@ import jakarta.servlet.http.HttpServletRequest;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.List;
 import java.util.regex.Pattern;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -27,9 +29,16 @@ public class ExternalHubController {
       Pattern.compile("^(127\\.0\\.0\\.1|localhost|\\[::1\\])(:\\d{1,5})?$");
 
   private final ExternalHubService service;
+  private final ExternalQueueService queueService;
 
   public ExternalHubController(ExternalHubService service) {
+    this(service, null);
+  }
+
+  @Autowired
+  public ExternalHubController(ExternalHubService service, ExternalQueueService queueService) {
     this.service = service;
+    this.queueService = queueService;
   }
 
   /** 仅允许本机回环 Host 与实际来源，且带 Origin 时必须同源。 */
@@ -89,6 +98,25 @@ public class ExternalHubController {
       @RequestParam(name = "project", required = false) String projectId) {
     guard(request);
     return service.inbox(projectId);
+  }
+
+  /** 长任务顺序队列只读视图；不触发模型、不创建工单、不改状态，拒绝越权切换项目。 */
+  @GetMapping("/api/external/queue")
+  public ExternalQueueModels.QueueView queue(
+      HttpServletRequest request,
+      @RequestParam(name = "project", required = false) String projectId) {
+    guard(request);
+    if (queueService == null) {
+      service.requireQueueProjectAccess(projectId);
+      return new ExternalQueueModels.QueueView(
+          Instant.now().toString(),
+          service.primaryProjectId(),
+          false,
+          List.of(),
+          new ExternalQueueModels.QueueCounts(0, 0, 0, 0, 0, 0, 0, 0),
+          List.of());
+    }
+    return queueService.queueView(projectId);
   }
 
   @GetMapping("/api/external/projects/{projectId}/runs")

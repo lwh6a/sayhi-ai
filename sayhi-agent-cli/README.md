@@ -448,3 +448,85 @@ node "$CLI" hooks uninstall --project "$P" --cwd /绝对路径/workspace   # 只
 
 - **严格基于 `parentRunId` 归组**：统一收件箱（`/external.html`）默认按「按需求分组」展示，仅在同一已授权项目内依据明确的 `parentRunId` 组装根需求与多层子工单树，支持一键切换「平铺清单」并保留项目筛选、状态分桶、搜索、轮询刷新、详情深链与手动展开状态。绝不按标题、简报线索或时间猜测归属，也不逐单读取详情；无父标识的等待单、父单不存在、跨项目指向或循环引用均保持独立可追溯并标注核对提示。
 - **需求卡片、待批防隐藏与归档隔离**：需求卡片基于收件箱已有只读字段优先列出目标、当前处理、最近完成、下一步与待你处理，默认折叠历史关联子单并保留原始 `waiting` 状态、归档原因与明确有依据的后继链接；未归档与已归档分区严格隔离，跨归档边界仅以只读上下文头呈现且不重复计数。任何真实待审批或异常子单均在卡片「待你处理」区或顶部提示条中保留直达原工单的操作入口，严格定位子单本身，不由根单代批；用量明细继续以 SH-01 单单/整组账本为准，不在收件箱自行相加多单 Token。
+
+## 长任务顺序队列（SH-03，默认关闭、可控接力）
+
+队列草稿与状态独立保存在 `<SAYHI_EXTERNAL_DIR>/queue/`，不污染原收件箱计数与分组；仅在配置的主项目与已授权仓库生效，历史项目严禁执行。创建草稿、查看列表、刷新页面或重启 Hub 均不会启动草稿或产生收费调用；原有单工单 `autonomy submit` 在队列关闭或暂停时照常可用。
+
+### 常用可复制命令
+
+```bash
+CLI=/绝对路径/sayhi-agent-cli/cli.mts
+P=myproj
+
+# 1) 仅保存本地草稿（不入队、不启动模型、零计费）
+node "$CLI" queue draft --project "$P" --id task-a \
+  --title "任务 A：基础能力改造" --goal "完成 A 的公开目标" \
+  --scope "限定模块范围" --deliverables "补丁与简短说明" \
+  --priority high --budget-runs 1 --base-branch main --base-commit <40位基线SHA>
+
+# 依赖 A 实际合入的任务 B，以及独立任务 C
+node "$CLI" queue draft --project "$P" --id task-b \
+  --title "任务 B：基于 A 扩展" --goal "等待 A 合入后继续实现 B" \
+  --scope "模块 B" --depends-on task-a:MERGED --priority normal --base-branch main
+node "$CLI" queue draft --project "$P" --id task-c \
+  --title "任务 C：独立改动" --goal "与 A/B 独立的需求 C" \
+  --scope "模块 C" --priority normal --base-branch main --base-commit <40位基线SHA>
+
+# 2) 显式幂等入队（同标识/同键重复提交同内容只保留 1 项；不同内容直接报错拒绝覆盖）
+node "$CLI" queue submit --project "$P" --id task-a
+node "$CLI" queue submit --project "$P" --id task-b
+node "$CLI" queue submit --project "$P" --id task-c
+
+# 3) 只读查看队列与单条详情（不触发执行）
+node "$CLI" queue list --project "$P"
+node "$CLI" queue show --project "$P" --id task-a
+
+# 4) 显式开启持续顺序领取，或只单次领取 1 条就绪任务
+node "$CLI" queue enable --project "$P"
+# 或：node "$CLI" queue claim --project "$P"
+
+# 5) 暂停/恢复领取新任务、撤回未领取项
+node "$CLI" queue pause --project "$P" --reason "先处理线上紧急单"
+node "$CLI" queue resume --project "$P"
+node "$CLI" queue withdraw --project "$P" --id task-c --reason "暂缓"
+
+# 6) 人工合入 A 后登记可核对合入提交（Hub 仍会核对仓库真实 HEAD/祖先与基线，不猜测）
+node "$CLI" queue mark-merged --project "$P" --id task-a --commit <实际合入后的40位SHA> --branch main
+# 若 B 的声明基线因 A 合入已变化，人工核对后显式更新 B 基线（系统绝不偷偷改基线）
+node "$CLI" queue update-base --project "$P" --id task-b --base-commit <当前HEAD的40位SHA> --base-branch main
+
+# 7) 异常中断停在待核对（NEEDS_RECONCILE）时，人工核对收口（绝不自动重跑收费步骤）
+node "$CLI" queue reconcile --project "$P" --id task-a --action check
+# 若已人工确认外部未收到请求：
+node "$CLI" queue reconcile --project "$P" --id task-a --action withdraw
+```
+
+### 状态说明与边界区分
+
+| 状态 | 含义 | 说明 |
+| --- | --- | --- |
+| `DRAFT` 草稿 | 仅保存在本地 | 不会自动入队或执行，刷新、重启零计费 |
+| `QUEUED` 排队中 | 已显式入队，等待领取 | 队列开启且未暂停、仓库空闲时按优先级与入队顺序领取 |
+| `BLOCKED` 等待前置条件 | 前置依赖未实际合入、基线变化、预算受限或历史项目 | 释放执行槽，不无故堵住其他独立候选 |
+| `RUNNING` 正在执行 | 已持久化关联并交给既有渠道 | 可在工作台点开原工单、SH-01 用量与审批 |
+| `AWAITING_APPROVAL` 待本人审批 | 已通过独立复核，等待本人审批 | 依赖它的下游 B 仍保持阻塞，直到实际合入并核对基线 |
+| `APPROVED` 已同意（待合入） | 本人已审批同意但尚无实际合入证据 | 仍不放行需要 `MERGED` 的下游 B |
+| `NEEDS_RECONCILE` 待人工核对 | 领取占位后中断且无法确认下游是否收到 | 停在核对，绝不超时猜测重试 |
+| `WITHDRAWN` 已撤回 | 未领取前已显式撤回 | 不会再被领取 |
+
+- **区分「暂停领取 / 撤回未领取」与「中止当前执行」**：`queue pause` 仅暂停领取新任务，`queue withdraw` 仅撤回尚未领取的 `DRAFT`/`QUEUED`/`BLOCKED` 任务，二者**均不会中止**正在执行的工单；正在执行的调用如需处置，仍沿用原单工单流程（核查原工单进程后使用 `run resume` / `autonomy retry`）。
+- **合入登记与人工确认范围**：保留人工登记（`queue mark-merged`），不做自动合并或完整补丁等价性判定；Hub 仅核验领取基准有效、分支匹配且登记提交严格晚于并包含领取基准并在当前 `HEAD` 可达，人工登记前须确认该提交确实包含已审批改动、未误填旧提交或无关提交且已合入目标分支。
+- **预算诚实边界**：当前仅在领取前按运行次数上限（`--budget-runs`）与项目级累计已观测 Token 阈值（`sayhi.hub.queue.max-project-tokens`）检查；单任务 Token 上限（`--budget-tokens`）与精确费用上限（`--budget-cost`）因底层不支持运行中硬截断，Hub 将在领取前返回 `BUDGET_UNSUPPORTED` 阻止执行并跳过，绝不静默突破。
+
+### 安全回退方法（一键退回纯单工单模式）
+
+```bash
+# 1) 暂停并关闭项目队列自动领取（不影响正在运行的工单与历史审批）
+node "$CLI" queue pause --project "$P" --reason "回退到单工单模式"
+node "$CLI" queue disable --project "$P"
+# 2) 按需撤回队列中尚未领取的任务
+node "$CLI" queue withdraw --project "$P" --id <未领取任务ID>
+# 3) 继续照常使用原单工单提交，无需重启 Hub
+node "$CLI" autonomy submit --project "$P" --title "单工单需求" --brief-file - < brief.txt
+```

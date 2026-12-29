@@ -69,6 +69,7 @@ import {
   verifyWorktreeStatic,
 } from './autonomy.mts';
 import { isStrictLowerUuid, verifyAgyNativeDesignReadDenial } from './agy-design-denial-evidence.mts';
+import { cmdQueue } from './queue.mts';
 
 // stdout 只用于脱敏后的完整回复与结构化数据；URL、状态与错误一律走 stderr。
 const out = errOut;
@@ -98,6 +99,21 @@ const HELP = `sayhi-agent —— 外部执行时间线 CLI（与内部角色群�
   autonomy inspect-design --project P --run R [--json]
   run status --project P --run R [--json]
   run events --project P --run R [--jsonl]
+
+顺序队列（默认关闭，不自动启动草稿，不影响单工单 autonomy submit）
+  queue draft    --project P [--id 任务ID] --title 标题 (--goal 目标|--goal-file -) [--scope 范围] \\
+                 [--depends-on ID[:MERGED|COMPLETED],...] [--priority high|normal|low] [--deliverables 交付物] \\
+                 [--budget-tokens N] [--budget-runs N] [--budget-cost 金额] [--base-branch B] [--base-commit SHA] [--repo R] [--update]
+  queue submit   --project P --id 任务ID [--key 幂等键]     # 显式幂等入队（同键不同内容拒绝覆盖）
+  queue list     --project P [--json]                       # 只读查看队列与控制状态
+  queue show     --project P --id 任务ID [--json]           # 只读查看单条队列任务
+  queue withdraw --project P --id 任务ID [--reason 原因]    # 仅撤回未领取项（不中止正在执行的工单）
+  queue enable | disable --project P                        # 显式开启/关闭队列自动顺序领取
+  queue pause  | resume  --project P [--reason 原因]        # 暂停/恢复领取新任务（不中止当前执行）
+  queue claim    --project P                                # 显式请求 Hub 单次领取下一条就绪任务
+  queue mark-merged --project P --id 任务ID --commit <SHA>  # 人工合入后登记可核对合入提交
+  queue update-base --project P --id 任务ID --base-commit <SHA> [--base-branch B]
+  queue reconcile   --project P --id 任务ID --action check|withdraw
 
 产物与导入
   artifact add --project P --run R --kind design|patch|summary|review --stage S --file -|<绝对路径> [--label 名称]
@@ -2488,6 +2504,18 @@ async function main(): Promise<void> {
     return fail(`未知子命令 run ${sub}`);
   }
   if (cmd === 'autonomy') return await cmdAutonomy(args);
+  if (cmd === 'queue') {
+    return await cmdQueue(
+      {
+        fail,
+        opt,
+        need,
+        readInput,
+        maxPromptBytes: MAX_PROMPT_BYTES,
+      },
+      args,
+    );
+  }
   if (cmd === 'artifact') {
     if (args.positional[1] === 'add') return await cmdArtifactAdd(args);
     return fail('用法：artifact add ...');
