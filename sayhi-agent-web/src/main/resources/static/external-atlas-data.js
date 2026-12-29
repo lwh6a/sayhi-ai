@@ -1189,7 +1189,7 @@
       loops.length, wholeUsage.byAgent.length, wholeUsage.scope, reviewSummary.verdict, reviewSummary.blocking, reviewSummary.unconfirmedChildren,
       approvalSummary.gateReady, approvalSummary.decisions.length, sit.decided ? sit.decided.decision : '',
       relatedRuns.map(function (r) { return [r.runId, r.state, r.hasValidReceipt, r.gateReady, r.receiptStatus]; }),
-      designResume ? designResume.dispatchBadge : '', trimStr(run.title), wholeUsage.executionCache, wholeUsage.schedulingCache, reviewSummary.present
+      designResume ? designResume.dispatchBadge : '', trimStr(run.title), wholeUsage.executionCache, wholeUsage.schedulingCache, wholeUsage.latestReceiptAt || '', reviewSummary.present
     ];
 
     return {
@@ -1238,6 +1238,94 @@
 
   function computeWholeUsage(d, aggregate, sortedEvents, reviewCoverage) {
     var hasAggUsage = !!(aggregate && aggregate.usage && ((aggregate.runs && aggregate.runs.length > 1) || (aggregate.warnings && aggregate.warnings.length)));
+    var ledger = hasAggUsage
+      ? (aggregate && aggregate.usage && aggregate.usage.ledger)
+      : (d && d.usage && d.usage.ledger);
+    if (ledger && ledger.execution && ledger.scheduling) {
+      var lExec = ledger.execution;
+      var lSched = ledger.scheduling;
+      var lExecKnown = lExec.status === 'KNOWN' || lExec.status === 'REPORTED_ZERO';
+      var lSchedKnown = lSched.status === 'KNOWN' || lSched.status === 'REPORTED_ZERO';
+      var lExecTotal = lExecKnown ? Math.round(Number(lExec.totalTokens || 0)) : 0;
+      var lSchedTotal = lSchedKnown ? Math.round(Number(lSched.totalTokens || 0)) : 0;
+      var lExecRows = Number(lExec.knownCount || 0) + Number(lExec.reportedZeroCount || 0);
+      var lSchedRows = Number(lSched.knownCount || 0) + Number(lSched.reportedZeroCount || 0);
+      var lExecMissing = Number(lExec.unknownCount || 0);
+      var lSchedMissing = Number(lSched.unknownCount || 0);
+      var lExecCache = 0;
+      var lSchedCache = 0;
+      var lByMap = Object.create(null);
+      var lByList = [];
+      var lEntries = ledger.entries || [];
+      for (var le = 0; le < lEntries.length; le += 1) {
+        var ent = lEntries[le];
+        if (!ent) continue;
+        var isSc = ent.category === 'scheduling';
+        var ak = agentKeyOf(ent.actor) || 'unknown';
+        var an = ent.actor || (isSc ? 'Codex' : '未知执行器');
+        var mn = trimStr(ent.model);
+        var mk = (isSc ? 'sched:' : 'exec:') + ak + ':' + (mn || '未上报模型');
+        if (!lByMap[mk]) {
+          lByMap[mk] = {
+            key: mk,
+            agentKey: ak,
+            agentName: an,
+            model: mn,
+            isScheduling: isSc,
+            knownRows: 0,
+            unreportedRows: 0,
+            total: 0,
+            input: 0,
+            output: 0,
+            cacheRead: 0,
+            cacheCreation: 0,
+            cacheTotal: 0
+          };
+          lByList.push(lByMap[mk]);
+        }
+        var ar = lByMap[mk];
+        if (ent.status === 'KNOWN' || ent.status === 'REPORTED_ZERO') {
+          var tot = Math.round(Number(ent.totalTokens || 0));
+          var cr = ent.breakdownTrusted ? Math.round(Number(ent.cacheReadTokens || 0)) : 0;
+          var cw = ent.breakdownTrusted ? Math.round(Number(ent.cacheWriteTokens || 0)) : 0;
+          var cSum = Math.min(tot, cr + cw);
+          ar.knownRows += 1;
+          ar.total += tot;
+          ar.cacheRead += cr;
+          ar.cacheCreation += cw;
+          ar.cacheTotal += cSum;
+          if (isSc) lSchedCache += cSum;
+          else lExecCache += cSum;
+        } else {
+          ar.unreportedRows += 1;
+        }
+      }
+      lByList.sort(function (a, b) {
+        if (a.isScheduling !== b.isScheduling) return a.isScheduling ? 1 : -1;
+        return b.total - a.total;
+      });
+      return {
+        executionKnown: lExecKnown,
+        executionStatus: lExec.status,
+        executionTotal: lExecTotal,
+        executionCache: Math.min(lExecTotal, lExecCache),
+        executionRows: lExecRows,
+        executionMissing: lExecMissing,
+        schedulingKnown: lSchedKnown,
+        schedulingStatus: lSched.status,
+        schedulingTotal: lSchedTotal,
+        schedulingCache: Math.min(lSchedTotal, lSchedCache),
+        schedulingRows: lSchedRows,
+        schedulingMissing: lSchedMissing,
+        unreportedCount: Number(ledger.unknownCount || (lExecMissing + lSchedMissing)),
+        hasAnyKnown: lExecKnown || lSchedKnown,
+        grandTotal: lExecTotal + lSchedTotal,
+        byAgent: lByList,
+        scope: 'ledger',
+        scopeLabel: hasAggUsage ? ('整组 ' + Number(ledger.runCount || 1) + ' 单') : '整单',
+        latestReceiptAt: trimStr(ledger.latestReceiptAt)
+      };
+    }
     var execKnown = false;
     var execTotal = 0;
     var execCache = 0;

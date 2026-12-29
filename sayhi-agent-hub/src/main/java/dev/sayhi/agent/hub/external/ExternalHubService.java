@@ -49,8 +49,6 @@ public class ExternalHubService {
   private static final Pattern DECISION_FILE = Pattern.compile("^[0-9a-f]{64}\\.json$");
   private static final int MAX_ARCHIVE_REASON_LENGTH = 300;
   private static final List<String> STAGES = List.of("design", "develop", "review");
-  private static final List<String> CLIENTS =
-      List.of("Codex", "Claude Code", "MiniMax Code", "Antigravity");
   private static final Set<String> EVENT_TYPES =
       Set.of("meta", "message", "tool", "step", "terminal", "file", "handoff", "review");
   private static final ExternalHubModels.EventView SKIPPED_EVENT =
@@ -2213,46 +2211,6 @@ public class ExternalHubService {
     return terminalEvent(e);
   }
 
-  /** 同一原生会话同一阶段只保留最近一条真实终态；review 与 terminal 不双算。 */
-  private static List<ExternalHubModels.EventView> finalEvents(List<ExternalHubModels.EventView> all) {
-    Map<String, ExternalHubModels.EventView> picked = new LinkedHashMap<>();
-    for (ExternalHubModels.EventView e : all) {
-      if (!isFinalEvent(e) || e.tokens() == null || !e.tokens().known() || isCodexMeter(e)) {
-        continue; // 未知用量仍有终态语义，但不进入已知用量聚合。
-      }
-      String key =
-          e.sessionId().isEmpty() ? "id:" + e.eventId() : "s:" + e.sessionId() + "\n" + stageOf(e);
-      ExternalHubModels.EventView old = picked.get(key);
-      if (old == null || e.time().compareTo(old.time()) >= 0) {
-        picked.put(key, e);
-      }
-    }
-    return new ArrayList<>(picked.values());
-  }
-
-  /** Codex 计量按 eventId 去重：同一请求与 attempt 只计一次，不因同会话被合并。 */
-  private static List<ExternalHubModels.EventView> codexMeters(List<ExternalHubModels.EventView> all) {
-    Map<String, ExternalHubModels.EventView> picked = new LinkedHashMap<>();
-    for (ExternalHubModels.EventView e : all) {
-      if (!isCodexMeter(e)) {
-        continue;
-      }
-      String key =
-          e.eventId().isBlank()
-              ? ("k:" + e.time() + "\n" + e.attemptId() + "\n" + e.sessionId())
-              : ("id:" + e.eventId());
-      ExternalHubModels.EventView old = picked.get(key);
-      if (old == null
-          || ((old.tokens() == null || !old.tokens().known())
-              && e.tokens() != null
-              && e.tokens().known())) {
-        // 同一 eventId 同时出现未知与已知记录时，已知记录优先，不能因先后顺序丢失真实用量。
-        picked.put(key, e);
-      }
-    }
-    return new ArrayList<>(picked.values());
-  }
-
   private static final class Sum {
     long total;
     long input;
@@ -2276,59 +2234,6 @@ public class ExternalHubService {
   private static ExternalHubModels.TokenView view(Sum s, String note) {
     return new ExternalHubModels.TokenView(
         true, s.total, s.input, s.output, s.cacheRead, s.cacheCreation, s.cacheIncluded, note);
-  }
-
-  private static ExternalHubModels.TokenView unknown() {
-    return new ExternalHubModels.TokenView(false, 0, 0, 0, 0, 0, false, "用量未知");
-  }
-
-  private static ExternalHubModels.UsageView usageOf(
-      List<ExternalHubModels.EventView> finals,
-      List<ExternalHubModels.EventView> meters,
-      boolean codexCaptured) {
-    List<ExternalHubModels.UsageRow> rows = new ArrayList<>();
-    Sum all = new Sum();
-    Map<String, Sum> byAgent = new LinkedHashMap<>();
-    for (String c : CLIENTS) {
-      byAgent.put(c, new Sum());
-    }
-    for (ExternalHubModels.EventView e : finals) {
-      ExternalHubModels.TokenView t = e.tokens();
-      String agent = canonicalAgent(e.agent());
-      add(all, t);
-      add(byAgent.computeIfAbsent(agent.isBlank() ? "未知 Agent" : agent, k -> new Sum()), t);
-      rows.add(
-          new ExternalHubModels.UsageRow(
-              agent,
-              stageOf(e),
-              e.sessionId(),
-              e.model(),
-              "import".equals(e.provenance()),
-              e.time(),
-              t));
-    }
-    for (ExternalHubModels.EventView e : meters) {
-      if (e.tokens() == null || !e.tokens().known()) {
-        continue; // 未知不计入，也不置零
-      }
-      ExternalHubModels.TokenView t = e.tokens();
-      String agent = canonicalAgent(e.agent());
-      add(all, t);
-      add(byAgent.computeIfAbsent(agent.isBlank() ? "未知 Agent" : agent, k -> new Sum()), t);
-      rows.add(
-          new ExternalHubModels.UsageRow(
-              agent, e.stage(), e.sessionId(), e.model(), "import".equals(e.provenance()), e.time(), t));
-    }
-    rows.sort(Comparator.comparing(ExternalHubModels.UsageRow::time));
-    List<ExternalHubModels.AgentUsage> agents = new ArrayList<>();
-    for (Map.Entry<String, Sum> en : byAgent.entrySet()) {
-      Sum s = en.getValue();
-      agents.add(
-          new ExternalHubModels.AgentUsage(
-              en.getKey(), s.rows > 0, s.rows > 0 ? view(s, "") : unknown(), s.rows));
-    }
-    ExternalHubModels.TokenView sum = all.rows > 0 ? view(all, "") : unknown();
-    return new ExternalHubModels.UsageView(sum, rows, rows.size(), agents, codexCaptured);
   }
 
   private static boolean currentReview(Bundle bundle) {
@@ -2868,33 +2773,8 @@ public class ExternalHubService {
     } finally {
       eventsTruncated.remove();
     }
-    List<ExternalHubModels.EventView> finals = finalEvents(all);
-    List<ExternalHubModels.EventView> meters = codexMeters(all);
-    boolean codexCaptured = !meters.isEmpty();
-    ExternalHubModels.UsageView usage = usageOf(finals, meters, codexCaptured);
-    if (incompleteRecords) {
-      ExternalHubModels.TokenView total = usage.total();
-      String warn = "有记录未显示，本页用量可能不全";
-      String note =
-          total.note() == null || total.note().isBlank()
-              ? warn
-              : total.note().contains(warn) ? total.note() : total.note() + "；" + warn;
-      usage =
-          new ExternalHubModels.UsageView(
-              new ExternalHubModels.TokenView(
-                  total.known(),
-                  total.total(),
-                  total.input(),
-                  total.output(),
-                  total.cacheRead(),
-                  total.cacheCreation(),
-                  total.cacheIncluded(),
-                  note),
-              usage.rows(),
-              usage.terminals(),
-              usage.agents(),
-              usage.codexCaptured());
-    }
+    List<ExternalHubModels.EventView> finals =
+        ExternalUsageLedgerBuilder.knownFinalEvents(pid, rid, all);
     Bundle bundle = review(runDir, m, all);
     boolean reviewPassed = currentReviewPassed(bundle);
     boolean reviewChanges = currentReviewChanges(bundle);
@@ -2977,6 +2857,20 @@ public class ExternalHubService {
     } else {
       waitingOn = bundle.gate().ready() || "awaiting-approval".equals(state) ? "user" : "";
     }
+    boolean archived = isRunArchivedReadOnly(pid, rid, m, bundle, decidedState, state);
+    Long budgetLimit = readOptionalBudgetTokens(m);
+    ExternalHubModels.UsageView usage =
+        ExternalUsageLedgerBuilder.buildSingleUsage(
+            new ExternalUsageLedgerBuilder.RunInput(
+                pid,
+                rid,
+                text(m, "title"),
+                false,
+                archived,
+                incompleteRecords,
+                budgetLimit,
+                stages,
+                all));
     return new ExternalHubModels.RunDetail(
         project,
         summary(pid, rid, m, state, currentStage),
@@ -2996,107 +2890,81 @@ public class ExternalHubService {
         waitingOn);
   }
 
+  private boolean isRunArchivedReadOnly(
+      String pid,
+      String rid,
+      JsonNode m,
+      Bundle bundle,
+      String decidedState,
+      String state) {
+    Optional<ExternalInboxArchiveStore.ArchiveRecord> loaded = archiveStore.read(pid, rid);
+    if (loaded.isEmpty()) {
+      return false;
+    }
+    ExternalInboxArchiveStore.ArchiveRecord rec = loaded.get();
+    if (!pid.equals(rec.projectId())
+        || !rid.equals(rec.runId())
+        || !"attention".equals(rec.originalBucket())) {
+      return false;
+    }
+    if (!decidedState.isEmpty()
+        || bundle.gate().ready()
+        || "running".equalsIgnoreCase(state)
+        || !text(m, "activeAttemptId").isBlank()) {
+      return false;
+    }
+    try {
+      Path runDir = safeResolve("projects", pid, "runs", rid);
+      InboxEvaluation eval = evaluateInboxItem(findProjectView(pid), rid, runDir);
+      return isValidArchive(eval, rec);
+    } catch (RuntimeException ignored) {
+      return false;
+    }
+  }
+
+  private static Long readOptionalBudgetTokens(JsonNode m) {
+    if (m == null) {
+      return null;
+    }
+    JsonNode v = m.path("budgetTokens");
+    if (v.isIntegralNumber() && v.asLong(-1L) >= 0L) {
+      return v.asLong();
+    }
+    return null;
+  }
+
   // ---------- 同项目单层主/子任务只读汇总 ----------
-
-  private record OwnedEvent(String runId, ExternalHubModels.EventView event) {}
-
-  private record AggregateSelection(
-      List<ExternalHubModels.EventView> execution,
-      List<ExternalHubModels.EventView> scheduling,
-      int executionMissing,
-      int schedulingMissing,
-      int dedupedCount) {}
 
   private static ExternalHubModels.AggregateRun aggregateRun(ExternalHubModels.RunDetail d) {
     return new ExternalHubModels.AggregateRun(d.run(), d.gate(), d.url() + "#approval", d.eventsTotal());
   }
 
-  private static String aggregateFinalKey(OwnedEvent owned) {
-    ExternalHubModels.EventView e = owned.event();
-    return e.sessionId().isEmpty()
-        ? "id:" + owned.runId() + "\n" + e.eventId()
-        : "s:" + e.sessionId() + "\n" + stageOf(e);
-  }
-
-  /** 与单 run 的 finalEvents/codexMeters 同口径；无会话终态额外绑定 runId，避免跨 run 误合并。 */
-  private static AggregateSelection aggregateSelection(List<OwnedEvent> all) {
-    Map<String, OwnedEvent> knownFinals = new LinkedHashMap<>();
-    Map<String, OwnedEvent> unknownFinals = new LinkedHashMap<>();
-    List<ExternalHubModels.EventView> plain = new ArrayList<>();
-    int rawFinals = 0;
-    int rawMeters = 0;
-    for (OwnedEvent owned : all) {
-      ExternalHubModels.EventView e = owned.event();
-      plain.add(e);
-      if (isCodexMeter(e)) {
-        rawMeters += 1;
-        continue;
-      }
-      if (!isFinalEvent(e)) {
-        continue;
-      }
-      rawFinals += 1;
-      String key = aggregateFinalKey(owned);
-      if (e.tokens() == null || !e.tokens().known()) {
-        unknownFinals.put(key, owned);
-        continue;
-      }
-      OwnedEvent old = knownFinals.get(key);
-      if (old == null || e.time().compareTo(old.event().time()) >= 0) {
-        knownFinals.put(key, owned);
-      }
-    }
-    unknownFinals.keySet().removeAll(knownFinals.keySet());
-    List<ExternalHubModels.EventView> execution = new ArrayList<>();
-    for (OwnedEvent owned : knownFinals.values()) {
-      execution.add(owned.event());
-    }
-    List<ExternalHubModels.EventView> scheduling = codexMeters(plain);
-    int schedulingMissing = 0;
-    for (ExternalHubModels.EventView e : scheduling) {
-      if (e.tokens() == null || !e.tokens().known()) {
-        schedulingMissing += 1;
-      }
-    }
-    int uniqueFinals = knownFinals.size() + unknownFinals.size();
-    int deduped = Math.max(0, rawFinals - uniqueFinals + rawMeters - scheduling.size());
-    return new AggregateSelection(
-        execution, scheduling, unknownFinals.size(), schedulingMissing, deduped);
-  }
-
-  private static ExternalHubModels.AggregateTokenBucket aggregateBucket(Sum sum, boolean cacheIncluded) {
-    String note =
-        cacheIncluded
-            ? "输入含缓存读；去除缓存读=input-cacheRead，不重复相加"
-            : "输入不含缓存读；去除缓存读=input";
-    return new ExternalHubModels.AggregateTokenBucket(
-        cacheIncluded,
-        sum.rows > 0 ? view(sum, note) : unknown(),
-        sum.rows > 0 ? sum.input - (cacheIncluded ? sum.cacheRead : 0) : 0,
-        sum.rows);
-  }
-
-  private static List<ExternalHubModels.AggregateTokenBucket> aggregateBuckets(
-      List<ExternalHubModels.EventView> events) {
-    Sum included = new Sum();
-    Sum excluded = new Sum();
-    for (ExternalHubModels.EventView e : events) {
-      if (e.tokens() == null || !e.tokens().known()) {
-        continue;
-      }
-      add(e.tokens().cacheIncluded() ? included : excluded, e.tokens());
-    }
-    return List.of(aggregateBucket(included, true), aggregateBucket(excluded, false));
-  }
-
-  private static ExternalHubModels.AggregateUsage aggregateUsage(List<OwnedEvent> all) {
-    AggregateSelection selection = aggregateSelection(all);
-    return new ExternalHubModels.AggregateUsage(
-        aggregateBuckets(selection.execution()),
-        aggregateBuckets(selection.scheduling()),
-        selection.executionMissing(),
-        selection.schedulingMissing(),
-        selection.dedupedCount());
+  private static ExternalUsageLedgerBuilder.RunInput toLedgerInput(
+      ExternalHubModels.RunDetail detail, boolean isChildRun) {
+    ExternalHubModels.UsageLedger existing =
+        detail.usage() == null ? null : detail.usage().ledger();
+    boolean archived =
+        existing != null
+            && existing.entries() != null
+            && existing.entries().stream().anyMatch(ExternalHubModels.UsageTraceEntry::archived);
+    boolean incomplete =
+        existing != null
+            && existing.reconciliation() != null
+            && existing.reconciliation().incompleteRecords();
+    Long budgetLimit =
+        existing != null && existing.budget() != null && existing.budget().configured()
+            ? existing.budget().limitTokens()
+            : null;
+    return new ExternalUsageLedgerBuilder.RunInput(
+        detail.project() == null ? "" : detail.project().projectId(),
+        detail.run().runId(),
+        detail.run().title(),
+        isChildRun,
+        archived,
+        incomplete,
+        budgetLimit,
+        detail.stages(),
+        detail.events());
   }
 
   public ExternalHubModels.RunAggregate aggregate(String pid, String rid) {
@@ -3141,11 +3009,11 @@ public class ExternalHubService {
     Set<String> visited = new java.util.HashSet<>();
     visited.add(rid);
     List<ExternalHubModels.AggregateRun> runs = new ArrayList<>();
-    List<OwnedEvent> ownedEvents = new ArrayList<>();
+    List<ExternalUsageLedgerBuilder.RunInput> ledgerInputs = new ArrayList<>();
     List<ExternalHubModels.AggregateEvent> timeline = new ArrayList<>();
     runs.add(aggregateRun(selected));
+    ledgerInputs.add(toLedgerInput(selected, false));
     for (ExternalHubModels.EventView e : selected.events()) {
-      ownedEvents.add(new OwnedEvent(rid, e));
       timeline.add(new ExternalHubModels.AggregateEvent(rid, e));
     }
     for (String childId : childIds) {
@@ -3156,8 +3024,8 @@ public class ExternalHubService {
       try {
         ExternalHubModels.RunDetail child = detail(pid, childId, "");
         runs.add(aggregateRun(child));
+        ledgerInputs.add(toLedgerInput(child, true));
         for (ExternalHubModels.EventView e : child.events()) {
-          ownedEvents.add(new OwnedEvent(childId, e));
           timeline.add(new ExternalHubModels.AggregateEvent(childId, e));
         }
         for (Map.Entry<String, JsonNode> entry : manifests.entrySet()) {
@@ -3201,7 +3069,7 @@ public class ExternalHubService {
       parent = next;
     }
     return new ExternalHubModels.RunAggregate(
-        selected.run(), runs, timeline, aggregateUsage(ownedEvents), warnings);
+        selected.run(), runs, timeline, ExternalUsageLedgerBuilder.buildGroupUsage(ledgerInputs), warnings);
   }
 
   // ---------- 审批 ----------

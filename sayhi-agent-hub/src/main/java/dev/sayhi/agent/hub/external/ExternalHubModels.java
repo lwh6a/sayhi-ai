@@ -60,12 +60,119 @@ public final class ExternalHubModels {
   /** 单个 Agent 的已知小计；known=false 表示尚无已知用量，不得按 0 显示。 */
   public record AgentUsage(String agent, boolean known, TokenView tokens, int rows) {}
 
+  /** 单维度三态用量指标：NONE（无调用）/ REPORTED_ZERO（真实已报零）/ KNOWN（有真实用量）/ UNKNOWN（仅未上报）。 */
+  public record UsageMetric(
+      String status,
+      long totalTokens,
+      int knownCount,
+      int reportedZeroCount,
+      int unknownCount) {}
+
+  /** 按缓存计入口径拆分的只读汇总；仅当全部条目细分字段可信时提供分项与占比。 */
+  public record UsageCacheBucket(
+      String accountingMode,
+      boolean cacheIncluded,
+      boolean hasRecords,
+      int rows,
+      int trustedRows,
+      boolean breakdownTrusted,
+      long totalTokens,
+      Long nonCachedInputTokens,
+      Long cacheReadTokens,
+      Long cacheWriteTokens,
+      Long outputTokens,
+      Double cacheReadRatio,
+      String formulaNote) {}
+
+  /** 未知/未确认项按原因汇总。 */
+  public record UsageUnknownReason(String code, String label, int count) {}
+
+  /** 权威汇总与可追溯明细的对账边界；保留既有正确总量，不伪造明细。 */
+  public record UsageReconciliation(
+      long reportedExecutionTokens,
+      long reportedSchedulingTokens,
+      long reportedTotalTokens,
+      long traceableExecutionTokens,
+      long traceableSchedulingTokens,
+      long traceableTotalTokens,
+      long unexplainedDelta,
+      boolean incompleteRecords,
+      String note) {}
+
+  /** 客户端统计口径与预算说明；缺失预算不造数，不估算供应商费用。 */
+  public record UsageBudget(
+      boolean configured, Long limitTokens, String statusText, String billingNotice) {}
+
+  /** 单条可追溯用量或未确认回执记录（按工单+尝试+事件唯一身份去重后输出）。 */
+  public record UsageTraceEntry(
+      String entryId,
+      String projectId,
+      String runId,
+      String shortRunId,
+      String runTitle,
+      boolean isChildRun,
+      boolean archived,
+      String category,
+      String actor,
+      String role,
+      String stage,
+      String attemptId,
+      String recordKind,
+      String model,
+      String sessionId,
+      String eventId,
+      String occurredAt,
+      boolean imported,
+      String source,
+      String status,
+      String cacheAccountingMode,
+      boolean cacheIncluded,
+      boolean breakdownTrusted,
+      Long totalTokens,
+      Long nonCachedInputTokens,
+      Long cacheReadTokens,
+      Long cacheWriteTokens,
+      Long outputTokens,
+      Double cacheReadRatio,
+      int dedupedCount,
+      String unknownCode,
+      String note) {}
+
+  /** 单单与整组共用的只读用量账本（唯一事实来源）。 */
+  public record UsageLedger(
+      String scope,
+      int runCount,
+      String measuredAt,
+      String latestReceiptAt,
+      UsageMetric execution,
+      UsageMetric scheduling,
+      UsageMetric total,
+      UsageCacheBucket inputInclusiveCache,
+      UsageCacheBucket cacheAdditiveCache,
+      int unknownCount,
+      int dedupedCount,
+      List<UsageUnknownReason> unknownReasons,
+      UsageReconciliation reconciliation,
+      UsageBudget budget,
+      List<UsageTraceEntry> entries,
+      List<String> warnings) {}
+
   public record UsageView(
       TokenView total,
       List<UsageRow> rows,
       int terminals,
       List<AgentUsage> agents,
-      boolean codexCaptured) {}
+      boolean codexCaptured,
+      UsageLedger ledger) {
+    public UsageView(
+        TokenView total,
+        List<UsageRow> rows,
+        int terminals,
+        List<AgentUsage> agents,
+        boolean codexCaptured) {
+      this(total, rows, terminals, agents, codexCaptured, null);
+    }
+  }
 
   public record EventView(
       String eventId,
@@ -163,7 +270,17 @@ public final class ExternalHubModels {
       List<AggregateTokenBucket> scheduling,
       int executionMissing,
       int schedulingMissing,
-      int dedupedCount) {}
+      int dedupedCount,
+      UsageLedger ledger) {
+    public AggregateUsage(
+        List<AggregateTokenBucket> execution,
+        List<AggregateTokenBucket> scheduling,
+        int executionMissing,
+        int schedulingMissing,
+        int dedupedCount) {
+      this(execution, scheduling, executionMissing, schedulingMissing, dedupedCount, null);
+    }
+  }
 
   public record RunAggregate(
       RunSummary run,

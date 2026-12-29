@@ -38,6 +38,13 @@
     inboxProjectFilter: '',
     inboxBucket: 'all',
     inboxQuery: '',
+    usageScope: 'task',
+    usageTraceOpen: false,
+    usageFilterRun: 'all',
+    usageFilterCategory: 'all',
+    usageFilterActor: 'all',
+    usageFilterStage: 'all',
+    usageFilterStatus: 'all',
     gen: 0
   };
 
@@ -1948,6 +1955,13 @@
     state.aggregate = null;
     state.frozen = null;
     state.queued = false;
+    state.usageScope = 'task';
+    state.usageTraceOpen = false;
+    state.usageFilterRun = 'all';
+    state.usageFilterCategory = 'all';
+    state.usageFilterActor = 'all';
+    state.usageFilterStage = 'all';
+    state.usageFilterStatus = 'all';
     closeConfirm();
     clear(qs('events'));
     clear(qs('flowSteps'));
@@ -2844,6 +2858,655 @@
     return box;
   }
 
+  function activeUsageContext(d, aggregate) {
+    var hasGroup = !!(hasAggregate(aggregate) && aggregate && aggregate.usage && aggregate.usage.ledger);
+    var scope = hasGroup && state.usageScope === 'group' ? 'group' : 'task';
+    var ledger = scope === 'group'
+      ? aggregate.usage.ledger
+      : (d && d.usage && d.usage.ledger) || null;
+    var runsCount = hasGroup ? ((aggregate.runs || []).length || (ledger && ledger.runCount) || 1) : 1;
+    return {
+      scope: scope,
+      hasGroup: hasGroup,
+      groupCount: runsCount,
+      ledger: ledger
+    };
+  }
+
+  function pctText(ratio) {
+    if (typeof ratio !== 'number' || !isFinite(ratio)) return '';
+    return (ratio * 100).toFixed(1) + '%';
+  }
+
+  function usageMetricView(metric) {
+    if (!metric || metric.status === 'NONE') {
+      return { value: '无调用', tone: 'muted', sub: '本范围未发生调用' };
+    }
+    var knownCnt = Number(metric.knownCount || 0) + Number(metric.reportedZeroCount || 0);
+    var unkCnt = Number(metric.unknownCount || 0);
+    if (metric.status === 'UNKNOWN') {
+      return {
+        value: '未知（非 0）',
+        tone: 'warn',
+        sub: num(unkCnt) + ' 项未上报/未确认'
+      };
+    }
+    if (metric.status === 'REPORTED_ZERO') {
+      return {
+        value: '0（已上报）',
+        tone: unkCnt > 0 ? 'warn' : 'muted',
+        sub: num(metric.reportedZeroCount || 0) + ' 条真实报零' + (unkCnt > 0 ? ' · 另有 ' + num(unkCnt) + ' 项未知' : '')
+      };
+    }
+    return {
+      value: num(metric.totalTokens || 0),
+      tone: 'normal',
+      sub: num(knownCnt) + ' 条真实回执' + (unkCnt > 0 ? ' · 另有 ' + num(unkCnt) + ' 项未知' : '')
+    };
+  }
+
+  function recordKindLabel(kind) {
+    var map = {
+      terminal: '终态回执',
+      review: '整单复核',
+      review_part: '分片复核',
+      codex_hook: 'Codex Hook',
+      codex_meter: 'Codex 计量导入',
+      stage_missing: '缺失终态'
+    };
+    return map[kind] || kind || '记录';
+  }
+
+  function cacheModeShortLabel(mode, cacheIncluded) {
+    if (mode === 'INPUT_INCLUSIVE' || cacheIncluded === true) return '输入已含缓存';
+    if (mode === 'CACHE_ADDITIVE') return '缓存单独计入';
+    return '口径未知';
+  }
+
+  function renderCacheCompactLines(ledger) {
+    var lines = [];
+    var inc = ledger && ledger.inputInclusiveCache;
+    var add = ledger && ledger.cacheAdditiveCache;
+    if (inc && inc.hasRecords) {
+      if (inc.breakdownTrusted) {
+        var r1 = pctText(inc.cacheReadRatio);
+        lines.push({
+          tag: '输入已含缓存',
+          text: '读 ' + num(inc.cacheReadTokens || 0) + (r1 ? '（占输入 ' + r1 + '）' : '') + ' · 不重复加'
+        });
+      } else {
+        lines.push({
+          tag: '输入已含缓存',
+          text: '细分不可信（' + num(inc.rows) + ' 条 · 总计 ' + num(inc.totalTokens || 0) + '）'
+        });
+      }
+    }
+    if (add && add.hasRecords) {
+      if (add.breakdownTrusted) {
+        var r2 = pctText(add.cacheReadRatio);
+        var cw = Number(add.cacheWriteTokens || 0);
+        lines.push({
+          tag: '缓存单独计入',
+          text: '读 ' + num(add.cacheReadTokens || 0) +
+            (cw > 0 ? ' / 写 ' + num(cw) : '') +
+            (r2 ? '（占输入 ' + r2 + '）' : '') + ' · 另计总计'
+        });
+      } else {
+        lines.push({
+          tag: '缓存单独计入',
+          text: '细分不可信（' + num(add.rows) + ' 条 · 总计 ' + num(add.totalTokens || 0) + '）'
+        });
+      }
+    }
+    if (!lines.length) {
+      lines.push({ tag: '', text: '无缓存回执' });
+    }
+    return lines;
+  }
+
+  function openUsageTraceWithFilter(scope, statusFilter) {
+    if (scope === 'group' || scope === 'task') {
+      if (state.usageScope !== scope) {
+        state.usageScope = scope;
+        state.usageFilterRun = 'all';
+      }
+    }
+    state.usageTraceOpen = true;
+    if (statusFilter) {
+      state.usageFilterStatus = statusFilter;
+    }
+    state.sigs.summary = '';
+    if (state.detail) {
+      renderSummary(state.detail, state.aggregate, aggregateEventList(state.detail, state.aggregate));
+    }
+    var panel = qs('tokenUsagePanel');
+    if (panel) {
+      try {
+        panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } catch (e) {
+        panel.scrollIntoView();
+      }
+    }
+  }
+
+  function renderCacheBucketDetailCard(bucket, title) {
+    var card = el('div', 'token-cache-card');
+    var head = el('div', 'token-cache-head');
+    head.appendChild(el('strong', null, title));
+    head.appendChild(el('span', 'pill', num(bucket.rows || 0) + ' 条 · 总计 ' + num(bucket.totalTokens || 0)));
+    card.appendChild(head);
+    if (bucket.breakdownTrusted) {
+      var parts = [
+        '非缓存输入 ' + num(bucket.nonCachedInputTokens || 0),
+        '缓存读 ' + num(bucket.cacheReadTokens || 0)
+      ];
+      if (Number(bucket.cacheWriteTokens || 0) > 0 || !bucket.cacheIncluded) {
+        parts.push('缓存写 ' + num(bucket.cacheWriteTokens || 0));
+      }
+      parts.push('输出 ' + num(bucket.outputTokens || 0));
+      var ratio = pctText(bucket.cacheReadRatio);
+      if (ratio) parts.push('缓存读占比 ' + ratio);
+      card.appendChild(el('div', 'token-cache-nums', parts.join(' · ')));
+    } else {
+      card.appendChild(el('div', 'token-cache-nums is-muted', '部分或全部记录缺少可靠细分字段，不推算整桶非缓存输入与缓存占比'));
+    }
+    if (bucket.formulaNote) {
+      card.appendChild(el('div', 'token-cache-note', bucket.formulaNote));
+    }
+    return card;
+  }
+
+  function formatTraceEntryTokens(entry) {
+    if (entry.status === 'UNKNOWN') {
+      return {
+        main: '未知 / 未上报（非 0）',
+        sub: entry.note || '缺少可靠 Token 回执',
+        tone: 'warn'
+      };
+    }
+    var modeLabel = cacheModeShortLabel(entry.cacheAccountingMode, entry.cacheIncluded);
+    var main = entry.status === 'REPORTED_ZERO'
+      ? ('0（真实已报零） · ' + modeLabel)
+      : (num(entry.totalTokens || 0) + ' · ' + modeLabel);
+    var subParts = [];
+    if (entry.breakdownTrusted) {
+      subParts.push('非缓存入 ' + num(entry.nonCachedInputTokens || 0));
+      subParts.push('缓存读 ' + num(entry.cacheReadTokens || 0));
+      if (Number(entry.cacheWriteTokens || 0) > 0) {
+        subParts.push('缓存写 ' + num(entry.cacheWriteTokens || 0));
+      }
+      subParts.push('出 ' + num(entry.outputTokens || 0));
+      var r = pctText(entry.cacheReadRatio);
+      if (r) subParts.push('缓存占输入 ' + r);
+    } else {
+      subParts.push('细分字段不可信，仅展示可靠总计');
+    }
+    if (entry.note) subParts.push(entry.note);
+    return {
+      main: main,
+      sub: subParts.join(' · '),
+      tone: entry.status === 'REPORTED_ZERO' ? 'muted' : 'normal'
+    };
+  }
+
+  function renderTokenTraceBody(container, ledger, scope) {
+    clear(container);
+    var entries = (ledger && ledger.entries) || [];
+    var inc = ledger && ledger.inputInclusiveCache;
+    var add = ledger && ledger.cacheAdditiveCache;
+    if ((inc && inc.hasRecords) || (add && add.hasRecords)) {
+      var cacheGrid = el('div', 'token-cache-grid');
+      if (inc && inc.hasRecords) {
+        cacheGrid.appendChild(renderCacheBucketDetailCard(inc, '输入已含缓存（不重复加）'));
+      }
+      if (add && add.hasRecords) {
+        cacheGrid.appendChild(renderCacheBucketDetailCard(add, '缓存单独计入（另计总计）'));
+      }
+      container.appendChild(cacheGrid);
+    }
+
+    if (!entries.length) {
+      container.appendChild(el('p', 'empty', '本范围暂无可追溯的计量回执或未确认调用记录。'));
+      return;
+    }
+
+    var runOptions = [];
+    var runSeen = Object.create(null);
+    var catSet = Object.create(null);
+    var actorSet = Object.create(null);
+    var stageSet = Object.create(null);
+    var statusSet = Object.create(null);
+    var hasAttemptCol = false;
+    for (var i = 0; i < entries.length; i += 1) {
+      var e = entries[i];
+      if (e.runId && !runSeen[e.runId]) {
+        runSeen[e.runId] = true;
+        runOptions.push({
+          id: e.runId,
+          label: (e.runTitle || '未命名任务') + ' · ' + (e.shortRunId || short(e.runId)) +
+            (e.isChildRun ? '（子单）' : '（主单）') + (e.archived ? ' [已归档]' : '')
+        });
+      }
+      if (e.category) catSet[e.category] = true;
+      if (e.actor) actorSet[e.actor] = true;
+      if (e.stage) stageSet[e.stage] = true;
+      if (e.status) statusSet[e.status] = true;
+      if (e.attemptId) hasAttemptCol = true;
+    }
+
+    if (state.usageFilterRun !== 'all' && !runSeen[state.usageFilterRun]) state.usageFilterRun = 'all';
+    if (state.usageFilterActor !== 'all' && !actorSet[state.usageFilterActor]) state.usageFilterActor = 'all';
+    if (state.usageFilterStage !== 'all' && !stageSet[state.usageFilterStage]) state.usageFilterStage = 'all';
+    if (state.usageFilterCategory !== 'all' && !catSet[state.usageFilterCategory]) state.usageFilterCategory = 'all';
+    if (state.usageFilterStatus !== 'all' && !statusSet[state.usageFilterStatus]) state.usageFilterStatus = 'all';
+
+    var filterBar = el('div', 'filters token-filters');
+    function addSelectFilter(labelText, curVal, opts, onChange) {
+      if (opts.length <= 1) return;
+      var lb = el('label', null);
+      lb.appendChild(el('span', null, labelText));
+      var sel = el('select', null);
+      var allOpt = el('option', null, '全部');
+      allOpt.value = 'all';
+      sel.appendChild(allOpt);
+      for (var k = 0; k < opts.length; k += 1) {
+        var op = el('option', null, opts[k].label);
+        op.value = opts[k].value;
+        sel.appendChild(op);
+      }
+      sel.value = curVal;
+      sel.addEventListener('change', function () {
+        onChange(sel.value);
+        if (state.detail) {
+          renderSummary(state.detail, state.aggregate, aggregateEventList(state.detail, state.aggregate));
+        }
+      });
+      lb.appendChild(sel);
+      filterBar.appendChild(lb);
+    }
+
+    if (scope === 'group' && runOptions.length > 1) {
+      addSelectFilter('工单', state.usageFilterRun, runOptions.map(function (r) {
+        return { value: r.id, label: r.label };
+      }), function (v) { state.usageFilterRun = v; });
+    }
+    var catOpts = Object.keys(catSet).map(function (c) {
+      return { value: c, label: c === 'scheduling' ? '调度（Codex）' : '执行' };
+    });
+    addSelectFilter('类别', state.usageFilterCategory, catOpts, function (v) { state.usageFilterCategory = v; });
+
+    var actorOpts = Object.keys(actorSet).map(function (a) {
+      return { value: a, label: a };
+    });
+    addSelectFilter('执行器', state.usageFilterActor, actorOpts, function (v) { state.usageFilterActor = v; });
+
+    var stageOpts = Object.keys(stageSet).map(function (s) {
+      return { value: s, label: label(STAGE_LABEL, s) };
+    });
+    addSelectFilter('阶段', state.usageFilterStage, stageOpts, function (v) { state.usageFilterStage = v; });
+
+    var statusOrder = [
+      { value: 'KNOWN', label: '真实回执' },
+      { value: 'REPORTED_ZERO', label: '真实已报零' },
+      { value: 'UNKNOWN', label: '未知 / 未确认' }
+    ].filter(function (x) { return !!statusSet[x.value]; });
+    addSelectFilter('状态', state.usageFilterStatus, statusOrder, function (v) { state.usageFilterStatus = v; });
+
+    var anyFilter = state.usageFilterRun !== 'all' || state.usageFilterCategory !== 'all' ||
+      state.usageFilterActor !== 'all' || state.usageFilterStage !== 'all' || state.usageFilterStatus !== 'all';
+    if (anyFilter) {
+      var resetBtn = el('button', 'btn-ghost', '重置筛选');
+      resetBtn.type = 'button';
+      resetBtn.addEventListener('click', function () {
+        state.usageFilterRun = 'all';
+        state.usageFilterCategory = 'all';
+        state.usageFilterActor = 'all';
+        state.usageFilterStage = 'all';
+        state.usageFilterStatus = 'all';
+        if (state.detail) {
+          renderSummary(state.detail, state.aggregate, aggregateEventList(state.detail, state.aggregate));
+        }
+      });
+      filterBar.appendChild(resetBtn);
+    }
+    if (filterBar.childNodes.length) {
+      container.appendChild(filterBar);
+    }
+
+    var filtered = [];
+    for (var j = 0; j < entries.length; j += 1) {
+      var item = entries[j];
+      if (state.usageFilterRun !== 'all' && item.runId !== state.usageFilterRun) continue;
+      if (state.usageFilterCategory !== 'all' && item.category !== state.usageFilterCategory) continue;
+      if (state.usageFilterActor !== 'all' && item.actor !== state.usageFilterActor) continue;
+      if (state.usageFilterStage !== 'all' && item.stage !== state.usageFilterStage) continue;
+      if (state.usageFilterStatus !== 'all' && item.status !== state.usageFilterStatus) continue;
+      filtered.push(item);
+    }
+
+    if (!filtered.length) {
+      container.appendChild(el('p', 'empty', '当前筛选条件下无匹配记录。'));
+      return;
+    }
+
+    var showRunCol = scope === 'group' || (ledger && ledger.runCount > 1);
+    var headers = [];
+    if (showRunCol) headers.push('工单');
+    headers.push('类别 / 执行器');
+    headers.push('阶段 / 来源');
+    if (hasAttemptCol) headers.push('调用尝试');
+    headers.push('模型 / 会话');
+    headers.push('时间');
+    headers.push('回执用量与缓存口径');
+
+    var wrap = el('div', 'table-wrap token-trace-wrap');
+    var tbl = el('table', 'token-trace-table');
+    var thead = el('thead');
+    var hr = el('tr');
+    for (var h = 0; h < headers.length; h += 1) {
+      var th = el('th', null, headers[h]);
+      th.scope = 'col';
+      hr.appendChild(th);
+    }
+    thead.appendChild(hr);
+    tbl.appendChild(thead);
+
+    var tbody = el('tbody');
+    for (var r = 0; r < filtered.length; r += 1) {
+      var row = filtered[r];
+      var tr = el('tr', row.status === 'UNKNOWN' ? 'is-unknown-row' : '');
+
+      if (showRunCol) {
+        var tdRun = el('td', null);
+        tdRun.setAttribute('data-label', '工单');
+        var runLink = el('a', 'jump', row.runTitle || '未命名任务');
+        var targetPid = row.projectId || state.projectId;
+        var targetRid = row.runId || '';
+        runLink.href = '/external.html?project=' + encodeURIComponent(targetPid) +
+          '&run=' + encodeURIComponent(targetRid);
+        runLink.title = (row.runTitle || '未命名任务') + ' · ' + targetRid;
+        (function (pidRef, ridRef) {
+          runLink.addEventListener('click', function (evClick) {
+            if (!isPlainClick(evClick) || !pidRef || !ridRef) return;
+            evClick.preventDefault();
+            navigateToDetail(pidRef, ridRef, '', false);
+          });
+        })(targetPid, targetRid);
+        tdRun.appendChild(runLink);
+        var runMeta = el('div', 'trace-sub is-mono',
+          (row.shortRunId || short(row.runId)) +
+          (row.isChildRun ? ' · 子单' : ' · 主单') +
+          (row.archived ? ' · 已归档' : ''));
+        tdRun.appendChild(runMeta);
+        tr.appendChild(tdRun);
+      }
+
+      var tdActor = el('td', null);
+      tdActor.setAttribute('data-label', '类别 / 执行器');
+      var catBadge = el('span', 'pill ' + (row.category === 'scheduling' ? 'tone-quota' : 'tone-handoff'),
+        row.category === 'scheduling' ? '调度' : '执行');
+      tdActor.appendChild(catBadge);
+      var actorTxt = (row.actor || '未知执行器') + (row.role ? (' · ' + row.role) : '');
+      tdActor.appendChild(el('div', 'trace-main', actorTxt));
+      tr.appendChild(tdActor);
+
+      var tdStage = el('td', null);
+      tdStage.setAttribute('data-label', '阶段 / 来源');
+      tdStage.appendChild(el('div', 'trace-main',
+        (row.stage ? label(STAGE_LABEL, row.stage) : '—') + ' · ' + recordKindLabel(row.recordKind)));
+      var srcBits = [row.imported ? '导入' : '实时'];
+      if (row.source) srcBits.push(row.source);
+      if (row.eventId) srcBits.push('事件 ' + short(row.eventId));
+      tdStage.appendChild(el('div', 'trace-sub', srcBits.join(' · ')));
+      tr.appendChild(tdStage);
+
+      if (hasAttemptCol) {
+        var tdAtt = el('td', 'is-mono');
+        tdAtt.setAttribute('data-label', '调用尝试');
+        if (row.attemptId) {
+          var attSpan = el('span', null, short(row.attemptId));
+          attSpan.title = '完整 attemptId：' + row.attemptId;
+          tdAtt.appendChild(attSpan);
+        } else {
+          tdAtt.textContent = '—';
+        }
+        tr.appendChild(tdAtt);
+      }
+
+      var tdModel = el('td', null);
+      tdModel.setAttribute('data-label', '模型 / 会话');
+      tdModel.appendChild(el('div', 'trace-main', row.model || '未上报模型'));
+      var sessSpan = el('div', 'trace-sub is-mono', row.sessionId ? ('会话 ' + short(row.sessionId)) : '无原生会话');
+      if (row.sessionId) sessSpan.title = '完整 sessionId：' + row.sessionId;
+      tdModel.appendChild(sessSpan);
+      tr.appendChild(tdModel);
+
+      var tdTime = el('td', 'is-mono');
+      tdTime.setAttribute('data-label', '时间');
+      tdTime.textContent = row.occurredAt ? shortTime(row.occurredAt) : '无时间记录';
+      if (row.occurredAt) tdTime.title = timeOf(row.occurredAt);
+      tr.appendChild(tdTime);
+
+      var tdTok = el('td', null);
+      tdTok.setAttribute('data-label', '回执用量与缓存口径');
+      var tokFmt = formatTraceEntryTokens(row);
+      tdTok.appendChild(el('div', 'trace-main' + (tokFmt.tone === 'warn' ? ' is-warn' : ''), tokFmt.main));
+      if (tokFmt.sub) {
+        tdTok.appendChild(el('div', 'trace-sub', tokFmt.sub));
+      }
+      tr.appendChild(tdTok);
+
+      tbody.appendChild(tr);
+    }
+    tbl.appendChild(tbody);
+    wrap.appendChild(tbl);
+    container.appendChild(wrap);
+  }
+
+  function ledgerSig(ledger) {
+    if (!ledger) return null;
+    return [
+      ledger.scope,
+      ledger.runCount,
+      ledger.latestReceiptAt,
+      ledger.execution,
+      ledger.scheduling,
+      ledger.total,
+      ledger.inputInclusiveCache,
+      ledger.cacheAdditiveCache,
+      ledger.unknownCount,
+      ledger.dedupedCount,
+      ledger.unknownReasons,
+      ledger.reconciliation,
+      ledger.budget,
+      ledger.entries,
+      ledger.warnings
+    ];
+  }
+
+  function renderTokenOverviewPanel(d, aggregate) {
+    var ctx = activeUsageContext(d, aggregate);
+    var ledger = ctx.ledger;
+    var panel = el('section', 'token-panel');
+    panel.id = 'tokenUsagePanel';
+    panel.setAttribute('aria-label', 'Token 用量概览');
+
+    var head = el('div', 'token-panel-head');
+    var titleBox = el('div', 'token-panel-title-row');
+    titleBox.appendChild(el('h3', 'token-panel-title', 'Token 用量'));
+    var scopeBadgeText = ctx.scope === 'group'
+      ? ('整组 · 共 ' + num(ctx.groupCount) + ' 单')
+      : ('当前选中单 · ' + short(d && d.run && d.run.runId));
+    titleBox.appendChild(el('span', 'pill ' + (ctx.scope === 'group' ? 'tone-approval' : 'tone-handoff'), scopeBadgeText));
+    if (ctx.scope === 'task' && d && d.run && d.run.parentRunId) {
+      titleBox.appendChild(el('span', 'pill', '子工单'));
+    }
+    if (ledger && ledger.entries && ledger.entries.some(function (it) { return it && it.archived; })) {
+      titleBox.appendChild(el('span', 'pill tone-archived', ctx.scope === 'group' ? '含已归档单' : '已归档'));
+    }
+    head.appendChild(titleBox);
+
+    if (ctx.hasGroup) {
+      var switcher = el('div', 'token-scope-switch');
+      switcher.setAttribute('role', 'group');
+      switcher.setAttribute('aria-label', '切换当前选中单或整组用量');
+      var btnTask = el('button', 'token-scope-btn' + (ctx.scope === 'task' ? ' is-active' : ''), '当前选中单');
+      btnTask.type = 'button';
+      btnTask.setAttribute('aria-pressed', ctx.scope === 'task' ? 'true' : 'false');
+      btnTask.addEventListener('click', function () {
+        if (state.usageScope === 'task') return;
+        state.usageScope = 'task';
+        state.usageFilterRun = 'all';
+        if (state.detail) renderSummary(state.detail, state.aggregate, aggregateEventList(state.detail, state.aggregate));
+      });
+      var btnGroup = el('button', 'token-scope-btn' + (ctx.scope === 'group' ? ' is-active' : ''), '整组（共 ' + num(ctx.groupCount) + ' 单）');
+      btnGroup.type = 'button';
+      btnGroup.setAttribute('aria-pressed', ctx.scope === 'group' ? 'true' : 'false');
+      btnGroup.addEventListener('click', function () {
+        if (state.usageScope === 'group') return;
+        state.usageScope = 'group';
+        state.usageFilterRun = 'all';
+        if (state.detail) renderSummary(state.detail, state.aggregate, aggregateEventList(state.detail, state.aggregate));
+      });
+      switcher.appendChild(btnTask);
+      switcher.appendChild(btnGroup);
+      head.appendChild(switcher);
+    }
+    panel.appendChild(head);
+
+    if (!ledger) {
+      panel.appendChild(el('p', 'empty', '暂无结构化用量账本数据。'));
+      return panel;
+    }
+
+    var execView = usageMetricView(ledger.execution);
+    var schedView = usageMetricView(ledger.scheduling);
+    var totalView = usageMetricView(ledger.total);
+    var cacheLines = renderCacheCompactLines(ledger);
+    var unkCount = Number(ledger.unknownCount || 0);
+
+    var grid = el('div', 'token-kpi-grid');
+
+    // 1. 执行用量
+    var kExec = el('div', 'token-kpi' + (execView.tone === 'warn' ? ' is-warn' : ''));
+    kExec.appendChild(el('div', 'token-kpi-k', '执行用量'));
+    kExec.appendChild(el('div', 'token-kpi-v', execView.value));
+    kExec.appendChild(el('div', 'token-kpi-sub', execView.sub));
+    grid.appendChild(kExec);
+
+    // 2. 调度用量
+    var kSched = el('div', 'token-kpi' + (schedView.tone === 'warn' ? ' is-warn' : ''));
+    kSched.appendChild(el('div', 'token-kpi-k', '调度用量（Codex）'));
+    kSched.appendChild(el('div', 'token-kpi-v', schedView.value));
+    kSched.appendChild(el('div', 'token-kpi-sub', schedView.sub));
+    grid.appendChild(kSched);
+
+    // 3. 缓存（双口径分列）
+    var kCache = el('div', 'token-kpi token-kpi-cache');
+    kCache.appendChild(el('div', 'token-kpi-k', '缓存（分口径）'));
+    var cacheBox = el('div', 'token-cache-lines');
+    for (var ci = 0; ci < cacheLines.length; ci += 1) {
+      var line = el('div', 'token-cache-line');
+      if (cacheLines[ci].tag) line.appendChild(el('span', 'token-cache-tag', cacheLines[ci].tag));
+      line.appendChild(el('span', null, cacheLines[ci].text));
+      cacheBox.appendChild(line);
+    }
+    kCache.appendChild(cacheBox);
+    grid.appendChild(kCache);
+
+    // 4. 未知项
+    var kUnk = el('div', 'token-kpi' + (unkCount > 0 ? ' is-warn' : ''));
+    kUnk.appendChild(el('div', 'token-kpi-k', '未知项'));
+    kUnk.appendChild(el('div', 'token-kpi-v', unkCount > 0 ? (num(unkCount) + ' 项未确认') : '0 项'));
+    if (unkCount > 0) {
+      var reasonParts = (ledger.unknownReasons || []).slice(0, 2).map(function (r) {
+        return r.label + ' ' + num(r.count);
+      });
+      kUnk.appendChild(el('div', 'token-kpi-sub', reasonParts.join(' · ') || '存在未回报或缺失回执'));
+      var locateBtn = el('button', 'event-toggle token-locate-btn', '展开查看未知项');
+      locateBtn.type = 'button';
+      locateBtn.setAttribute('aria-label', '展开详细来源并筛选未知项');
+      locateBtn.addEventListener('click', function () {
+        openUsageTraceWithFilter(ctx.scope, 'UNKNOWN');
+      });
+      kUnk.appendChild(locateBtn);
+    } else {
+      kUnk.appendChild(el('div', 'token-kpi-sub', '无未确认或缺失回执'));
+    }
+    grid.appendChild(kUnk);
+
+    // 5. 计量截止时间
+    var kTime = el('div', 'token-kpi');
+    kTime.appendChild(el('div', 'token-kpi-k', '计量截止时间'));
+    kTime.appendChild(el('div', 'token-kpi-v is-time',
+      ledger.latestReceiptAt ? shortTime(ledger.latestReceiptAt) : '暂无回执'));
+    var budget = ledger.budget || {};
+    var budgetLabel = budget.configured
+      ? ('预算上限 ' + num(budget.limitTokens || 0))
+      : '预算未配置';
+    var timeSub = el('div', 'token-kpi-sub');
+    var measuredSpan = el('span', null, ledger.measuredAt ? ('统计截至 ' + shortTime(ledger.measuredAt) + ' · ') : '');
+    measuredSpan.id = 'tokenMeasuredAt';
+    timeSub.appendChild(measuredSpan);
+    timeSub.appendChild(el('span', null, budgetLabel));
+    kTime.appendChild(timeSub);
+    grid.appendChild(kTime);
+
+    panel.appendChild(grid);
+
+    // 一行简明总计、客户端口径与供应商账单边界
+    var footParts = [
+      '合计：' + totalView.value,
+      budget.billingNotice || '当前为客户端观测回执口径；供应商实际扣费与套餐占用以供应商账单为准，数据不充分不估算金额。'
+    ];
+    panel.appendChild(el('div', 'token-footnote', footParts.join(' · ')));
+
+    var recon = ledger.reconciliation || null;
+    if ((recon && (recon.incompleteRecords || Number(recon.unexplainedDelta || 0) !== 0)) ||
+        (ledger.warnings && ledger.warnings.length)) {
+      var warnMsgs = [];
+      if (recon && recon.incompleteRecords) warnMsgs.push(recon.note || '存在事件超限裁剪，当前统计与明细可能不全。');
+      if (recon && Number(recon.unexplainedDelta || 0) !== 0) {
+        warnMsgs.push('既有总量与可追溯明细差额 ' + num(recon.unexplainedDelta) + ' Token（不伪造明细）。');
+      }
+      for (var wi = 0; wi < (ledger.warnings || []).length; wi += 1) {
+        if (warnMsgs.indexOf(ledger.warnings[wi]) < 0) warnMsgs.push(ledger.warnings[wi]);
+      }
+      if (warnMsgs.length) {
+        panel.appendChild(el('div', 'token-boundary-warn', '边界提示：' + warnMsgs.join(' ')));
+      }
+    }
+
+    // 详细来源默认折叠
+    var traceDetails = el('details', 'token-trace-drawer');
+    traceDetails.open = !!state.usageTraceOpen;
+    var traceSummary = el('summary', null);
+    var entryCount = (ledger.entries || []).length;
+    var dedupedCount = Number(ledger.dedupedCount || 0);
+    traceSummary.appendChild(el('span', 'drawer-title', '详细来源与追溯'));
+    var sumMeta = '共 ' + num(entryCount) + ' 条' +
+      (unkCount > 0 ? ('（含 ' + num(unkCount) + ' 未知）') : '') +
+      (dedupedCount > 0 ? (' · 去重合并 ' + num(dedupedCount) + ' 条') : '');
+    traceSummary.appendChild(el('span', 'drawer-meta', sumMeta));
+    traceDetails.appendChild(traceSummary);
+
+    var traceBody = el('div', 'token-trace-body');
+    if (traceDetails.open) {
+      renderTokenTraceBody(traceBody, ledger, ctx.scope);
+    }
+    traceDetails.addEventListener('toggle', function () {
+      state.usageTraceOpen = traceDetails.open;
+      if (traceDetails.open) {
+        renderTokenTraceBody(traceBody, ledger, ctx.scope);
+      } else {
+        clear(traceBody);
+      }
+    });
+    traceDetails.appendChild(traceBody);
+    panel.appendChild(traceDetails);
+    return panel;
+  }
+
   function renderSummary(d, aggregate, evList) {
     var body = qs('summary').querySelector('.body');
     var sit = computeSituation(d, aggregate, evList);
@@ -2851,8 +3514,12 @@
     var targetInfo = describeTargetIdentity(d);
     var sig = JSON.stringify([
       d.project, d.run, d.brief, d.url, d.eventsTotal, d.waitingOn, d.autonomy,
-      d.stages, d.gate, d.review, d.decisions, d.usage && d.usage.agents,
-      aggregate && aggregate.usage, hasAggregate(aggregate), aggregate === null,
+      d.stages, d.gate, d.review, d.decisions,
+      ledgerSig(d.usage && d.usage.ledger),
+      ledgerSig(aggregate && aggregate.usage && aggregate.usage.ledger),
+      hasAggregate(aggregate), aggregate === null,
+      state.usageScope,
+      state.usageFilterRun, state.usageFilterCategory, state.usageFilterActor, state.usageFilterStage, state.usageFilterStatus,
       sit.tone, sit.stateLabel, sit.waiting, sit.hasQuota5h, sit.activeFailNote,
       sit.activeLocal ? [sit.activeLocal.attemptId, sit.activeLocal.agent, sit.activeLocal.stage] : null,
       sit.activeChild ? [sit.activeChild.runId, sit.activeChild.agent, sit.activeChild.stage, sit.activeChild.title, sit.activeChild.count] : null,
@@ -2860,6 +3527,14 @@
       designResume,
       targetInfo
     ]);
+    if (state.sigs.summary === sig) {
+      var activeCtx = activeUsageContext(d, aggregate);
+      var mNode = qs('tokenMeasuredAt');
+      if (mNode && activeCtx.ledger && activeCtx.ledger.measuredAt) {
+        mNode.textContent = '统计截至 ' + shortTime(activeCtx.ledger.measuredAt) + ' · ';
+      }
+      return;
+    }
     renderIfChanged('summary', sig, body, function (node) {
       var run = d.run || {};
       var project = d.project || {};
@@ -2998,38 +3673,7 @@
         node.appendChild(designResumeCard);
       }
 
-      var strip = el('div', 'usage-strip');
-      if (hasAggregate(aggregate) && aggregate.usage) {
-        var au = aggregate.usage;
-        var pExec = el('span', 'usage-pill');
-        pExec.appendChild(el('span', 'u-k', '关联执行'));
-        pExec.appendChild(el('span', 'u-v', bucketTotalText(au.execution, au.executionMissing || 0)));
-        strip.appendChild(pExec);
-        var pSched = el('span', 'usage-pill');
-        pSched.appendChild(el('span', 'u-k', 'Codex 调度'));
-        pSched.appendChild(el('span', 'u-v', bucketTotalText(au.scheduling, au.schedulingMissing || 0)));
-        strip.appendChild(pSched);
-      } else {
-        var cells = agentTotals(d, false);
-        var codexList = [];
-        var execList = [];
-        for (var c = 0; c < cells.length; c += 1) {
-          if (cells[c].key === 'codex') codexList.push(cells[c]);
-          else execList.push(cells[c]);
-        }
-        var p1 = el('span', 'usage-pill');
-        p1.appendChild(el('span', 'u-k', '执行用量'));
-        p1.appendChild(el('span', 'u-v', sumCells(execList)));
-        strip.appendChild(p1);
-        var p2 = el('span', 'usage-pill');
-        p2.appendChild(el('span', 'u-k', 'Codex 调度'));
-        p2.appendChild(el('span', 'u-v', sumCells(codexList)));
-        strip.appendChild(p2);
-      }
-      var uLink = el('a', 'jump', '用量明细 →');
-      uLink.href = '#stages';
-      strip.appendChild(uLink);
-      node.appendChild(strip);
+      node.appendChild(renderTokenOverviewPanel(d, aggregate));
 
       var fold = el('details', 'fold');
       fold.open = !!state.expanded.__detail;
@@ -4425,7 +5069,7 @@
     var meta = qs('aggregateMeta');
     if (meta) meta.textContent = '共 ' + num((a.runs || []).length) + ' 个工单 · 只读 · 审批在原工单提交';
     var body = qs('aggregate').querySelector('.body');
-    var sig = JSON.stringify([a.runs, a.usage, a.warnings]);
+    var sig = JSON.stringify([a.runs, a.usage && a.usage.execution, a.usage && a.usage.scheduling, ledgerSig(a.usage && a.usage.ledger), a.warnings]);
     renderIfChanged('aggregate', sig, body, function (node) {
       node.appendChild(el('p', 'summary', '共 ' + num(a.runs.length) + ' 个关联工单。点击入口会打开对应原工单；不会合并补丁、决定、回执或权限。'));
       var grid = el('div', 'usage-grid aggregate-runs');
@@ -4451,9 +5095,28 @@
       node.appendChild(grid);
 
       var usage = a.usage || {};
-      node.appendChild(el('p', 'warn', '以下只汇总可核对的真实记录，不估算费用。输入含缓存时只从输入中减一次缓存读；不同缓存口径不混算。去重省略 ' + num(usage.dedupedCount || 0) + ' 条重复终态/计量记录。'));
-      appendAggregateTokenGroup(node, '执行用量', usage.execution, usage.executionMissing || 0);
-      appendAggregateTokenGroup(node, 'Codex 调度用量', usage.scheduling, usage.schedulingMissing || 0);
+      var groupLedger = usage.ledger || null;
+      var groupUsageBar = el('div', 'token-compact-bar');
+      if (groupLedger) {
+        var gExec = usageMetricView(groupLedger.execution);
+        var gSched = usageMetricView(groupLedger.scheduling);
+        var gTot = usageMetricView(groupLedger.total);
+        groupUsageBar.appendChild(el('span', 'token-compact-text',
+          '整组去重汇总：执行 ' + gExec.value + ' · 调度 ' + gSched.value + ' · 合计 ' + gTot.value +
+          (groupLedger.unknownCount > 0 ? (' · 未知 ' + num(groupLedger.unknownCount) + ' 项') : '') +
+          (groupLedger.dedupedCount > 0 ? (' · 去重省略 ' + num(groupLedger.dedupedCount) + ' 条') : '')));
+        var jumpGroupBtn = el('button', 'btn-ghost', '在上方查看整组缓存与逐条追溯 ↑');
+        jumpGroupBtn.type = 'button';
+        jumpGroupBtn.addEventListener('click', function () {
+          openUsageTraceWithFilter('group', 'all');
+        });
+        groupUsageBar.appendChild(jumpGroupBtn);
+      } else {
+        groupUsageBar.appendChild(el('span', 'token-compact-text',
+          '整组执行：' + bucketTotalText(usage.execution, usage.executionMissing || 0) +
+          ' · Codex 调度：' + bucketTotalText(usage.scheduling, usage.schedulingMissing || 0)));
+      }
+      node.appendChild(groupUsageBar);
       for (var w = 0; w < (a.warnings || []).length; w += 1) {
         node.appendChild(el('p', 'warn', '关联告警：' + a.warnings[w]));
       }
@@ -4564,42 +5227,42 @@
 
   function renderStages(d) {
     var meta = qs('stagesMeta');
+    var ledger = d && d.usage && d.usage.ledger;
     if (meta) {
-      var usage = d.usage;
-      var mText = usage && usage.total && usage.total.known === true
-        ? '已统计 ' + num(usage.total.total) + ' Token · ' + num((d.stages || []).length) + ' 个阶段'
-        : num((d.stages || []).length) + ' 个阶段 · 暂无已知总用量';
-      meta.textContent = mText;
+      if (ledger) {
+        var exV = usageMetricView(ledger.execution);
+        var scV = usageMetricView(ledger.scheduling);
+        var unkSuffix = ledger.unknownCount > 0 ? (' · 未知 ' + num(ledger.unknownCount) + ' 项') : '';
+        meta.textContent = '执行 ' + exV.value + ' · 调度 ' + scV.value + unkSuffix + ' · ' + num((d.stages || []).length) + ' 阶段';
+      } else {
+        var usage = d.usage;
+        var mText = usage && usage.total && usage.total.known === true
+          ? '已统计 ' + num(usage.total.total) + ' Token · ' + num((d.stages || []).length) + ' 个阶段'
+          : num((d.stages || []).length) + ' 个阶段 · 暂无已知总用量';
+        meta.textContent = mText;
+      }
     }
     var body = qs('stages').querySelector('.body');
-    var unknownNote = unknownUsageNote(d);
     var designResume = deriveDesignReadDeniedSummary(d, null);
-    var sig = JSON.stringify([d.stages, d.usage, d.eventsTotal, codexSourceText(d), unknownNote, designResume]);
+    var sig = JSON.stringify([d.stages, ledgerSig(d.usage && d.usage.ledger), d.eventsTotal, codexSourceText(d), designResume]);
     renderIfChanged('stages', sig, body, function (node) {
-      var usage = d.usage;
-      if (usage) {
-        var totalText = usage.total && usage.total.known === true
-          ? num(usage.total.total) + ' Token（计入 ' + num(usage.terminals) + ' 条）'
-          : (usage.terminals > 0 ? '未上报（非 0）' : '暂无数据（非 0）');
-        node.appendChild(el('p', 'total', '本工单已统计用量 ' + totalText));
-        var notes = [
-          '仅按真实终态统计（同会话同阶段不重复计），合计已含缓存（Codex 输入已含缓存读）；无数据或未上报均不按 0 计，不估算费用，模型也不代表套餐或计费归属。'
-        ];
-        if (unknownNote) notes.push(unknownNote);
+      if (ledger) {
+        var compactBar = el('div', 'token-compact-bar');
+        var exM = usageMetricView(ledger.execution);
+        var scM = usageMetricView(ledger.scheduling);
+        var totM = usageMetricView(ledger.total);
+        compactBar.appendChild(el('span', 'token-compact-text',
+          '本单实绩：执行 ' + exM.value + ' · 调度 ' + scM.value + ' · 合计 ' + totM.value +
+          (ledger.unknownCount > 0 ? (' · 未知 ' + num(ledger.unknownCount) + ' 项') : '')));
+        var jumpTopBtn = el('button', 'btn-ghost', '展开上方 Token 详细来源 ↑');
+        jumpTopBtn.type = 'button';
+        jumpTopBtn.addEventListener('click', function () {
+          openUsageTraceWithFilter('task', 'all');
+        });
+        compactBar.appendChild(jumpTopBtn);
+        node.appendChild(compactBar);
         var codexNote = codexSourceText(d);
-        if (codexNote) notes.push(codexNote);
-        node.appendChild(el('p', 'warn', notes.join(' ')));
-        var cells = agentTotals(d, true);
-        var grid = el('div', 'usage-grid');
-        var codex = null;
-        var others = [];
-        for (var i = 0; i < cells.length; i += 1) {
-          grid.appendChild(usageCell(cells[i]));
-          if (cells[i].key === 'codex') codex = cells[i];
-          else others.push(cells[i]);
-        }
-        node.appendChild(grid);
-        node.appendChild(el('p', 'warn', '分组小计：Codex ' + sumCells(codex ? [codex] : []) + ' · 其余客户端 ' + sumCells(others)));
+        if (codexNote) node.appendChild(el('p', 'warn', codexNote));
       }
       if (!d.stages.length) {
         node.appendChild(el('p', 'empty', '暂无阶段记录'));
@@ -4630,24 +5293,6 @@
       var notes = d.stages.filter(function (s) { return s.reason; });
       for (var n = 0; n < notes.length; n += 1) {
         node.appendChild(el('p', 'warn', label(STAGE_LABEL, notes[n].stage) + '：' + notes[n].reason));
-      }
-      if (usage && usage.rows && usage.rows.length) {
-        var fold = el('details', 'fold');
-        fold.open = !!state.expanded.__rows;
-        fold.appendChild(el('summary', null, '按会话明细（' + num(usage.rows.length) + ' 条）'));
-        fold.addEventListener('toggle', function () { state.expanded.__rows = fold.open; });
-        fold.appendChild(table(['参与方', '阶段', '会话', '模型', '来源', '时间', '用量'], usage.rows.map(function (r) {
-          return [
-            r.agent ? agentName(r.agent) : '-',
-            label(STAGE_LABEL, r.stage),
-            r.sessionId ? short(r.sessionId) : '无原生会话',
-            r.model || '-',
-            r.imported ? '导入' : '实时',
-            timeOf(r.time),
-            tokensText(r.tokens, r.agent)
-          ];
-        })));
-        node.appendChild(fold);
       }
     });
   }

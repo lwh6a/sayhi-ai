@@ -1942,14 +1942,28 @@
           svg.appendChild(svgEl('text', { x: String(barX + 6), y: String(y + 12), fill: 'var(--at-amber)', 'font-size': '10.5' }, '未上报（非 0）'));
         }
       }
-      var execText = cU.executionKnown ? ('执行 ' + fmtNum(cU.executionTotal) + '（含缓存 ' + fmtNum(cU.executionCache) + '）') : (cU.executionMissing ? '执行未上报（非 0）' : '执行暂无');
-      var schedCurPart = cU.schedulingKnown ? fmtNum(cU.schedulingTotal) : (cU.schedulingMissing ? '未上报' : '—');
-      var schedText = wU.schedulingKnown
-        ? ('Codex 调度 ' + schedCurPart + ' / 整单 ' + fmtNum(wU.schedulingTotal))
-        : (wU.schedulingMissing ? 'Codex 调度未上报（非 0）' : 'Codex 未计');
-      var missText = wU.unreportedCount > 0 ? (' · 另有 ' + wU.unreportedCount + ' 条未上报') : '';
+      var scopeTag = wU.scopeLabel || (model.hasAggregate ? '整组' : '整单');
+      var execText;
+      var schedText;
+      if (!slice.isAtEnd) {
+        var curStepPart = cU.executionKnown
+          ? ('截至第 ' + (slice.cursor + 1) + ' 步执行 ' + fmtNum(cU.executionTotal))
+          : (cU.executionMissing ? ('截至第 ' + (slice.cursor + 1) + ' 步执行未上报（非 0）') : ('截至第 ' + (slice.cursor + 1) + ' 步暂无独立执行回执'));
+        execText = curStepPart + ' · ' + scopeTag + '执行 ' + (wU.executionKnown ? fmtNum(wU.executionTotal) : (wU.executionMissing ? '未上报' : '无调用'));
+        var scCur = cU.schedulingKnown ? fmtNum(cU.schedulingTotal) : (cU.schedulingMissing ? '未上报' : '暂无');
+        var scWhole = wU.schedulingKnown ? fmtNum(wU.schedulingTotal) : (wU.schedulingMissing ? '未上报' : '无调用');
+        schedText = '回放步调度 ' + scCur + ' · ' + scopeTag + '调度 ' + scWhole;
+      } else {
+        execText = wU.executionKnown
+          ? (scopeTag + '执行 ' + fmtNum(wU.executionTotal) + (wU.executionCache > 0 ? ('（可信缓存 ' + fmtNum(wU.executionCache) + '）') : ''))
+          : (wU.executionMissing ? (scopeTag + '执行未上报（非 0）') : (scopeTag + '执行无调用'));
+        schedText = wU.schedulingKnown
+          ? (scopeTag + ' Codex 调度 ' + fmtNum(wU.schedulingTotal))
+          : (wU.schedulingMissing ? (scopeTag + ' Codex 调度未上报（非 0）') : 'Codex 调度无调用');
+      }
+      var missText = wU.unreportedCount > 0 ? (' · 未知 ' + wU.unreportedCount + ' 项') : '';
       wall.appendChild(makeScopeCard(4, '模型用量图', 'Tokens', 'aqua',
-        wU.unreportedCount > 0 ? ('含 ' + wU.unreportedCount + ' 未上报') : '缓存已含总量', svg,
+        !slice.isAtEnd ? ('回放第 ' + (slice.cursor + 1) + ' 步 / ' + scopeTag) : (wU.unreportedCount > 0 ? ('含 ' + wU.unreportedCount + ' 未知') : (scopeTag + '回执')), svg,
         execText,
         schedText + missText,
         function () { if (ctx.bridges.openStages) ctx.bridges.openStages(); }));
@@ -2250,17 +2264,25 @@
       box.appendChild(h('p', 'at-detail-summary', '工具记录：' + st.toolCategory + '（仅展示公开脱敏摘要，不展示原始敏感参数）'));
     }
 
-    /* 只读快捷桥接按钮 + 整单/当前步用量汇总 */
+    /* 只读快捷桥接按钮 + 整单/当前回放步用量汇总（清晰区分） */
     var foot = h('div', 'at-detail-foot');
     var sumInfo = h('div', 'at-detail-totals');
     var cU = slice.usage;
     var wU = model.wholeUsage;
-    var curTxt = cU.executionKnown ? ('截至当前执行 ' + fmtNum(cU.executionTotal) + '（含缓存 ' + fmtNum(cU.executionCache) + '）')
-      : (cU.executionMissing ? '截至当前执行未上报（非 0）' : '截至当前无已知执行计量');
-    var wholeTxt = wU.schedulingKnown
-      ? (' · Codex 调度 ' + fmtNum(wU.schedulingTotal))
-      : (wU.schedulingMissing ? ' · Codex 调度未上报' : '');
-    sumInfo.appendChild(h('span', 'at-mono', curTxt + wholeTxt));
+    var wScope = wU.scopeLabel || (model.hasAggregate ? '整组' : '整单');
+    var wholeSummary = wScope + '总量：执行 ' +
+      (wU.executionKnown ? fmtNum(wU.executionTotal) : (wU.executionMissing ? '未上报' : '无调用')) +
+      ' · 调度 ' +
+      (wU.schedulingKnown ? fmtNum(wU.schedulingTotal) : (wU.schedulingMissing ? '未上报' : '无调用')) +
+      (wU.unreportedCount > 0 ? (' · 未知 ' + wU.unreportedCount + ' 项') : '');
+    if (!slice.isAtEnd) {
+      var curStepSummary = '回放截至第 ' + (slice.cursor + 1) + '/' + slice.totalSteps + ' 步：' +
+        (cU.executionKnown ? ('执行 ' + fmtNum(cU.executionTotal)) : (cU.executionMissing ? '执行未上报' : '无独立执行回执')) +
+        (cU.schedulingKnown ? (' · 调度 ' + fmtNum(cU.schedulingTotal)) : '');
+      sumInfo.appendChild(h('span', 'at-mono', curStepSummary + ' ｜ ' + wholeSummary));
+    } else {
+      sumInfo.appendChild(h('span', 'at-mono', wholeSummary));
+    }
     foot.appendChild(sumInfo);
 
     var links = h('div', 'at-detail-links');
