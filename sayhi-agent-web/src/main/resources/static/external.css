@@ -2964,3 +2964,365 @@ dialog h3 { margin: 0 0 8px; font-size: 16px; }
   color: var(--muted);
   overflow-wrap: anywhere;
 }
+
+/* ---------- SH-06 首屏一屏看懂 6 要素紧凑概览 ---------- */
+.hero-digest-grid {
+  margin-top: 9px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+@media (max-width: 760px) {
+  .hero-digest-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 520px) {
+  .hero-digest-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.hero-digest-cell {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 7px 10px;
+  background: var(--soft);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.hero-digest-cell.is-warn {
+  border-color: var(--tone-quota-bd);
+  background: color-mix(in srgb, var(--tone-quota-bg) 55%, var(--card));
+}
+.hero-digest-cell.is-fail {
+  border-color: var(--tone-fail-bd);
+  background: color-mix(in srgb, var(--tone-fail-bg) 55%, var(--card));
+}
+.hero-digest-cell.is-approval {
+  border-color: var(--tone-approval-bd);
+  background: color-mix(in srgb, var(--tone-approval-bg) 55%, var(--card));
+}
+.hero-digest-k {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+  font-weight: 550;
+}
+.hero-digest-v {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.hero-digest-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.hero-digest-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin-top: 2px;
+  font-size: 11.5px;
+}
+.hero-digest-badge-new {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--tone-run);
+  background: var(--tone-run-bg);
+  border: 1px solid var(--tone-run-bd);
+}
+
+/* ---------- SH-06 四类状态短标签（图标 + 文本 + 语义色） ---------- */
+.st-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid var(--line);
+  background: var(--soft);
+  color: var(--fg);
+  white-space: nowrap;
+  max-width: 100%;
+}
+.st-tag-icon {
+  font-size: 11px;
+  line-height: 1;
+  flex: none;
+}
+.st-tag.kind-fail {
+  color: var(--tone-fail);
+  background: var(--tone-fail-bg);
+  border-color: var(--tone-fail-bd);
+}
+.st-tag.kind-resume {
+  color: var(--tone-handoff);
+  background: var(--tone-handoff-bg);
+  border-color: var(--tone-handoff-bd);
+}
+.st-tag.kind-quota {
+  color: var(--tone-quota);
+  background: var(--tone-quota-bg);
+  border-color: var(--tone-quota-bd);
+}
+.st-tag.kind-approval {
+  color: var(--tone-approval);
+  background: var(--tone-approval-bg);
+  border-color: var(--tone-approval-bd);
+}
+.st-tag.kind-done {
+  color: var(--tone-done);
+  background: var(--tone-done-bg);
+  border-color: var(--tone-done-bd);
+}
+.st-tag.kind-run {
+  color: var(--tone-run);
+  background: var(--tone-run-bg);
+  border-color: var(--tone-run-bd);
+}
+
+/* ---------- SH-06 时间线主干类别、失败/后继分隔、覆盖与增量恢复 ---------- */
+.cat-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--line);
+  background: var(--soft);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.cat-tag.cat-dispatch { color: var(--tone-handoff); border-color: var(--tone-handoff-bd); background: var(--tone-handoff-bg); }
+.cat-tag.cat-reply { color: var(--tone-run); border-color: var(--tone-run-bd); background: var(--tone-run-bg); }
+.cat-tag.cat-artifact { color: var(--tone-done); border-color: var(--tone-done-bd); background: var(--tone-done-bg); }
+.cat-tag.cat-review { color: var(--tone-quota); border-color: var(--tone-quota-bd); background: var(--tone-quota-bg); }
+.cat-tag.cat-decision { color: var(--tone-approval); border-color: var(--tone-approval-bd); background: var(--tone-approval-bg); }
+
+.flow-item.is-failed-attempt .flow-box {
+  border-style: dashed;
+  border-left-style: solid;
+  border-left-width: 4px;
+  border-color: var(--tone-fail-bd);
+  border-left-color: var(--tone-fail);
+}
+.flow-item.is-continuation-attempt {
+  margin-top: 4px;
+}
+.flow-item.is-continuation-attempt .flow-box {
+  border-top: 2px solid var(--tone-handoff-bd);
+}
+.flow-continuation-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 8px;
+  margin-bottom: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--tone-handoff-bg);
+  border: 1px solid var(--tone-handoff-bd);
+  font-size: 11.5px;
+  color: var(--tone-handoff);
+}
+.flow-item.is-artifact-node .flow-box {
+  padding: 8px 12px;
+  background: color-mix(in srgb, var(--tone-done-bg) 35%, var(--card));
+}
+.flow-late-tag {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  border: 1px dashed var(--tone-quota-bd);
+  color: var(--tone-quota);
+  background: var(--tone-quota-bg);
+}
+
+.timeline-error-bar {
+  margin-bottom: 10px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--tone-fail-bd);
+  background: var(--tone-fail-bg);
+  color: var(--tone-fail);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 10px;
+  font-size: 12.5px;
+}
+.timeline-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.timeline-meta-bar {
+  margin-bottom: 10px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--soft);
+  display: grid;
+  gap: 7px;
+  font-size: 12px;
+}
+.timeline-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+}
+.timeline-meta-text {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.timeline-meta-text strong {
+  color: var(--fg);
+  font-weight: 600;
+}
+.timeline-gap-row {
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--tone-quota-bd);
+  background: var(--tone-quota-bg);
+  color: var(--tone-quota);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.timeline-meta-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.timeline-filter-bar {
+  margin-bottom: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 6px;
+}
+.tl-filter-btn {
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  border: 1px solid var(--line);
+  background: var(--soft);
+  color: var(--muted);
+}
+.tl-filter-btn:hover {
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+.tl-filter-btn.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.timeline-new-notice {
+  position: sticky;
+  top: 42px;
+  z-index: 6;
+  margin-bottom: 10px;
+  padding: 7px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--tone-run-bd);
+  background: var(--tone-run-bg);
+  color: var(--tone-run);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  font-size: 12.5px;
+  box-shadow: var(--shadow);
+}
+
+/* ---------- SH-06 多版本复核切换条与版本视图 ---------- */
+.review-ver-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 6px;
+}
+.review-ver-label {
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 600;
+  margin-right: 2px;
+}
+.review-ver-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  border: 1px solid var(--line-strong);
+  background: var(--card);
+  color: var(--fg);
+}
+.review-ver-btn:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.review-ver-btn.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 650;
+}
+.review-ver-card {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--soft);
+  display: grid;
+  gap: 7px;
+}
+.review-ver-card.is-current {
+  border-color: var(--accent-border);
+  background: var(--card);
+}
+.review-ver-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+.review-ver-meta {
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+.review-ver-list {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}

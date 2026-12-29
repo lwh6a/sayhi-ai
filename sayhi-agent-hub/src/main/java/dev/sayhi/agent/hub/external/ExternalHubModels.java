@@ -190,7 +190,126 @@ public final class ExternalHubModels {
       String provenance,
       String source,
       String nativeId,
-      String reasonCode) {}
+      String reasonCode,
+      long seq) {
+    public EventView(
+        String eventId,
+        String time,
+        String agent,
+        String stage,
+        String attemptId,
+        String type,
+        String title,
+        String body,
+        String model,
+        TokenView tokens,
+        String sessionId,
+        boolean nativeSession,
+        String provenance,
+        String source,
+        String nativeId,
+        String reasonCode) {
+      this(
+          eventId,
+          time,
+          agent,
+          stage,
+          attemptId,
+          type,
+          title,
+          body,
+          model,
+          tokens,
+          sessionId,
+          nativeSession,
+          provenance,
+          source,
+          nativeId,
+          reasonCode,
+          0L);
+    }
+  }
+
+  /** SH-06 事件截断覆盖范围与计量缺口说明。 */
+  public record MeteringGap(
+      boolean hasGap,
+      String usageSource,
+      String reason,
+      int uncoveredCount,
+      String uncoveredRange) {}
+
+  /** SH-06 增量游标、分页历史与截断覆盖元信息（无参调用原详情接口时同样返回摘要）。 */
+  public record EventWindow(
+      String mode,
+      boolean incremental,
+      boolean cursorReset,
+      String nextCursor,
+      String beforeCursor,
+      boolean hasOlder,
+      int totalScanned,
+      int totalAvailable,
+      int returnedCount,
+      int omittedBeforeCount,
+      boolean truncated,
+      boolean scanCapped,
+      int truncatedOmittedCount,
+      String coveredFromTime,
+      String coveredToTime,
+      long coveredFromSeq,
+      long coveredToSeq,
+      String fullFromTime,
+      String fullToTime,
+      long fullFromSeq,
+      long fullToSeq,
+      MeteringGap meteringGap) {}
+
+  /** SH-06 按版本组织的独立复核记录（支持同单多轮复核逐版查看）。 */
+  public record ReviewVersionView(
+      int version,
+      String versionLabel,
+      String time,
+      String verdict,
+      int blocking,
+      String client,
+      String model,
+      String sessionId,
+      String attemptId,
+      String patchSha256,
+      String reviewSha256,
+      String source,
+      String eventId,
+      String summary,
+      String body,
+      TokenView tokens,
+      boolean current,
+      int previousVersion) {}
+
+  /** SH-06 首屏一屏看懂摘要：需求关系、当前阶段、客户端与模型、最后有效进展、当前用量与下一步。 */
+  public record RunOverview(
+      String requirementTitle,
+      String requirementGoal,
+      String parentRunId,
+      String supersededByRunId,
+      String currentStage,
+      String currentStatus,
+      String statusKind,
+      String blockedReason,
+      String activeClient,
+      String activeModel,
+      String previousStage,
+      String previousHandoffTarget,
+      String lastProgressTitle,
+      String lastProgressSummary,
+      String lastProgressTime,
+      String lastProgressEventId,
+      int totalInvocations,
+      String latestInvocationTime,
+      String usageSummary,
+      String usageSource,
+      boolean hasMeteringGap,
+      String meteringGapSummary,
+      String nextStep,
+      String nextAnchor) {}
 
   public record ArtifactView(
       String kind, String sha256, String file, String stage, String label, long bytes, String createdAt) {}
@@ -404,7 +523,55 @@ public final class ExternalHubModels {
       String waitingOn,
       RecoveryView recovery,
       BudgetSnapshot budget,
-      boolean readOnlyProject) {
+      boolean readOnlyProject,
+      RunOverview overview,
+      List<ReviewVersionView> reviewVersions,
+      EventWindow eventWindow) {
+    public RunDetail(
+        ProjectView project,
+        RunSummary run,
+        String brief,
+        List<StageView> stages,
+        List<EventView> events,
+        List<ArtifactView> artifacts,
+        List<DiffLine> diff,
+        ReviewView review,
+        Gate gate,
+        List<DecisionView> decisions,
+        String cursor,
+        String url,
+        int eventsTotal,
+        UsageView usage,
+        AutonomyView autonomy,
+        String waitingOn,
+        RecoveryView recovery,
+        BudgetSnapshot budget,
+        boolean readOnlyProject) {
+      this(
+          project,
+          run,
+          brief,
+          stages,
+          events,
+          artifacts,
+          diff,
+          review,
+          gate,
+          decisions,
+          cursor,
+          url,
+          eventsTotal,
+          usage,
+          autonomy,
+          waitingOn,
+          recovery,
+          budget,
+          readOnlyProject,
+          null,
+          List.of(),
+          null);
+    }
+
     public RunDetail(
         ProjectView project,
         RunSummary run,
@@ -442,7 +609,10 @@ public final class ExternalHubModels {
           waitingOn,
           recovery,
           null,
-          false);
+          false,
+          null,
+          List.of(),
+          null);
     }
 
     public RunDetail(
@@ -481,7 +651,10 @@ public final class ExternalHubModels {
           waitingOn,
           null,
           null,
-          false);
+          false,
+          null,
+          List.of(),
+          null);
     }
   }
 
@@ -511,12 +684,26 @@ public final class ExternalHubModels {
     }
   }
 
+  /** SH-06 关联汇总增量元信息（无参调用原 aggregate 接口仍返回完整事件）。 */
+  public record AggregateWindow(
+      String mode, boolean unchanged, boolean cursorReset, String version, String childCursor) {}
+
   public record RunAggregate(
       RunSummary run,
       List<AggregateRun> runs,
       List<AggregateEvent> events,
       AggregateUsage usage,
-      List<String> warnings) {}
+      List<String> warnings,
+      AggregateWindow window) {
+    public RunAggregate(
+        RunSummary run,
+        List<AggregateRun> runs,
+        List<AggregateEvent> events,
+        AggregateUsage usage,
+        List<String> warnings) {
+      this(run, runs, events, usage, warnings, null);
+    }
+  }
 
   public record DecisionRequest(
       String decision, String note, String patchSha256, String reviewSha256, Boolean acknowledged) {}

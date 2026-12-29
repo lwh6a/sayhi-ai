@@ -48,12 +48,37 @@ public class ExternalHubService {
   private static final Pattern ARTIFACT_FILE = Pattern.compile("^[a-f0-9]{64}\\.(diff|json|md)$");
   private static final Pattern DECISION_FILE = Pattern.compile("^[0-9a-f]{64}\\.json$");
   private static final int MAX_ARCHIVE_REASON_LENGTH = 300;
+  private static final int DEFAULT_INIT_ORDINARY_LIMIT = 160;
+  private static final int DEFAULT_HISTORY_PAGE_LIMIT = 250;
+  private static final int MAX_PAGE_LIMIT = 1000;
+  private static final Pattern PRIVATE_REASONING_OPEN =
+      Pattern.compile(
+          "(?i)<(think|thinking|thought|reasoning|internal_reasoning|redacted_reasoning)\\b[^>]*>");
+  private static final Pattern PATCH_SHA_LINE =
+      Pattern.compile(
+          "(?i)^(?:FULL_PATCH\\s*[:=\\s]\\s*|(?:full_?patch|patch)_?(?:sha256|hash)\\s*[:=]\\s*)([0-9a-f]{64})\\b.*");
+  private static final Pattern REVIEW_SHA_LINE =
+      Pattern.compile("(?i)^review_?(?:sha256|hash)\\s*[:=]\\s*([0-9a-f]{64})\\b.*");
+  private static final Pattern PART_FRACTION =
+      Pattern.compile("(?<![0-9/])(\\d{1,2})\\s*/\\s*(\\d{1,2})(?![0-9/])");
+  private static final Pattern PEM_PRIVATE_KEY =
+      Pattern.compile("(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----");
+  private static final Pattern SECRET_BEARER =
+      Pattern.compile("(?i)(Authorization\\s*[:=]\\s*Bearer\\s+|Bearer\\s+)([A-Za-z0-9._~+/=-]{12,})");
+  private static final Pattern SECRET_PREFIXED_KEY =
+      Pattern.compile(
+          "\\b(sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\\b");
+  private static final Pattern SECRET_KV =
+      Pattern.compile(
+          "(?i)\\b((?:api|access|refresh|auth|client|session|private|secret)[_-]?(?:key|token|secret)|password|passwd|x-api-key|set-cookie|cookie)(\\s*[:=]\\s*)([\"']?)([^\\s,'\";\\r\\n]{8,})\\3");
+  private static final Pattern REVIEW_PART_TITLE =
+      Pattern.compile("^分片独立复核\\s*\\d+\\s*/\\s*\\d+.*|.*分片独立复核[\\s\\S]*非审批回执.*");
   private static final List<String> STAGES = List.of("design", "develop", "review");
   private static final Set<String> EVENT_TYPES =
       Set.of("meta", "message", "tool", "step", "terminal", "file", "handoff", "review");
   private static final ExternalHubModels.EventView SKIPPED_EVENT =
       new ExternalHubModels.EventView(
-          "", "", "", "", "", "", "", "", "", null, "", false, "", "", "", "");
+          "", "", "", "", "", "", "", "", "", null, "", false, "", "", "", "", 0L);
 
   private final ObjectMapper mapper;
   private final String mode;
@@ -67,9 +92,44 @@ public class ExternalHubService {
   private final Path root;
   private final ExternalInboxArchiveStore archiveStore;
   private final ExternalBudgetStore budgetStore;
+  private final String seqEpoch = Long.toString(System.currentTimeMillis(), 36);
   private final Map<String, Map<String, ExternalHubModels.EventView>> eventCache = new ConcurrentHashMap<>();
+  private final Map<String, RunSeqTracker> seqTrackers = new ConcurrentHashMap<>();
   private final Map<String, PatchStat> patchStatCache = new ConcurrentHashMap<>();
   private final ThreadLocal<Boolean> eventsTruncated = new ThreadLocal<>();
+
+  private static final class RunSeqTracker {
+    private long nextSeq = 0L;
+    private final Map<String, Long> keyToSeq = new LinkedHashMap<>();
+
+    synchronized long seqFor(String key) {
+      Long existing = keyToSeq.get(key);
+      if (existing != null) {
+        return existing;
+      }
+      nextSeq += 1L;
+      keyToSeq.put(key, nextSeq);
+      return nextSeq;
+    }
+  }
+
+  private record EventLoadResult(
+      List<ExternalHubModels.EventView> events,
+      int totalUniqueScanned,
+      int omittedTotal,
+      int omittedEssential,
+      int omittedOrdinary,
+      boolean truncated,
+      boolean scanCapped,
+      String fullFromTime,
+      String fullToTime,
+      long fullFromSeq,
+      long fullToSeq,
+      String coveredFromTime,
+      String coveredToTime,
+      long coveredFromSeq,
+      long coveredToSeq,
+      String uncoveredRange) {}
 
   private record PatchStat(
       String sha256, int files, int adds, int dels, boolean truncated, List<String> sampleFiles) {}
@@ -249,7 +309,10 @@ public class ExternalHubService {
         base.waitingOn(),
         recovery,
         budget,
-        base.readOnlyProject());
+        base.readOnlyProject(),
+        base.overview(),
+        base.reviewVersions(),
+        base.eventWindow());
   }
 
   boolean isAllowedProject(String pid) {
@@ -420,6 +483,145 @@ public class ExternalHubService {
 
   private static String text(JsonNode n, String field) {
     return n == null ? "" : n.path(field).asText("");
+  }
+
+  /** 剥离模型私有推理段并对密钥/令牌执行保守脱敏（保留反引号/代码块字面量与普通 SHA-256 摘要）。 */
+  private static String sanitizePublicText(String raw) {
+    if (raw == null || raw.isEmpty()) {
+      return "";
+    }
+    String s = stripPrivateReasoning(raw);
+    s = PEM_PRIVATE_KEY.matcher(s).replaceAll("[已隐藏私钥内容]");
+    s = SECRET_BEARER.matcher(s).replaceAll("$1[已脱敏凭据]");
+    s = SECRET_PREFIXED_KEY.matcher(s).replaceAll("[已脱敏密钥]");
+    s = SECRET_KV.matcher(s).replaceAll("$1$2[已脱敏凭据]");
+    return s;
+  }
+
+  private static String stripPrivateReasoning(String raw) {
+    if (raw.indexOf('<') < 0) {
+      return raw;
+    }
+    int n = raw.length();
+    StringBuilder out = new StringBuilder(n);
+    int i = 0;
+    boolean lineStart = true;
+    boolean onlyIndent = true;
+    while (i < n) {
+      char c = raw.charAt(i);
+      if (lineStart) {
+        int j = i;
+        while (j < n && (raw.charAt(j) == ' ' || raw.charAt(j) == '\t')) j++;
+        if (j < n && (raw.charAt(j) == '`' || raw.charAt(j) == '~')) {
+          char fc = raw.charAt(j);
+          int k = j;
+          while (k < n && raw.charAt(k) == fc) k++;
+          int flen = k - j;
+          if (flen >= 3) {
+            int nl = raw.indexOf('\n', k);
+            int lineEnd = nl < 0 ? n : nl;
+            if (fc != '`' || raw.indexOf('`', k) < 0 || raw.indexOf('`', k) >= lineEnd) {
+              int scan = nl < 0 ? n : nl + 1;
+              while (scan < n) {
+                int nextNl = raw.indexOf('\n', scan);
+                int le = nextNl < 0 ? n : nextNl;
+                int p = scan;
+                while (p < le && (raw.charAt(p) == ' ' || raw.charAt(p) == '\t')) p++;
+                int q = p;
+                while (q < le && raw.charAt(q) == fc) q++;
+                int r = q;
+                while (r < le && (raw.charAt(r) == ' ' || raw.charAt(r) == '\t' || raw.charAt(r) == '\r')) r++;
+                scan = nextNl < 0 ? n : nextNl + 1;
+                if (q - p >= flen && r == le) break;
+              }
+              out.append(raw, i, scan);
+              i = scan;
+              lineStart = true;
+              onlyIndent = true;
+              continue;
+            }
+          }
+        }
+      }
+      if (c == '`') {
+        int k = i;
+        while (k < n && raw.charAt(k) == '`') k++;
+        int close = findClosingBackticks(raw, k, k - i);
+        if (close >= 0) {
+          out.append(raw, i, close);
+          i = close;
+          lineStart = raw.charAt(close - 1) == '\n';
+          onlyIndent = lineStart;
+        } else {
+          out.append(raw, i, k);
+          i = k;
+          lineStart = false;
+          onlyIndent = false;
+        }
+        continue;
+      }
+      if (c == '<') {
+        var m = PRIVATE_REASONING_OPEN.matcher(raw);
+        m.region(i, n);
+        if (m.lookingAt()) {
+          int closeEnd = findClosingReasoningTag(raw, m.end(), m.group(1));
+          if (closeEnd >= 0) {
+            i = closeEnd;
+            continue;
+          }
+          if (onlyIndent) break;
+        }
+      }
+      out.append(c);
+      if (c == '\n') {
+        lineStart = true;
+        onlyIndent = true;
+      } else {
+        lineStart = false;
+        if (c != ' ' && c != '\t' && c != '\r') onlyIndent = false;
+      }
+      i++;
+    }
+    return out.toString();
+  }
+
+  private static int findClosingBackticks(String s, int from, int ticks) {
+    int n = s.length();
+    int i = from;
+    while (i < n) {
+      char c = s.charAt(i);
+      if (c == '`') {
+        int k = i;
+        while (k < n && s.charAt(k) == '`') k++;
+        if (k - i == ticks) return k;
+        i = k;
+      } else if (c == '\n') {
+        int k = i + 1;
+        while (k < n && (s.charAt(k) == ' ' || s.charAt(k) == '\t' || s.charAt(k) == '\r')) k++;
+        if (k < n && s.charAt(k) == '\n') return -1;
+        i++;
+      } else {
+        i++;
+      }
+    }
+    return -1;
+  }
+
+  private static int findClosingReasoningTag(String s, int from, String tag) {
+    int n = s.length();
+    int tlen = tag.length();
+    int i = from;
+    while (i < n) {
+      int lt = s.indexOf('<', i);
+      if (lt < 0 || lt + 2 + tlen >= n) return -1;
+      if (s.charAt(lt + 1) == '/' && s.regionMatches(true, lt + 2, tag, 0, tlen)) {
+        int p = lt + 2 + tlen;
+        while (p < n && (s.charAt(p) == ' ' || s.charAt(p) == '\t' || s.charAt(p) == '\r' || s.charAt(p) == '\n')) p++;
+        if (p < n && s.charAt(p) == '>') return p + 1;
+      }
+      i = lt + 1;
+    }
+    return -1;
   }
 
   private static String sha256(byte[] bytes) {
@@ -1689,7 +1891,7 @@ public class ExternalHubService {
                   denied,
                   exitCode,
                   blocking,
-                  text(n, "body"),
+                  sanitizePublicText(text(n, "body")),
                   reviewSha,
                   text(n, "receivedAt"),
                   source);
@@ -1909,6 +2111,57 @@ public class ExternalHubService {
   }
 
   private List<ExternalHubModels.EventView> events(Path runDir, String pid, String rid) {
+    return loadEventsWithMeta(runDir, pid, rid).events();
+  }
+
+  private static String dedupKeyOf(ExternalHubModels.EventView e) {
+    return e.eventId().isBlank()
+        ? ("k:"
+            + e.time()
+            + "\n"
+            + e.type()
+            + "\n"
+            + e.sessionId()
+            + "\n"
+            + e.attemptId()
+            + "\n"
+            + e.title())
+        : ("id:" + e.eventId());
+  }
+
+  private static ExternalHubModels.EventView withSeq(ExternalHubModels.EventView e, long seq) {
+    if (e.seq() == seq) {
+      return e;
+    }
+    return new ExternalHubModels.EventView(
+        e.eventId(),
+        e.time(),
+        e.agent(),
+        e.stage(),
+        e.attemptId(),
+        e.type(),
+        e.title(),
+        e.body(),
+        e.model(),
+        e.tokens(),
+        e.sessionId(),
+        e.nativeSession(),
+        e.provenance(),
+        e.source(),
+        e.nativeId(),
+        e.reasonCode(),
+        seq);
+  }
+
+  private EventLoadResult loadEventsWithMeta(Path runDir, String pid, String rid) {
+    RunSeqTracker tracker = seqTrackers.computeIfAbsent(pid + "/" + rid, k -> new RunSeqTracker());
+    synchronized (tracker) {
+      return loadEventsWithMetaLocked(runDir, pid, rid, tracker);
+    }
+  }
+
+  private EventLoadResult loadEventsWithMetaLocked(
+      Path runDir, String pid, String rid, RunSeqTracker tracker) {
     Map<String, ExternalHubModels.EventView> cache =
         eventCache.computeIfAbsent(pid + "/" + rid, k -> new ConcurrentHashMap<>());
     List<ExternalHubModels.EventView> all = new ArrayList<>();
@@ -1916,13 +2169,10 @@ public class ExternalHubService {
     try {
       dirPath = safeChild(runDir, "events");
     } catch (ResponseStatusException e) {
-      return all;
+      return new EventLoadResult(List.of(), 0, 0, 0, 0, false, false, "", "", 0L, 0L, "", "", 0L, 0L, "");
     }
-    if (!Files.isDirectory(dirPath, LinkOption.NOFOLLOW_LINKS)) {
-      return all;
-    }
-    if (maxEvents <= 0) {
-      return all;
+    if (!Files.isDirectory(dirPath, LinkOption.NOFOLLOW_LINKS) || maxEvents <= 0) {
+      return new EventLoadResult(List.of(), 0, 0, 0, 0, false, false, "", "", 0L, 0L, "", "", 0L, 0L, "");
     }
     int maxScan =
         maxEvents >= 200_000
@@ -1980,8 +2230,8 @@ public class ExternalHubService {
               continue; // 未知类型与普通 usage 不展示、不计费
             }
             String sessionId = text(n, "sessionId");
-            String title = text(n, "title");
-            String body = text(n, "body");
+            String title = sanitizePublicText(text(n, "title"));
+            String body = sanitizePublicText(text(n, "body"));
             if ("tool".equals(type)) {
               // 只展示工具名，不引入原始参数
               String raw = text(n, "tool");
@@ -2010,7 +2260,8 @@ public class ExternalHubService {
                     text(n, "provenance"),
                     text(n, "source"),
                     text(n, "nativeId"),
-                    text(n, "reasonCode"));
+                    text(n, "reasonCode"),
+                    0L);
             if (cache.size() < maxScan) {
               cache.put(ck, v);
             }
@@ -2032,34 +2283,61 @@ public class ExternalHubService {
     all.sort(
         Comparator.comparing(ExternalHubModels.EventView::time)
             .thenComparing(ExternalHubModels.EventView::eventId));
-    // 同一 eventId 只保留一条，持久列表不重复。
+    // 同一 eventId 只保留一条，持久列表不重复；并按首次观察顺序赋予单调 seq，确保同毫秒和迟到旧时间回执不丢。
     List<ExternalHubModels.EventView> uniq = new ArrayList<>();
     Set<String> seen = new java.util.HashSet<>();
     for (ExternalHubModels.EventView e : all) {
-      String key =
-          e.eventId().isBlank()
-              ? ("k:"
-                  + e.time()
-                  + "\n"
-                  + e.type()
-                  + "\n"
-                  + e.sessionId()
-                  + "\n"
-                  + e.attemptId()
-                  + "\n"
-                  + e.title())
-              : ("id:" + e.eventId());
+      String key = dedupKeyOf(e);
       if (seen.add(key)) {
-        uniq.add(e);
+        long seq = tracker.seqFor(key);
+        uniq.add(withSeq(e, seq));
       }
     }
-    return limitEvents(uniq, rid, scanCapped);
+    return limitEventsWithMeta(uniq, rid, scanCapped);
   }
 
-  private List<ExternalHubModels.EventView> limitEvents(
+  private EventLoadResult limitEventsWithMeta(
       List<ExternalHubModels.EventView> uniq, String rid, boolean scanCapped) {
+    String fullFromTime = "";
+    String fullToTime = "";
+    long fullFromSeq = 0L;
+    long fullToSeq = 0L;
+    for (ExternalHubModels.EventView e : uniq) {
+      if (!e.time().isBlank()) {
+        if (fullFromTime.isEmpty() || e.time().compareTo(fullFromTime) < 0) {
+          fullFromTime = e.time();
+        }
+        if (fullToTime.isEmpty() || e.time().compareTo(fullToTime) > 0) {
+          fullToTime = e.time();
+        }
+      }
+      if (e.seq() > 0L) {
+        if (fullFromSeq == 0L || e.seq() < fullFromSeq) {
+          fullFromSeq = e.seq();
+        }
+        if (e.seq() > fullToSeq) {
+          fullToSeq = e.seq();
+        }
+      }
+    }
     if (uniq.size() <= maxEvents && !scanCapped) {
-      return uniq;
+      return new EventLoadResult(
+          uniq,
+          uniq.size(),
+          0,
+          0,
+          0,
+          false,
+          false,
+          fullFromTime,
+          fullToTime,
+          fullFromSeq,
+          fullToSeq,
+          fullFromTime,
+          fullToTime,
+          fullFromSeq,
+          fullToSeq,
+          "");
     }
     List<Integer> core = new ArrayList<>();
     List<Integer> secondary = new ArrayList<>();
@@ -2095,14 +2373,63 @@ public class ExternalHubService {
       eventsTruncated.set(Boolean.TRUE);
     }
     String noticeTime = "";
+    String covFromTime = "";
+    String covToTime = "";
+    long covFromSeq = 0L;
+    long covToSeq = 0L;
+    String omitFromTime = "";
+    String omitToTime = "";
+    long omitFromSeq = 0L;
+    long omitToSeq = 0L;
     for (int i = 0; i < uniq.size(); i++) {
-      if (!keep[i]) {
-        noticeTime = uniq.get(i).time();
-        break;
+      ExternalHubModels.EventView ev = uniq.get(i);
+      if (keep[i]) {
+        if (!ev.time().isBlank()) {
+          if (covFromTime.isEmpty() || ev.time().compareTo(covFromTime) < 0) covFromTime = ev.time();
+          if (covToTime.isEmpty() || ev.time().compareTo(covToTime) > 0) covToTime = ev.time();
+        }
+        if (ev.seq() > 0L) {
+          if (covFromSeq == 0L || ev.seq() < covFromSeq) covFromSeq = ev.seq();
+          if (ev.seq() > covToSeq) covToSeq = ev.seq();
+        }
+      } else {
+        if (noticeTime.isEmpty()) {
+          noticeTime = ev.time();
+        }
+        if (!ev.time().isBlank()) {
+          if (omitFromTime.isEmpty() || ev.time().compareTo(omitFromTime) < 0) omitFromTime = ev.time();
+          if (omitToTime.isEmpty() || ev.time().compareTo(omitToTime) > 0) omitToTime = ev.time();
+        }
+        if (ev.seq() > 0L) {
+          if (omitFromSeq == 0L || ev.seq() < omitFromSeq) omitFromSeq = ev.seq();
+          if (ev.seq() > omitToSeq) omitToSeq = ev.seq();
+        }
       }
     }
     if (noticeTime.isEmpty() && !uniq.isEmpty()) {
       noticeTime = uniq.get(0).time();
+    }
+    String uncoveredRange = "";
+    if (scanCapped) {
+      uncoveredRange =
+          "事件目录超过安全扫描上限"
+              + (omittedTotal > 0 ? "且已省略 " + omittedTotal + " 条事件" : "")
+              + "（部分文件未扫描，起止范围不完整）";
+    } else if (omittedTotal > 0) {
+      StringBuilder rb = new StringBuilder();
+      if (omitFromSeq > 0L && omitToSeq > 0L) {
+        rb.append("序号 #").append(omitFromSeq).append("–#").append(omitToSeq);
+      }
+      if (!omitFromTime.isEmpty()) {
+        if (rb.length() > 0) rb.append(" · ");
+        rb.append(omitFromTime);
+        if (!omitToTime.isEmpty() && !omitToTime.equals(omitFromTime)) {
+          rb.append(" ～ ").append(omitToTime);
+        }
+      }
+      if (rb.length() > 0) rb.append(" · ");
+      rb.append("省略 ").append(omittedTotal).append(" 条");
+      uncoveredRange = rb.toString();
     }
 
     List<ExternalHubModels.EventView> out =
@@ -2148,7 +2475,8 @@ public class ExternalHubService {
               "hub",
               "hub-limit",
               "",
-              "");
+              "",
+              0L);
       int insertAt = 0;
       if (!out.isEmpty()) {
         int pos = out.size() - 1;
@@ -2162,7 +2490,23 @@ public class ExternalHubService {
       }
       out.add(insertAt, notice);
     }
-    return out;
+    return new EventLoadResult(
+        out,
+        uniq.size(),
+        omittedTotal,
+        omittedEssential,
+        omittedOrdinary,
+        true,
+        scanCapped,
+        fullFromTime,
+        fullToTime,
+        fullFromSeq,
+        fullToSeq,
+        covFromTime,
+        covToTime,
+        covFromSeq,
+        covToSeq,
+        uncoveredRange);
   }
 
   private static boolean isCoreEssentialEvent(ExternalHubModels.EventView e) {
@@ -3028,10 +3372,12 @@ public class ExternalHubService {
     }
 
     eventsTruncated.set(Boolean.FALSE);
+    EventLoadResult eventLoad;
     List<ExternalHubModels.EventView> all;
     boolean incompleteRecords;
     try {
-      all = events(runDir, pid, rid);
+      eventLoad = loadEventsWithMeta(runDir, pid, rid);
+      all = eventLoad.events();
       incompleteRecords = Boolean.TRUE.equals(eventsTruncated.get());
     } finally {
       eventsTruncated.remove();
@@ -3182,12 +3528,30 @@ public class ExternalHubService {
                     autonomy.present() && !autonomy.currentStage().isBlank()
                         ? autonomy.currentStage()
                         : currentStage)));
+    List<ExternalHubModels.ReviewVersionView> reviewVersions =
+        deriveReviewVersions(runDir, m, all, bundle);
+    ExternalHubModels.MeteringGap meteringGap = buildMeteringGap(eventLoad, usage);
+    WindowSelection windowSel = selectEventWindow(pid, rid, all, eventLoad, after, meteringGap);
+    ExternalHubModels.RunOverview overview =
+        buildRunOverview(
+            m,
+            stages,
+            all,
+            bundle,
+            decisionViews,
+            autonomy,
+            usage,
+            budgetSnapshot,
+            meteringGap,
+            state,
+            currentStage,
+            waitingOn);
     return new ExternalHubModels.RunDetail(
         project,
         summary(pid, rid, m, state, currentStage),
-        text(m, "brief"),
+        sanitizePublicText(text(m, "brief")),
         stages,
-        all,
+        windowSel.events(),
         artifacts,
         bundle.diff(),
         bundle.review(),
@@ -3201,7 +3565,1207 @@ public class ExternalHubService {
         waitingOn,
         recovery,
         budgetSnapshot,
-        explicitReadOnly);
+        explicitReadOnly,
+        overview,
+        reviewVersions,
+        windowSel.window());
+  }
+
+  private record WindowSelection(
+      List<ExternalHubModels.EventView> events, ExternalHubModels.EventWindow window) {}
+
+  private static boolean isReviewPartEvent(ExternalHubModels.EventView e) {
+    if (e == null) {
+      return false;
+    }
+    if ("hub-autonomy".equals(e.source()) || "codex-dispatch".equals(e.source())) {
+      return false;
+    }
+    if (e.source() != null && e.source().startsWith("review-part|")) {
+      return true;
+    }
+    String title = e.title() == null ? "" : e.title().trim();
+    return REVIEW_PART_TITLE.matcher(title).matches();
+  }
+
+  private static String detectEventVerdict(ExternalHubModels.EventView e) {
+    if (e == null) {
+      return "";
+    }
+    String body = e.body() == null ? "" : e.body();
+    for (String rawLine : body.split("\\r?\\n")) {
+      String tr = rawLine.trim();
+      if (tr.isEmpty()) {
+        continue;
+      }
+      if (tr.matches("^[0-9a-fA-F]{40,64}$")
+          || tr.matches("(?i)^(?:[a-z0-9_.-]*(?:sha256|hash)\\s*[:=]|(?:COVERED|FULL_PATCH)\\s*[:=\\s]\\s*[0-9a-f]{32,64}).*$")) {
+        continue;
+      }
+      String up = tr.toUpperCase();
+      if (up.startsWith("CHANGES_REQUESTED")) return "CHANGES_REQUESTED";
+      if (up.startsWith("BLOCK")) return "BLOCK";
+      if (up.startsWith("FAIL")) return "FAIL";
+      if (up.startsWith("PASS")) return "PASS";
+      break;
+    }
+    String title = e.title() == null ? "" : e.title();
+    if (title.contains("CHANGES_REQUESTED") || title.contains("需修改")) return "CHANGES_REQUESTED";
+    if (title.contains("BLOCK") || title.contains("阻断")) return "BLOCK";
+    if (title.contains("QUOTA") || "QUOTA_5H".equalsIgnoreCase(e.reasonCode()) || "QUOTA_EXHAUSTED".equalsIgnoreCase(e.reasonCode())) {
+      return "QUOTA";
+    }
+    if (title.contains("FAIL") || title.contains("未通过") || title.contains("不通过") || badFinal(e)) {
+      return "FAIL";
+    }
+    if (title.contains("PASS") || title.contains("通过")) return "PASS";
+    return "";
+  }
+
+  private static int countBlockingLines(String body) {
+    if (body == null || body.isBlank()) {
+      return 0;
+    }
+    int count = 0;
+    for (String line : body.split("\\r?\\n")) {
+      if (line.trim().matches("(?i)^(?:[-*•]\\s*|\\d+[.)、]\\s*)?BLOCK\\s*[:：]\\s*.+$")) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  private static String summarizePublicBody(String body, String fallback) {
+    String clean = sanitizePublicText(body);
+    if (!clean.isBlank()) {
+      for (String raw : clean.split("\\r?\\n")) {
+        String tr = raw.trim();
+        if (tr.isEmpty()) continue;
+        if (tr.matches("^[0-9a-fA-F]{40,64}$")) continue;
+        if (tr.matches("(?i)^(?:COVERED|FULL_PATCH|patch_?sha256|review_?sha256)\\b.*")) continue;
+        if (tr.equals("@@REPORT") || tr.equals("@@END") || tr.startsWith("@@EDIT ")) continue;
+        return tr.length() > 180 ? tr.substring(0, 178) + " …" : tr;
+      }
+    }
+    String fb = sanitizePublicText(fallback).trim();
+    return fb.length() > 180 ? fb.substring(0, 178) + " …" : fb;
+  }
+
+  private static final class MutableReviewRound {
+    String time = "";
+    long sortSeq = Long.MAX_VALUE;
+    String verdict = "";
+    int blocking = 0;
+    String client = "";
+    String model = "";
+    String sessionId = "";
+    String fallbackSessionId = "";
+    String attemptId = "";
+    String fallbackAttemptId = "";
+    String patchSha256 = "";
+    String reviewSha256 = "";
+    String source = "";
+    String eventId = "";
+    String wholeReviewEventId = "";
+    String terminalEventId = "";
+    String body = "";
+    String title = "";
+    ExternalHubModels.TokenView tokens = null;
+    boolean hasReceipt = false;
+    int partCount = 0;
+    int lastPartIndex = 0;
+    int expectedPartTotal = 0;
+    int reviewCycle = -1;
+    boolean partRejected = false;
+    boolean closed = false;
+    final Set<Integer> seenPartIndices = new LinkedHashSet<>();
+    final Set<String> partAttemptIds = new LinkedHashSet<>();
+  }
+
+  private static boolean isNegativeVerdict(String v) {
+    if (v == null || v.isBlank()) return false;
+    String u = v.trim().toUpperCase();
+    return "CHANGES_REQUESTED".equals(u) || "BLOCK".equals(u) || "FAIL".equals(u)
+        || "FAILED".equals(u) || "ERROR".equals(u) || "REJECTED".equals(u) || "QUOTA".equals(u);
+  }
+
+  private static boolean isPositiveVerdict(String v) {
+    if (v == null || v.isBlank()) return false;
+    String u = v.trim().toUpperCase();
+    return "PASS".equals(u) || "APPROVED".equals(u) || "OK".equals(u);
+  }
+
+  private static boolean verdictsConflict(String a, String b) {
+    return (isPositiveVerdict(a) && isNegativeVerdict(b))
+        || (isNegativeVerdict(a) && isPositiveVerdict(b));
+  }
+
+  private static boolean isReviewCycleBoundary(ExternalHubModels.EventView e) {
+    String st = stageOf(e);
+    if (st.isBlank() || "review".equals(st)) return false;
+    String tp = e.type() == null ? "" : e.type().trim().toLowerCase();
+    return "implement".equals(st) || "revise".equals(st) || "develop".equals(st) || "fix".equals(st)
+        || "patch".equals(tp) || "deliver".equals(tp) || "terminal".equals(tp);
+  }
+
+  private static String extractEventPatchSha(ExternalHubModels.EventView e) {
+    String body = e == null || e.body() == null ? "" : e.body();
+    String standalone = "";
+    int seen = 0;
+    for (String raw : body.split("\\r?\\n")) {
+      String tr = raw.trim();
+      if (tr.isEmpty()) continue;
+      seen++;
+      var m = PATCH_SHA_LINE.matcher(tr);
+      if (m.matches()) return m.group(1).toLowerCase();
+      if (standalone.isEmpty() && seen <= 6 && tr.matches("^[0-9a-fA-F]{64}$")) {
+        standalone = tr.toLowerCase();
+      }
+      if (seen >= 40) break;
+    }
+    return standalone;
+  }
+
+  private static String extractEventReviewSha(ExternalHubModels.EventView e) {
+    String body = e == null || e.body() == null ? "" : e.body();
+    int seen = 0;
+    for (String raw : body.split("\\r?\\n")) {
+      String tr = raw.trim();
+      if (tr.isEmpty()) continue;
+      var m = REVIEW_SHA_LINE.matcher(tr);
+      if (m.matches()) return m.group(1).toLowerCase();
+      if (++seen >= 40) break;
+    }
+    return "";
+  }
+
+  private static int[] extractPartFraction(ExternalHubModels.EventView e) {
+    for (String text : List.of(e.source() == null ? "" : e.source(), e.title() == null ? "" : e.title())) {
+      var m = PART_FRACTION.matcher(text);
+      while (m.find()) {
+        int idx = Integer.parseInt(m.group(1));
+        int total = Integer.parseInt(m.group(2));
+        if (idx >= 1 && total >= idx && total <= 50) return new int[] {idx, total};
+      }
+    }
+    return new int[] {0, 0};
+  }
+
+  private static boolean attemptConflicts(MutableReviewRound c, String evAttempt) {
+    return !evAttempt.isBlank() && !c.attemptId.isBlank() && !evAttempt.equals(c.attemptId);
+  }
+
+  private static boolean shaConflicts(MutableReviewRound c, String patchSha, String reviewSha) {
+    if (!patchSha.isBlank() && !c.patchSha256.isBlank() && !patchSha.equalsIgnoreCase(c.patchSha256)) {
+      return true;
+    }
+    return !reviewSha.isBlank() && !c.reviewSha256.isBlank() && !reviewSha.equalsIgnoreCase(c.reviewSha256);
+  }
+
+  private static boolean receiptConflicts(MutableReviewRound c, MutableReviewRound r) {
+    if (c.hasReceipt || attemptConflicts(c, r.attemptId) || shaConflicts(c, r.patchSha256, r.reviewSha256)) {
+      return true;
+    }
+    if (isPositiveVerdict(r.verdict) && (c.partRejected || isNegativeVerdict(c.verdict))) return true;
+    return (!c.wholeReviewEventId.isBlank() || c.partCount == 0) && verdictsConflict(r.verdict, c.verdict);
+  }
+
+  private static void applyReceipt(MutableReviewRound dst, MutableReviewRound r) {
+    dst.hasReceipt = true;
+    dst.closed = true;
+    dst.reviewSha256 = r.reviewSha256;
+    dst.patchSha256 = firstNonBlank(r.patchSha256, dst.patchSha256);
+    dst.verdict = firstNonBlank(r.verdict, dst.verdict);
+    dst.blocking = r.blocking;
+    dst.client = firstNonBlank(r.client, dst.client);
+    dst.model = firstNonBlank(r.model, dst.model);
+    dst.sessionId = firstNonBlank(r.sessionId, dst.sessionId);
+    dst.attemptId = firstNonBlank(r.attemptId, dst.attemptId);
+    dst.source = firstNonBlank(r.source, dst.source);
+    dst.time = firstNonBlank(r.time, dst.time);
+    dst.body = firstNonBlank(r.body, dst.body);
+    dst.title = firstNonBlank(r.title, dst.title);
+  }
+
+  private List<ExternalHubModels.ReviewVersionView> deriveReviewVersions(
+      Path runDir,
+      JsonNode manifest,
+      List<ExternalHubModels.EventView> allEvents,
+      Bundle latestBundle) {
+    List<MutableReviewRound> receipts = new ArrayList<>();
+    List<ArtifactRef> receiptRefs = new ArrayList<>();
+    for (JsonNode a : manifest.path("artifacts")) {
+      if ("receipt".equals(text(a, "kind")) && "review".equals(text(a, "stage"))) {
+        receiptRefs.add(
+            new ArtifactRef(
+                "receipt", text(a, "sha256"), text(a, "file"), text(a, "stage"),
+                text(a, "label"), a.path("bytes").asLong(0), text(a, "createdAt")));
+      }
+    }
+    receiptRefs.sort(Comparator.comparing(ArtifactRef::createdAt).thenComparing(ArtifactRef::sha256));
+    Path artifactsDir = null;
+    try {
+      artifactsDir = safeChild(runDir, "artifacts");
+    } catch (ResponseStatusException ignored) {
+      artifactsDir = null;
+    }
+    Set<String> seenReceiptShas = new LinkedHashSet<>();
+    for (ArtifactRef rec : receiptRefs) {
+      if (artifactsDir == null || !ARTIFACT_FILE.matcher(rec.file()).matches() || !rec.file().endsWith(".json")) {
+        continue;
+      }
+      try {
+        byte[] bytes = readBytes(safeChild(artifactsDir, rec.file()));
+        String actualSha = sha256(bytes);
+        if (!seenReceiptShas.add(actualSha)) continue;
+        JsonNode n = mapper.readTree(new String(bytes, StandardCharsets.UTF_8));
+        MutableReviewRound r = new MutableReviewRound();
+        r.hasReceipt = true;
+        r.closed = true;
+        r.reviewSha256 = actualSha;
+        r.patchSha256 = text(n, "patchSha256").trim();
+        r.verdict = text(n, "verdict");
+        r.blocking = Math.max(0, n.path("blocking").asInt(0));
+        r.model = text(n, "model");
+        r.sessionId = text(n, "sessionId").trim();
+        r.attemptId = text(n, "attemptId").trim();
+        r.source = text(n, "source");
+        String runtime = text(n, "runtime");
+        String agent = text(n, "agent");
+        if (!agent.isBlank()) r.client = canonicalAgent(agent);
+        else if ("CLAUDE_CODE".equalsIgnoreCase(runtime)) r.client = "Claude Code";
+        else if ("ANTIGRAVITY".equalsIgnoreCase(runtime)) r.client = "Antigravity";
+        else r.client = runtime;
+        r.time = firstNonBlank(text(n, "receivedAt"), rec.createdAt());
+        r.body = sanitizePublicText(text(n, "body"));
+        r.title = rec.label();
+        receipts.add(r);
+      } catch (IOException | RuntimeException ignored) {
+        // 单份损坏回执不影响其余版本
+      }
+    }
+
+    List<MutableReviewRound> rounds = new ArrayList<>();
+    int reviewCycle = 0;
+    boolean sawReviewInCycle = false;
+    for (ExternalHubModels.EventView e : allEvents) {
+      if (e == null || "usage".equals(e.type())) continue;
+      boolean part = isReviewPartEvent(e);
+      boolean wholeReview = "review".equals(e.type()) && !part;
+      boolean reviewTerminal = "terminal".equals(e.type()) && "review".equals(stageOf(e)) && !part;
+      if (!wholeReview && !reviewTerminal && !part) {
+        if (sawReviewInCycle && isReviewCycleBoundary(e)) {
+          reviewCycle += 1;
+          sawReviewInCycle = false;
+        }
+        continue;
+      }
+      sawReviewInCycle = true;
+      String evAttempt = e.attemptId() == null ? "" : e.attemptId().trim();
+      String evSession = e.sessionId() == null ? "" : e.sessionId().trim();
+      String evPatchSha = extractEventPatchSha(e);
+      String evReviewSha = extractEventReviewSha(e);
+      String evVerdict = detectEventVerdict(e);
+      String evCleanBody = sanitizePublicText(e.body());
+      int[] frac = part ? extractPartFraction(e) : new int[] {0, 0};
+      int partIdx = frac[0];
+      int partTotal = frac[1];
+
+      MutableReviewRound match = null;
+      if (wholeReview) {
+        if (!evAttempt.isBlank()) {
+          for (MutableReviewRound c : rounds) {
+            if (c.wholeReviewEventId.isBlank()
+                && (evAttempt.equals(c.attemptId) || c.partAttemptIds.contains(evAttempt))
+                && !shaConflicts(c, evPatchSha, evReviewSha)
+                && !(isPositiveVerdict(evVerdict) && c.partRejected)) {
+              match = c;
+              break;
+            }
+          }
+        }
+        if (match == null && !evSession.isBlank()) {
+          for (MutableReviewRound c : rounds) {
+            if (c.wholeReviewEventId.isBlank()
+                && evSession.equals(c.sessionId)
+                && !attemptConflicts(c, evAttempt)
+                && !shaConflicts(c, evPatchSha, evReviewSha)
+                && !(isPositiveVerdict(evVerdict) && c.partRejected)) {
+              match = c;
+              break;
+            }
+          }
+        }
+        if (match == null) {
+          for (int i = rounds.size() - 1; i >= 0; i--) {
+            MutableReviewRound c = rounds.get(i);
+            if (c.reviewCycle != reviewCycle || c.closed) break;
+            if (c.partCount > 0 && c.wholeReviewEventId.isBlank()
+                && !attemptConflicts(c, evAttempt)
+                && !shaConflicts(c, evPatchSha, evReviewSha)
+                && !(isPositiveVerdict(evVerdict) && c.partRejected)) {
+              match = c;
+              break;
+            }
+          }
+        }
+      } else if (reviewTerminal) {
+        if (!evAttempt.isBlank()) {
+          for (MutableReviewRound c : rounds) {
+            if (c.terminalEventId.isBlank()
+                && (evAttempt.equals(c.attemptId) || c.partAttemptIds.contains(evAttempt))
+                && !shaConflicts(c, evPatchSha, evReviewSha)) {
+              match = c;
+              break;
+            }
+          }
+        }
+        if (match == null && !evSession.isBlank()) {
+          for (MutableReviewRound c : rounds) {
+            if (c.terminalEventId.isBlank()
+                && evSession.equals(c.sessionId)
+                && !attemptConflicts(c, evAttempt)
+                && !shaConflicts(c, evPatchSha, evReviewSha)) {
+              match = c;
+              break;
+            }
+          }
+        }
+        if (match == null && !evReviewSha.isBlank()) {
+          for (MutableReviewRound c : rounds) {
+            if (c.terminalEventId.isBlank()
+                && evReviewSha.equalsIgnoreCase(c.reviewSha256)
+                && !attemptConflicts(c, evAttempt)) {
+              match = c;
+              break;
+            }
+          }
+        }
+        if (match == null && !rounds.isEmpty()) {
+          MutableReviewRound c = rounds.get(rounds.size() - 1);
+          if (c.reviewCycle == reviewCycle && c.terminalEventId.isBlank()
+              && !attemptConflicts(c, evAttempt)
+              && (evSession.isBlank() || c.sessionId.isBlank() || evSession.equals(c.sessionId))
+              && !shaConflicts(c, evPatchSha, evReviewSha)
+              && !(isPositiveVerdict(evVerdict) && c.partRejected)
+              && (!verdictsConflict(c.verdict, evVerdict)
+                  || (c.partCount > 0 && c.wholeReviewEventId.isBlank() && isNegativeVerdict(evVerdict)))) {
+            match = c;
+          }
+        }
+      } else {
+        if (!evAttempt.isBlank()) {
+          for (int i = rounds.size() - 1; i >= 0; i--) {
+            MutableReviewRound c = rounds.get(i);
+            if ((evAttempt.equals(c.attemptId) || c.partAttemptIds.contains(evAttempt))
+                && !shaConflicts(c, evPatchSha, evReviewSha)
+                && (partIdx == 0 || !c.seenPartIndices.contains(partIdx))
+                && !(isNegativeVerdict(evVerdict) && isPositiveVerdict(c.verdict) && !c.wholeReviewEventId.isBlank())) {
+              match = c;
+              break;
+            }
+          }
+        }
+        if (match == null && !evPatchSha.isBlank()) {
+          for (int i = rounds.size() - 1; i >= 0; i--) {
+            MutableReviewRound c = rounds.get(i);
+            if (c.reviewCycle != reviewCycle) break;
+            if (!c.closed && evPatchSha.equalsIgnoreCase(c.patchSha256)
+                && (partIdx == 0 || !c.seenPartIndices.contains(partIdx))
+                && (partTotal == 0 || c.expectedPartTotal == 0 || partTotal == c.expectedPartTotal)
+                && !(partIdx == 0 && c.partRejected && isPositiveVerdict(evVerdict))) {
+              match = c;
+              break;
+            }
+          }
+        }
+        if (match == null && !rounds.isEmpty()) {
+          MutableReviewRound c = rounds.get(rounds.size() - 1);
+          if (c.reviewCycle == reviewCycle && !c.closed && c.partCount > 0
+              && c.wholeReviewEventId.isBlank() && c.terminalEventId.isBlank()
+              && !shaConflicts(c, evPatchSha, evReviewSha)
+              && (partTotal == 0 || c.expectedPartTotal == 0 || partTotal == c.expectedPartTotal)
+              && !(c.partRejected && isPositiveVerdict(evVerdict))
+              && (partIdx > 0
+                  ? !c.seenPartIndices.contains(partIdx)
+                  : (c.expectedPartTotal == 0 || c.partCount < c.expectedPartTotal))) {
+            match = c;
+          }
+        }
+      }
+
+      if (match == null) {
+        match = new MutableReviewRound();
+        match.reviewCycle = reviewCycle;
+        rounds.add(match);
+      }
+      if (e.seq() > 0L && e.seq() < match.sortSeq) match.sortSeq = e.seq();
+      if (match.time.isBlank() || (!e.time().isBlank() && e.time().compareTo(match.time) > 0)) {
+        match.time = e.time();
+      }
+      if (match.patchSha256.isBlank() && !evPatchSha.isBlank()) match.patchSha256 = evPatchSha;
+      if (match.reviewSha256.isBlank() && !evReviewSha.isBlank()) match.reviewSha256 = evReviewSha;
+      if (e.tokens() != null && e.tokens().known()
+          && (match.tokens == null || !match.tokens.known() || wholeReview)) {
+        match.tokens = e.tokens();
+      }
+
+      if (wholeReview) {
+        match.closed = true;
+        match.wholeReviewEventId = e.eventId();
+        match.eventId = e.eventId();
+        if (!evAttempt.isBlank()) match.attemptId = evAttempt;
+        if (!evSession.isBlank()) match.sessionId = evSession;
+        if (!e.agent().isBlank()) match.client = canonicalAgent(e.agent());
+        if (!e.model().isBlank()) match.model = e.model();
+        if (!e.source().isBlank()) match.source = e.source();
+        if (!e.title().isBlank()) match.title = e.title();
+        if (!evVerdict.isBlank()) match.verdict = evVerdict;
+        match.blocking = countBlockingLines(e.body());
+        if (!evCleanBody.isBlank()) match.body = evCleanBody;
+      } else if (reviewTerminal) {
+        match.closed = true;
+        match.terminalEventId = e.eventId();
+        if (match.eventId.isBlank()) match.eventId = e.eventId();
+        if (match.attemptId.isBlank() && !evAttempt.isBlank()) match.attemptId = evAttempt;
+        if (match.sessionId.isBlank() && !evSession.isBlank()) match.sessionId = evSession;
+        if (match.client.isBlank() && !e.agent().isBlank()) match.client = canonicalAgent(e.agent());
+        if (match.model.isBlank() && !e.model().isBlank()) match.model = e.model();
+        if (match.source.isBlank() && !e.source().isBlank()) match.source = e.source();
+        if (match.title.isBlank() && !e.title().isBlank()) match.title = e.title();
+        if (match.wholeReviewEventId.isBlank()) {
+          boolean incompletePart =
+              match.partCount > 0 && (match.expectedPartTotal == 0 || match.partCount < match.expectedPartTotal);
+          if (!evVerdict.isBlank() && !(isPositiveVerdict(evVerdict) && (match.partRejected || incompletePart))) {
+            match.verdict = evVerdict;
+          }
+          int blks = countBlockingLines(e.body());
+          if (blks > match.blocking) match.blocking = blks;
+          if (match.body.isBlank() && !evCleanBody.isBlank()) match.body = evCleanBody;
+        }
+      } else {
+        match.partCount += 1;
+        if (partIdx > 0) {
+          match.seenPartIndices.add(partIdx);
+          match.lastPartIndex = Math.max(match.lastPartIndex, partIdx);
+        }
+        if (partTotal > 0 && match.expectedPartTotal == 0) match.expectedPartTotal = partTotal;
+        if (!evAttempt.isBlank()) {
+          match.partAttemptIds.add(evAttempt);
+          if (match.fallbackAttemptId.isBlank()) match.fallbackAttemptId = evAttempt;
+        }
+        if (!evSession.isBlank() && match.fallbackSessionId.isBlank()) match.fallbackSessionId = evSession;
+        if (match.eventId.isBlank()) match.eventId = e.eventId();
+        if (match.client.isBlank() && !e.agent().isBlank()) match.client = canonicalAgent(e.agent());
+        if (match.model.isBlank() && !e.model().isBlank()) match.model = e.model();
+        if (match.source.isBlank() && !e.source().isBlank()) match.source = e.source();
+        if (match.title.isBlank() && !e.title().isBlank()) match.title = e.title();
+        if (isNegativeVerdict(evVerdict)) match.partRejected = true;
+        if (match.wholeReviewEventId.isBlank()) {
+          if (isNegativeVerdict(evVerdict)) match.verdict = evVerdict;
+          match.blocking += countBlockingLines(e.body());
+          String partLine =
+              (e.title().isBlank() ? ("分片 " + match.partCount) : e.title())
+                  + (evVerdict.isBlank() ? "" : "：" + evVerdict);
+          match.body = match.body.isBlank() ? partLine : (match.body + "\n" + partLine);
+        }
+      }
+    }
+
+    for (MutableReviewRound r : receipts) {
+      MutableReviewRound hit = null;
+      for (MutableReviewRound c : rounds) {
+        if (!receiptConflicts(c, r) && !r.reviewSha256.isBlank()
+            && r.reviewSha256.equalsIgnoreCase(c.reviewSha256)) {
+          hit = c;
+          break;
+        }
+      }
+      if (hit == null && !r.attemptId.isBlank()) {
+        for (MutableReviewRound c : rounds) {
+          if (!receiptConflicts(c, r)
+              && (r.attemptId.equals(c.attemptId) || c.partAttemptIds.contains(r.attemptId))) {
+            hit = c;
+            break;
+          }
+        }
+      }
+      if (hit == null && !r.sessionId.isBlank()) {
+        for (MutableReviewRound c : rounds) {
+          if (!receiptConflicts(c, r) && r.sessionId.equals(c.sessionId)) {
+            hit = c;
+            break;
+          }
+        }
+      }
+      if (hit == null && !r.body.isBlank()) {
+        String rb = r.body.trim();
+        for (MutableReviewRound c : rounds) {
+          if (!receiptConflicts(c, r)
+              && (r.sessionId.isBlank() || c.sessionId.isBlank() || r.sessionId.equals(c.sessionId))
+              && !c.body.isBlank() && rb.equals(c.body.trim())) {
+            hit = c;
+            break;
+          }
+        }
+      }
+      if (hit == null && !r.patchSha256.isBlank()) {
+        MutableReviewRound fb = null;
+        for (MutableReviewRound c : rounds) {
+          if (!receiptConflicts(c, r)
+              && (r.sessionId.isBlank() || c.sessionId.isBlank() || r.sessionId.equals(c.sessionId))
+              && r.patchSha256.equalsIgnoreCase(c.patchSha256)) {
+            if (!c.wholeReviewEventId.isBlank()) {
+              hit = c;
+              break;
+            }
+            if (fb == null) fb = c;
+          }
+        }
+        if (hit == null) hit = fb;
+      }
+      if (hit != null) applyReceipt(hit, r);
+      else rounds.add(r);
+    }
+
+    if (rounds.isEmpty()) return List.of();
+    rounds.sort(
+        Comparator.comparing((MutableReviewRound r) -> r.time == null ? "" : r.time)
+            .thenComparingLong(r -> r.sortSeq)
+            .thenComparing(r -> r.reviewSha256 == null ? "" : r.reviewSha256)
+            .thenComparing(r -> r.eventId == null ? "" : r.eventId));
+
+    String latestReviewSha =
+        latestBundle != null && latestBundle.review() != null && latestBundle.review().present()
+            ? latestBundle.review().sha256()
+            : "";
+    int currentIdx = -1;
+    if (!latestReviewSha.isBlank()) {
+      for (int i = 0; i < rounds.size(); i++) {
+        if (latestReviewSha.equals(rounds.get(i).reviewSha256)) {
+          currentIdx = i;
+          break;
+        }
+      }
+    }
+    if (currentIdx < 0) currentIdx = rounds.size() - 1;
+
+    List<ExternalHubModels.ReviewVersionView> out = new ArrayList<>(rounds.size());
+    for (int i = 0; i < rounds.size(); i++) {
+      MutableReviewRound r = rounds.get(i);
+      int ver = i + 1;
+      String bodyText = r.body == null ? "" : r.body;
+      if (bodyText.length() > 8000) {
+        bodyText = bodyText.substring(0, 8000) + "\n…（正文过长已截断）";
+      }
+      out.add(
+          new ExternalHubModels.ReviewVersionView(
+              ver,
+              "复核 v" + ver,
+              r.time,
+              r.verdict,
+              r.blocking,
+              r.client,
+              r.model,
+              firstNonBlank(r.sessionId, r.fallbackSessionId),
+              firstNonBlank(r.attemptId, r.fallbackAttemptId),
+              r.patchSha256,
+              r.reviewSha256,
+              r.source,
+              r.eventId,
+              summarizePublicBody(bodyText, r.title),
+              bodyText,
+              r.tokens,
+              i == currentIdx,
+              ver > 1 ? ver - 1 : 0));
+    }
+    return List.copyOf(out);
+  }
+
+  private ExternalHubModels.MeteringGap buildMeteringGap(
+      EventLoadResult eventLoad, ExternalHubModels.UsageView usage) {
+    ExternalHubModels.UsageLedger ledger = usage == null ? null : usage.ledger();
+    String usageSource = "服务端全量账本快照（客户端观测回执，按工单/会话/事件去重）";
+    int unknownCount = ledger == null ? 0 : ledger.unknownCount();
+    boolean incomplete =
+        eventLoad.scanCapped()
+            || eventLoad.omittedEssential() > 0
+            || (ledger != null
+                && ledger.reconciliation() != null
+                && ledger.reconciliation().incompleteRecords());
+    long unexplainedDelta =
+        ledger != null && ledger.reconciliation() != null
+            ? ledger.reconciliation().unexplainedDelta()
+            : 0L;
+    boolean hasGap = incomplete || unknownCount > 0 || unexplainedDelta != 0L;
+    List<String> reasons = new ArrayList<>();
+    if (eventLoad.scanCapped()) {
+      reasons.add("事件目录触及安全扫描上限，部分记录未加载，当前用量可能不全");
+    } else if (eventLoad.omittedEssential() > 0) {
+      reasons.add("事件超限裁剪时省略了 " + eventLoad.omittedEssential() + " 条必要事件，当前用量可能不全");
+    } else if (eventLoad.omittedOrdinary() > 0) {
+      reasons.add("已按上限省略 " + eventLoad.omittedOrdinary() + " 条较早普通工具/步骤，必要计量回执均已保留");
+    }
+    if (unknownCount > 0) {
+      reasons.add("另有 " + unknownCount + " 项调用未上报/未确认 Token（未按 0 计）");
+    }
+    if (unexplainedDelta != 0L) {
+      reasons.add("既有总量与可追溯明细存在差额 " + unexplainedDelta + " Token");
+    }
+    String reasonText =
+        reasons.isEmpty() ? "全量事件已覆盖，暂无已知计量缺口" : String.join("；", reasons);
+    int uncoveredCount =
+        eventLoad.scanCapped()
+            ? Math.max(1, eventLoad.omittedTotal() + unknownCount)
+            : (eventLoad.omittedEssential() + unknownCount);
+    return new ExternalHubModels.MeteringGap(
+        hasGap, usageSource, reasonText, uncoveredCount, eventLoad.uncoveredRange());
+  }
+
+  private String cursorScope(String pid, String rid) {
+    String p = pid == null ? "" : pid;
+    String r = rid == null ? "" : rid;
+    String raw = p.length() + ":" + p + ":" + r;
+    String enc =
+        java.util.Base64.getUrlEncoder()
+            .withoutPadding()
+            .encodeToString(raw.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    return seqEpoch + "." + enc;
+  }
+
+  private WindowSelection selectEventWindow(
+      String pid,
+      String rid,
+      List<ExternalHubModels.EventView> all,
+      EventLoadResult eventLoad,
+      String after,
+      ExternalHubModels.MeteringGap meteringGap) {
+    String scope = cursorScope(pid, rid);
+    long maxSeq = 0L;
+    String lastTime = "";
+    String lastEventId = "";
+    for (ExternalHubModels.EventView e : all) {
+      if (e.seq() > maxSeq) {
+        maxSeq = e.seq();
+      }
+      if (!e.time().isBlank() && e.time().compareTo(lastTime) >= 0) {
+        lastTime = e.time();
+        lastEventId = e.eventId();
+      }
+    }
+    String nextCursor =
+        "v2:after:" + scope + ":" + maxSeq + ":" + lastTime + "|" + lastEventId;
+
+    String raw = after == null ? "" : after.trim();
+    if (!raw.startsWith("v2:")) {
+      // 原详情接口或旧格式游标：保持 100% 向后兼容，返回完整事件列表。
+      return new WindowSelection(
+          all,
+          new ExternalHubModels.EventWindow(
+              "full",
+              false,
+              false,
+              nextCursor,
+              "",
+              false,
+              eventLoad.totalUniqueScanned(),
+              all.size(),
+              all.size(),
+              0,
+              eventLoad.truncated(),
+              eventLoad.scanCapped(),
+              eventLoad.omittedTotal(),
+              eventLoad.coveredFromTime(),
+              eventLoad.coveredToTime(),
+              eventLoad.coveredFromSeq(),
+              eventLoad.coveredToSeq(),
+              eventLoad.fullFromTime(),
+              eventLoad.fullToTime(),
+              eventLoad.fullFromSeq(),
+              eventLoad.fullToSeq(),
+              meteringGap));
+    }
+
+    if (raw.startsWith("v2:after:")) {
+      String rest = raw.substring("v2:after:".length());
+      String[] parts = rest.split(":", 3);
+      if (parts.length >= 2 && scope.equals(parts[0])) {
+        long afterSeq = parsePositiveLong(parts[1], -1L);
+        if (afterSeq >= 0L && afterSeq <= maxSeq) {
+          List<ExternalHubModels.EventView> delta = new ArrayList<>();
+          for (ExternalHubModels.EventView e : all) {
+            if (e.seq() > afterSeq) {
+              delta.add(e);
+            }
+          }
+          delta.sort(
+              Comparator.comparing(ExternalHubModels.EventView::time)
+                  .thenComparingLong(ExternalHubModels.EventView::seq)
+                  .thenComparing(ExternalHubModels.EventView::eventId));
+          long advancedSeq = Math.max(afterSeq, maxSeq);
+          String deltaNextCursor =
+              "v2:after:" + scope + ":" + advancedSeq + ":" + lastTime + "|" + lastEventId;
+          return new WindowSelection(
+              delta,
+              new ExternalHubModels.EventWindow(
+                  "after",
+                  true,
+                  false,
+                  deltaNextCursor,
+                  "",
+                  false,
+                  eventLoad.totalUniqueScanned(),
+                  all.size(),
+                  delta.size(),
+                  0,
+                  eventLoad.truncated(),
+                  eventLoad.scanCapped(),
+                  eventLoad.omittedTotal(),
+                  eventLoad.coveredFromTime(),
+                  eventLoad.coveredToTime(),
+                  eventLoad.coveredFromSeq(),
+                  eventLoad.coveredToSeq(),
+                  eventLoad.fullFromTime(),
+                  eventLoad.fullToTime(),
+                  eventLoad.fullFromSeq(),
+                  eventLoad.fullToSeq(),
+                  meteringGap));
+        }
+      }
+      // 服务端重启或游标失效：自动回落到结论优先初始化窗口并告知前端重置游标。
+      return buildInitWindow(all, eventLoad, DEFAULT_INIT_ORDINARY_LIMIT, nextCursor, true, meteringGap, scope);
+    }
+
+    if (raw.startsWith("v2:before:")) {
+      String rest = raw.substring("v2:before:".length());
+      String[] parts = rest.split(":", 3);
+      if (parts.length >= 2 && scope.equals(parts[0])) {
+        long beforeSeq = parsePositiveLong(parts[1], -1L);
+        int limit = DEFAULT_HISTORY_PAGE_LIMIT;
+        if (parts.length >= 3 && parts[2].startsWith("limit=")) {
+          limit = clampPageLimit(parsePositiveInt(parts[2].substring("limit=".length()), DEFAULT_HISTORY_PAGE_LIMIT));
+        }
+        if (beforeSeq > 0L && maxSeq > 0L && beforeSeq <= maxSeq + 1L) {
+          List<ExternalHubModels.EventView> earlier = new ArrayList<>();
+          for (ExternalHubModels.EventView e : all) {
+            if (e.seq() > 0L && e.seq() < beforeSeq) {
+              earlier.add(e);
+            }
+          }
+          earlier.sort(Comparator.comparingLong(ExternalHubModels.EventView::seq));
+          int totalEarlier = earlier.size();
+          int fromIdx = Math.max(0, totalEarlier - limit);
+          List<ExternalHubModels.EventView> page = new ArrayList<>(earlier.subList(fromIdx, totalEarlier));
+          long minReturnedSeq = page.isEmpty() ? 0L : page.get(0).seq();
+          int remainingBefore = fromIdx;
+          boolean hasOlder = remainingBefore > 0 && minReturnedSeq > 1L;
+          String nextBefore =
+              hasOlder
+                  ? ("v2:before:" + scope + ":" + minReturnedSeq + ":limit=" + limit)
+                  : "";
+          page.sort(
+              Comparator.comparing(ExternalHubModels.EventView::time)
+                  .thenComparingLong(ExternalHubModels.EventView::seq)
+                  .thenComparing(ExternalHubModels.EventView::eventId));
+          return new WindowSelection(
+              page,
+              new ExternalHubModels.EventWindow(
+                  "before",
+                  true,
+                  false,
+                  "",
+                  nextBefore,
+                  hasOlder,
+                  eventLoad.totalUniqueScanned(),
+                  all.size(),
+                  page.size(),
+                  remainingBefore,
+                  eventLoad.truncated(),
+                  eventLoad.scanCapped(),
+                  eventLoad.omittedTotal(),
+                  eventLoad.coveredFromTime(),
+                  eventLoad.coveredToTime(),
+                  eventLoad.coveredFromSeq(),
+                  eventLoad.coveredToSeq(),
+                  eventLoad.fullFromTime(),
+                  eventLoad.fullToTime(),
+                  eventLoad.fullFromSeq(),
+                  eventLoad.fullToSeq(),
+                  meteringGap));
+        }
+      }
+      return buildInitWindow(all, eventLoad, DEFAULT_INIT_ORDINARY_LIMIT, nextCursor, true, meteringGap, scope);
+    }
+
+    int initLimit = DEFAULT_INIT_ORDINARY_LIMIT;
+    int idx = raw.indexOf("limit=");
+    if (idx >= 0) {
+      initLimit = clampPageLimit(parsePositiveInt(raw.substring(idx + "limit=".length()), DEFAULT_INIT_ORDINARY_LIMIT));
+    }
+    return buildInitWindow(all, eventLoad, initLimit, nextCursor, false, meteringGap, scope);
+  }
+
+  /** 结论优先窗口：先返回全部主干/结论事件与最近 N 条工具/步骤，其余历史按 beforeCursor 增量展开。 */
+  private WindowSelection buildInitWindow(
+      List<ExternalHubModels.EventView> all,
+      EventLoadResult eventLoad,
+      int ordinaryLimit,
+      String nextCursor,
+      boolean cursorReset,
+      ExternalHubModels.MeteringGap meteringGap,
+      String scope) {
+    List<Integer> ordinaryIndices = new ArrayList<>();
+    for (int i = 0; i < all.size(); i++) {
+      ExternalHubModels.EventView e = all.get(i);
+      if (!isCoreEssentialEvent(e) && !isSecondaryEssentialEvent(e)) {
+        ordinaryIndices.add(i);
+      }
+    }
+    if (ordinaryIndices.size() <= ordinaryLimit) {
+      return new WindowSelection(
+          all,
+          new ExternalHubModels.EventWindow(
+              "init",
+              true,
+              cursorReset,
+              nextCursor,
+              "",
+              false,
+              eventLoad.totalUniqueScanned(),
+              all.size(),
+              all.size(),
+              0,
+              eventLoad.truncated(),
+              eventLoad.scanCapped(),
+              eventLoad.omittedTotal(),
+              eventLoad.coveredFromTime(),
+              eventLoad.coveredToTime(),
+              eventLoad.coveredFromSeq(),
+              eventLoad.coveredToSeq(),
+              eventLoad.fullFromTime(),
+              eventLoad.fullToTime(),
+              eventLoad.fullFromSeq(),
+              eventLoad.fullToSeq(),
+              meteringGap));
+    }
+    ordinaryIndices.sort(Comparator.comparingLong(i -> all.get(i).seq()));
+    int omittedCount = ordinaryIndices.size() - ordinaryLimit;
+    boolean[] omitted = new boolean[all.size()];
+    long maxOmittedSeq = 0L;
+    for (int k = 0; k < omittedCount; k++) {
+      int idx = ordinaryIndices.get(k);
+      omitted[idx] = true;
+      long sq = all.get(idx).seq();
+      if (sq > maxOmittedSeq) {
+        maxOmittedSeq = sq;
+      }
+    }
+    List<ExternalHubModels.EventView> selected = new ArrayList<>(all.size() - omittedCount);
+    for (int i = 0; i < all.size(); i++) {
+      if (!omitted[i]) {
+        selected.add(all.get(i));
+      }
+    }
+    String beforeCursor =
+        maxOmittedSeq > 0L
+            ? ("v2:before:" + scope + ":" + (maxOmittedSeq + 1L) + ":limit=" + DEFAULT_HISTORY_PAGE_LIMIT)
+            : "";
+    return new WindowSelection(
+        selected,
+        new ExternalHubModels.EventWindow(
+            "init",
+            true,
+            cursorReset,
+            nextCursor,
+            beforeCursor,
+            omittedCount > 0 && !beforeCursor.isEmpty(),
+            eventLoad.totalUniqueScanned(),
+            all.size(),
+            selected.size(),
+            omittedCount,
+            eventLoad.truncated(),
+            eventLoad.scanCapped(),
+            eventLoad.omittedTotal(),
+            eventLoad.coveredFromTime(),
+            eventLoad.coveredToTime(),
+            eventLoad.coveredFromSeq(),
+            eventLoad.coveredToSeq(),
+            eventLoad.fullFromTime(),
+            eventLoad.fullToTime(),
+            eventLoad.fullFromSeq(),
+            eventLoad.fullToSeq(),
+            meteringGap));
+  }
+
+  private static int parsePositiveInt(String raw, int fallback) {
+    try {
+      int v = Integer.parseInt(raw.trim());
+      return v > 0 ? v : fallback;
+    } catch (NumberFormatException e) {
+      return fallback;
+    }
+  }
+
+  private static long parsePositiveLong(String raw, long fallback) {
+    try {
+      long v = Long.parseLong(raw.trim());
+      return v >= 0L ? v : fallback;
+    } catch (NumberFormatException e) {
+      return fallback;
+    }
+  }
+
+  private static int clampPageLimit(int limit) {
+    return Math.max(20, Math.min(MAX_PAGE_LIMIT, limit));
+  }
+
+  private ExternalHubModels.RunOverview buildRunOverview(
+      JsonNode m,
+      List<ExternalHubModels.StageView> stages,
+      List<ExternalHubModels.EventView> all,
+      Bundle bundle,
+      List<ExternalHubModels.DecisionView> decisionViews,
+      ExternalHubModels.AutonomyView autonomy,
+      ExternalHubModels.UsageView usage,
+      ExternalHubModels.BudgetSnapshot budget,
+      ExternalHubModels.MeteringGap meteringGap,
+      String state,
+      String currentStage,
+      String waitingOn) {
+    String title = sanitizePublicText(text(m, "title"));
+    String goal = extractGoalSummary(sanitizePublicText(text(m, "brief")), title);
+    String parentRunId = text(m, "parentRunId");
+    String supersededByRunId =
+        firstNonBlank(text(m, "supersededByRunId"), text(m, "supersededBy"), text(m, "successorRunId"));
+
+    ExternalHubModels.DecisionView decided = latestValidDecision(decisionViews);
+    boolean budgetPaused =
+        decided == null
+            && ((budget != null && budget.pauseInfo() != null && budget.pauseInfo().paused())
+                || (autonomy != null
+                    && autonomy.present()
+                    && "paused".equalsIgnoreCase(autonomy.status())
+                    && ExternalBudgetEvaluator.REASON_BUDGET_PAUSED.equalsIgnoreCase(autonomy.reasonCode())));
+    boolean gateReady = decided == null && !budgetPaused && bundle.gate().ready() && !bundle.gate().blocked();
+
+    String activeStage = currentStage == null ? "" : currentStage.trim();
+    String activeClient = "";
+    String activeModel = "";
+    String previousStage = "";
+    String previousHandoffTarget = "";
+    String blockedReason = "";
+    for (ExternalHubModels.StageView sv : stages) {
+      String st = sv.status() == null ? "" : sv.status().trim().toLowerCase();
+      if ("running".equals(st) && activeClient.isEmpty()) {
+        activeClient = sv.client() == null ? "" : sv.client();
+        activeModel = sv.model() == null ? "" : sv.model();
+        if ((!activeClient.isBlank() || activeStage.isEmpty())
+            && sv.stage() != null
+            && !sv.stage().isBlank()) {
+          activeStage = sv.stage().trim();
+        }
+      }
+      if (isStageDoneStatus(st) && !sv.stage().equals(currentStage)) {
+        previousStage = sv.stage();
+      }
+      if (explicitFailureStatus(st) && blockedReason.isEmpty() && sv.reason() != null && !sv.reason().isBlank()) {
+        blockedReason = sanitizePublicText(sv.reason());
+      }
+    }
+    if (activeClient.isEmpty()) {
+      for (ExternalHubModels.StageView sv : stages) {
+        if (currentStage.equals(sv.stage())) {
+          activeClient = sv.client() == null ? "" : sv.client();
+          activeModel = sv.model() == null ? "" : sv.model();
+          break;
+        }
+      }
+    }
+
+    // 扫描全量事件：提取最后有效进展、上一阶段交接对象与真实调用次数
+    boolean hasLastProgress = false;
+    String lastProgressTitle = "";
+    String lastProgressSummary = "";
+    String lastProgressTime = "";
+    String lastProgressEventId = "";
+    Set<String> invocationKeys = new LinkedHashSet<>();
+    String latestInvocationTime = "";
+    for (int i = 0; i < all.size(); i++) {
+      ExternalHubModels.EventView e = all.get(i);
+      if (e == null) continue;
+      if ("hub-limit".equals(e.source())) continue;
+      if (!e.attemptId().isBlank()) {
+        invocationKeys.add("att:" + e.attemptId());
+        if (e.time().compareTo(latestInvocationTime) >= 0) latestInvocationTime = e.time();
+      } else if ("review".equals(e.type()) || "terminal".equals(e.type()) || "usage".equals(e.type())) {
+        invocationKeys.add("ev:" + dedupKeyOf(e));
+        if (e.time().compareTo(latestInvocationTime) >= 0) latestInvocationTime = e.time();
+      }
+      if ("handoff".equals(e.type())
+          || "codex-dispatch".equals(e.source())
+          || "hub-autonomy".equals(e.source())) {
+        if (!e.title().isBlank()) {
+          previousHandoffTarget = e.title();
+        }
+      }
+    }
+    for (int i = all.size() - 1; i >= 0; i--) {
+      ExternalHubModels.EventView e = all.get(i);
+      if (e == null) continue;
+      if ("tool".equals(e.type()) || "usage".equals(e.type()) || "hub-limit".equals(e.source())) {
+        continue;
+      }
+      if ("step".equals(e.type())
+          && !"hub-autonomy".equals(e.source())
+          && (e.reasonCode() == null || e.reasonCode().isBlank())) {
+        continue;
+      }
+      boolean sameStage =
+          !activeStage.isEmpty()
+              && e.stage() != null
+              && activeStage.equalsIgnoreCase(e.stage().trim());
+      if (sameStage) {
+        String evAgent = e.agent() == null ? "" : e.agent().trim();
+        String evClient =
+            !evAgent.isEmpty() && !"Hub".equalsIgnoreCase(evAgent) ? canonicalAgent(evAgent) : "";
+        String evModel = e.model() == null ? "" : e.model().trim();
+        if (!evClient.isEmpty()) {
+          if (activeClient.isBlank()) {
+            if (activeModel.isBlank() || activeModel.equalsIgnoreCase(evModel)) {
+              activeClient = evClient;
+              if (activeModel.isBlank() && !evModel.isEmpty()) {
+                activeModel = evModel;
+              }
+            }
+          } else if (activeModel.isBlank()
+              && !evModel.isEmpty()
+              && (canonicalAgent(activeClient).equalsIgnoreCase(evClient)
+                  || activeClient.equalsIgnoreCase(evAgent))) {
+            activeModel = evModel;
+          }
+        }
+      }
+      if (!hasLastProgress) {
+        hasLastProgress = true;
+        lastProgressEventId = e.eventId();
+        lastProgressTime = e.time();
+        lastProgressTitle = e.title();
+        lastProgressSummary = summarizePublicBody(e.body(), e.title());
+      }
+      if (!activeClient.isEmpty() && !activeModel.isEmpty() && hasLastProgress) {
+        break;
+      }
+    }
+
+    String statusKind;
+    String currentStatus;
+    String nextStep;
+    String nextAnchor;
+    if (decided != null) {
+      boolean approved = "approve".equals(decided.decision());
+      statusKind = approved ? "done" : "fail";
+      currentStatus = approved ? "已同意" : "已驳回";
+      nextStep = approved ? "已完成本人审批，可查看审批记录" : "已驳回当前版本，待修订后重新复核";
+      nextAnchor = "#approval";
+    } else if (budgetPaused) {
+      statusKind = "quota";
+      currentStatus = "预算暂停";
+      blockedReason =
+          budget != null && budget.pauseInfo() != null && budget.pauseInfo().summaryMessage() != null
+              ? budget.pauseInfo().summaryMessage()
+              : "本单软预算余额不足，已暂停下一次模型调用";
+      nextStep =
+          budget != null && budget.pauseInfo() != null && budget.pauseInfo().nextStep() != null && !budget.pauseInfo().nextStep().isBlank()
+              ? budget.pauseInfo().nextStep()
+              : "查看并调整本单软预算后再决定是否恢复";
+      nextAnchor = "#budgetPanel";
+    } else if (gateReady) {
+      statusKind = "approval";
+      currentStatus = "待本人审批";
+      nextStep = "核对代码改动与独立复核结论后进行人工审批";
+      nextAnchor = "#approval";
+    } else if ("running".equalsIgnoreCase(state)) {
+      statusKind = "run";
+      currentStatus = "进行中";
+      nextStep = "等待当前阶段输出公开结论与终态回执";
+      nextAnchor = "#timeline";
+    } else if (autonomy != null
+        && autonomy.present()
+        && ("QUOTA_5H".equalsIgnoreCase(autonomy.reasonCode())
+            || "QUOTA_EXHAUSTED".equalsIgnoreCase(autonomy.reasonCode()))) {
+      statusKind = "quota";
+      currentStatus = "限额受阻";
+      blockedReason = firstNonBlank(sanitizePublicText(autonomy.detail()), "遇到五小时额度限额，已暂停");
+      nextStep = "等待额度恢复或查看中断恢复建议";
+      nextAnchor = "#recoveryPanel";
+    } else if ("failed".equalsIgnoreCase(state)
+        || "interrupted".equalsIgnoreCase(state)
+        || "blocked".equalsIgnoreCase(state)) {
+      statusKind = "fail";
+      currentStatus = "关键失败";
+      if (blockedReason.isEmpty() && autonomy != null && autonomy.present()) {
+        blockedReason = sanitizePublicText(autonomy.detail());
+      }
+      nextStep = "查看失败原因与中断恢复诊断，再决定补读或单阶段重试";
+      nextAnchor = "#recoveryPanel";
+    } else if ("changes-requested".equalsIgnoreCase(state)
+        || "changes_requested".equalsIgnoreCase(state)) {
+      statusKind = "quota";
+      currentStatus = "复核需修改";
+      nextStep = "查看复核意见，修订补丁后发起新一轮独立复核";
+      nextAnchor = "#review";
+    } else if ("completed".equalsIgnoreCase(state) || "discussion-complete".equalsIgnoreCase(state)) {
+      statusKind = "done";
+      currentStatus = "已完成";
+      nextStep = "本单已收尾，可按需查阅结论与产物";
+      nextAnchor = "#timeline";
+    } else {
+      statusKind = "handoff";
+      currentStatus = state.isBlank() ? "等待中" : state;
+      nextStep = waitingOn != null && !waitingOn.isBlank() ? ("等待 " + waitingOn + " 继续推进") : "等待后续调度安排";
+      nextAnchor = "#timeline";
+    }
+
+    String usageSummary = "暂无已知用量";
+    ExternalHubModels.UsageLedger ledger = usage == null ? null : usage.ledger();
+    if (ledger != null && ledger.total() != null) {
+      String st = ledger.total().status();
+      if ("KNOWN".equals(st)) {
+        usageSummary = "合计 " + ledger.total().totalTokens() + " Token";
+      } else if ("REPORTED_ZERO".equals(st)) {
+        usageSummary = "0 Token（真实已报零）";
+      } else if ("UNKNOWN".equals(st)) {
+        usageSummary = "未上报 / 待确认（非 0）";
+      } else {
+        usageSummary = "暂无调用计量";
+      }
+    }
+
+    return new ExternalHubModels.RunOverview(
+        title,
+        goal,
+        parentRunId,
+        supersededByRunId,
+        currentStage,
+        currentStatus,
+        statusKind,
+        blockedReason,
+        activeClient,
+        activeModel,
+        previousStage,
+        previousHandoffTarget,
+        lastProgressTitle,
+        lastProgressSummary,
+        lastProgressTime,
+        lastProgressEventId,
+        invocationKeys.size(),
+        latestInvocationTime,
+        usageSummary,
+        meteringGap.usageSource(),
+        meteringGap.hasGap(),
+        meteringGap.reason(),
+        nextStep,
+        nextAnchor);
   }
 
   private record ResolvedBudget(
@@ -3431,6 +4995,10 @@ public class ExternalHubService {
     ResolvedBudget resolved = resolveEffectiveBudgetConfig(pid, rid, manifest);
     ExternalHubModels.UsageLedger singleLedger =
         detail.usage() == null ? null : detail.usage().ledger();
+    List<ExternalHubModels.EventView> evalEvents =
+        (detail.eventWindow() != null && detail.eventWindow().incremental())
+            ? listAllEventsReadOnly(pid, rid)
+            : detail.events();
     return evaluateBudgetSnapshotInternal(
         pid,
         rid,
@@ -3440,7 +5008,7 @@ public class ExternalHubService {
         rawState,
         detail.autonomy(),
         detail.stages(),
-        detail.events(),
+        evalEvents,
         decidedState,
         projectJson,
         autonomyAllowedProject);
@@ -3725,6 +5293,12 @@ public class ExternalHubService {
   }
 
   public ExternalHubModels.RunAggregate aggregate(String pid, String rid) {
+    return aggregate(pid, rid, "", "", "");
+  }
+
+  public ExternalHubModels.RunAggregate aggregate(
+      String pid, String rid, String mode, String clientVersion, String after) {
+    boolean deltaMode = "delta".equalsIgnoreCase(mode == null ? "" : mode.trim());
     ExternalHubModels.RunDetail selected = detail(pid, rid, "");
     List<String> warnings = new ArrayList<>();
     Map<String, JsonNode> manifests = new LinkedHashMap<>();
@@ -3768,6 +5342,7 @@ public class ExternalHubService {
     List<ExternalHubModels.AggregateRun> runs = new ArrayList<>();
     List<ExternalUsageLedgerBuilder.RunInput> ledgerInputs = new ArrayList<>();
     List<ExternalHubModels.AggregateEvent> timeline = new ArrayList<>();
+    Map<String, List<ExternalHubModels.EventView>> childEvents = new LinkedHashMap<>();
     runs.add(aggregateRun(selected));
     ledgerInputs.add(toLedgerInput(selected, false));
     for (ExternalHubModels.EventView e : selected.events()) {
@@ -3782,6 +5357,7 @@ public class ExternalHubService {
         ExternalHubModels.RunDetail child = detail(pid, childId, "");
         runs.add(aggregateRun(child));
         ledgerInputs.add(toLedgerInput(child, true));
+        childEvents.put(childId, child.events());
         for (ExternalHubModels.EventView e : child.events()) {
           timeline.add(new ExternalHubModels.AggregateEvent(childId, e));
         }
@@ -3825,8 +5401,107 @@ public class ExternalHubService {
       }
       parent = next;
     }
-    return new ExternalHubModels.RunAggregate(
-        selected.run(), runs, timeline, ExternalUsageLedgerBuilder.buildGroupUsage(ledgerInputs), warnings);
+    ExternalHubModels.AggregateUsage usage = ExternalUsageLedgerBuilder.buildGroupUsage(ledgerInputs);
+    if (!deltaMode) {
+      return new ExternalHubModels.RunAggregate(selected.run(), runs, timeline, usage, warnings);
+    }
+    String ver = aggregateVersion(runs, timeline, usage, warnings);
+    Map<String, Long> maxSeq = new LinkedHashMap<>();
+    StringBuilder curSb = childEvents.isEmpty() ? null : new StringBuilder("v2:").append(seqEpoch).append(':');
+    for (var e : childEvents.entrySet()) {
+      long m = 0L;
+      for (ExternalHubModels.EventView ev : e.getValue()) if (ev.seq() > m) m = ev.seq();
+      if (!maxSeq.isEmpty()) curSb.append(',');
+      maxSeq.put(e.getKey(), m);
+      curSb.append(e.getKey()).append('=').append(m);
+    }
+    String nextCur = curSb == null ? "" : curSb.toString();
+    Map<String, Long> afterSeq = new LinkedHashMap<>();
+    boolean reset = parseChildCursor(after, maxSeq, afterSeq);
+    String reqVer = clientVersion == null ? "" : clientVersion.trim();
+    if (!reqVer.isBlank() && reqVer.equals(ver) && !reset && (childEvents.isEmpty() || !afterSeq.isEmpty())) {
+      return new ExternalHubModels.RunAggregate(selected.run(), List.of(), List.of(), null, List.of(),
+          new ExternalHubModels.AggregateWindow("unchanged", true, false, ver, nextCur));
+    }
+    if (childEvents.isEmpty()) {
+      return new ExternalHubModels.RunAggregate(selected.run(), runs, List.of(), usage, warnings,
+          new ExternalHubModels.AggregateWindow("none", false, reset, ver, ""));
+    }
+    boolean full = reset || afterSeq.isEmpty();
+    List<ExternalHubModels.AggregateEvent> delta = new ArrayList<>();
+    for (var e : childEvents.entrySet()) {
+      Long prev = full ? null : afterSeq.get(e.getKey());
+      for (ExternalHubModels.EventView ev : e.getValue()) {
+        if (prev == null || prev <= 0L || ev.seq() > prev) {
+          delta.add(new ExternalHubModels.AggregateEvent(e.getKey(), ev));
+        }
+      }
+    }
+    return new ExternalHubModels.RunAggregate(selected.run(), runs, delta, usage, warnings,
+        new ExternalHubModels.AggregateWindow(full ? "children_full" : "children_delta", false, reset, ver, nextCur));
+  }
+
+  private boolean parseChildCursor(String raw, Map<String, Long> maxSeq, Map<String, Long> out) {
+    String s = raw == null ? "" : raw.trim();
+    if (s.isBlank()) return false;
+    if (!s.startsWith("v2:")) return true;
+    String rest = s.substring(3);
+    int sep = rest.indexOf(':');
+    if (sep <= 0 || !seqEpoch.equals(rest.substring(0, sep))) return true;
+    String body = rest.substring(sep + 1);
+    if (body.isBlank()) return false;
+    for (String pair : body.split(",")) {
+      int eq = pair.indexOf('=');
+      if (eq <= 0) return true;
+      String cid = pair.substring(0, eq).trim();
+      String seqStr = pair.substring(eq + 1).trim();
+      long seq = "0".equals(seqStr) ? 0L : parsePositiveLong(seqStr, -1L);
+      if (!ID.matcher(cid).matches() || seq < 0L) return true;
+      Long curMax = maxSeq.get(cid);
+      if (curMax != null && seq > curMax) { out.clear(); return true; }
+      out.put(cid, seq);
+    }
+    return false;
+  }
+
+  private String aggregateVersion(
+      List<ExternalHubModels.AggregateRun> runs,
+      List<ExternalHubModels.AggregateEvent> timeline,
+      ExternalHubModels.AggregateUsage usage,
+      List<String> warnings) {
+    try {
+      MessageDigest md = MessageDigest.getInstance("SHA-256");
+      md.update(seqEpoch.getBytes(StandardCharsets.UTF_8));
+      JsonNode runsNode = mapper.valueToTree(runs);
+      stripVolatileStats(runsNode, false);
+      md.update(mapper.writeValueAsBytes(runsNode));
+      JsonNode usageNode = mapper.valueToTree(usage);
+      if (usageNode != null && usageNode.isObject()) {
+        stripVolatileStats(usageNode.get("ledger"), true);
+        stripVolatileStats(usageNode, false);
+      }
+      md.update(mapper.writeValueAsBytes(usageNode));
+      md.update(mapper.writeValueAsBytes(warnings));
+      md.update(mapper.writeValueAsBytes(timeline));
+      return "v2:" + seqEpoch + ":" + HexFormat.of().formatHex(md.digest()).substring(0, 24);
+    } catch (Exception e) {
+      return "";
+    }
+  }
+
+  private static void stripVolatileStats(JsonNode node, boolean ledgerRoot) {
+    if (node == null || node.isNull()) return;
+    if (node.isObject()) {
+      var obj = (com.fasterxml.jackson.databind.node.ObjectNode) node;
+      obj.remove(List.of("generatedAt", "computedAt", "calculatedAt", "evaluatedAt", "refreshedAt",
+          "collectedAt", "capturedAt", "observedAt", "checkedAt", "builtAt", "snapshotAt",
+          "reconciledAt", "lastRefreshedAt", "asOf", "serverTime"));
+      if (ledgerRoot) obj.remove(List.of("measuredAt", "updatedAt", "createdAt", "timestamp"));
+      obj.fields().forEachRemaining(
+          entry -> stripVolatileStats(entry.getValue(), "ledger".equals(entry.getKey())));
+    } else if (node.isArray()) {
+      for (JsonNode item : node) stripVolatileStats(item, false);
+    }
   }
 
   // ---------- 审批 ----------

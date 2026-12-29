@@ -184,11 +184,24 @@ public class ExternalHubController {
   }
 
   /** 主/子任务只读汇总；不包含也不接受任何审批写入。 */
+  public ExternalHubModels.RunAggregate aggregate(
+      HttpServletRequest request, String projectId, String runId) {
+    return aggregate(request, projectId, runId, "", "", "");
+  }
+
   @GetMapping("/api/external/projects/{projectId}/runs/{runId}/aggregate")
   public ExternalHubModels.RunAggregate aggregate(
-      HttpServletRequest request, @PathVariable String projectId, @PathVariable String runId) {
+      HttpServletRequest request,
+      @PathVariable String projectId,
+      @PathVariable String runId,
+      @RequestParam(name = "mode", required = false, defaultValue = "") String mode,
+      @RequestParam(name = "version", required = false, defaultValue = "") String version,
+      @RequestParam(name = "after", required = false, defaultValue = "") String after) {
     guard(request);
-    return service.aggregate(projectId, runId);
+    if (mode == null || mode.isBlank()) {
+      return service.aggregate(projectId, runId);
+    }
+    return service.aggregate(projectId, runId, mode, version, after);
   }
 
   @PostMapping("/api/external/projects/{projectId}/runs/{runId}/decisions")
