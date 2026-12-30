@@ -3326,3 +3326,100 @@ dialog h3 { margin: 0 0 8px; font-size: 16px; }
   gap: 8px;
   margin-top: 8px;
 }
+
+/* ---------- SH-08 只读交付预检与同源中文报告 ---------- */
+.preflight-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-bottom: 10px;
+}
+.preflight-readonly-tag {
+  font-size: 12px;
+  color: var(--muted);
+  margin-left: auto;
+}
+.preflight-stale-banner {
+  margin-bottom: 10px;
+  padding: 8px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--tone-quota-bd);
+  background: var(--tone-quota-bg);
+  color: var(--tone-quota);
+  font-size: 12.5px;
+  font-weight: 550;
+}
+.preflight-hero {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 11px 13px;
+  background: var(--soft);
+  display: grid;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.preflight-hero.tone-done {
+  border-color: var(--tone-done-bd);
+  background: color-mix(in srgb, var(--tone-done-bg) 45%, var(--card));
+}
+.preflight-hero.tone-fail {
+  border-color: var(--tone-fail-bd);
+  background: color-mix(in srgb, var(--tone-fail-bg) 45%, var(--card));
+}
+.preflight-hero.tone-quota {
+  border-color: var(--tone-quota-bd);
+  background: color-mix(in srgb, var(--tone-quota-bg) 45%, var(--card));
+}
+.preflight-hero.tone-handoff {
+  border-color: var(--tone-handoff-bd);
+  background: color-mix(in srgb, var(--tone-handoff-bg) 45%, var(--card));
+}
+.preflight-hero-top,
+.preflight-facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+.preflight-readonly-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.preflight-blockers,
+.preflight-next {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 9px 12px;
+  margin-bottom: 10px;
+  font-size: 13px;
+}
+.preflight-blockers {
+  border-color: var(--tone-fail-bd);
+  background: color-mix(in srgb, var(--tone-fail-bg) 40%, var(--card));
+}
+.preflight-next {
+  border-color: var(--accent-border);
+  background: var(--soft);
+}
+.preflight-blockers ol,
+.preflight-next ol {
+  margin: 6px 0 0;
+  padding-left: 20px;
+}
+.preflight-report-fold {
+  margin-top: 12px;
+}
+.preflight-report {
+  max-height: 460px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.mono-cell {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+}

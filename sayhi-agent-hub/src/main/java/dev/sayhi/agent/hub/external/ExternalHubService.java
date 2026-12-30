@@ -6114,4 +6114,253 @@ public class ExternalHubService {
     return new ExternalHubModels.DecisionView(
         id, decision, note, gate.patchSha256(), gate.reviewSha256(), createdAt, true);
   }
+
+  // ---------- SH-08 只读交付预检数据包（复用同一登记与产物校验，绝不写入任何文件） ----------
+
+  record RawDecisionRecord(String fileName, JsonNode doc, boolean readable) {}
+
+  record CompileArtifactCandidate(
+      String source,
+      String kind,
+      String label,
+      String manifestSha256,
+      String actualSha256,
+      boolean digestMatches,
+      JsonNode doc,
+      String rawText,
+      boolean readable) {}
+
+  record PreflightInput(
+      ExternalHubModels.ProjectView project,
+      JsonNode projectJson,
+      Path runDir,
+      JsonNode manifest,
+      JsonNode worktreeJson,
+      ExternalHubModels.Gate gate,
+      ExternalHubModels.ReviewView review,
+      List<ExternalHubModels.DecisionView> decisions,
+      List<RawDecisionRecord> rawDecisions,
+      String manifestPatchSha256,
+      String actualPatchSha256,
+      String patchFileName,
+      String patchText,
+      String manifestReceiptSha256,
+      String actualReceiptSha256,
+      JsonNode receiptDoc,
+      List<ExternalHubModels.RevisionRecord> revisions,
+      List<CompileArtifactCandidate> compileCandidates,
+      boolean readOnlyProject) {}
+
+  PreflightInput loadPreflightInput(String pid, String rid) {
+    requireEnabled();
+    checkProjectAccess(pid);
+    if (rid == null || !ID.matcher(rid).matches()) {
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "非法工单标识");
+    }
+    JsonNode projectJson =
+        readProjectRecord(pid)
+            .orElseThrow(
+                () -> new ResponseStatusException(HttpStatus.NOT_FOUND, "项目未在本地 Hub 登记"));
+    ExternalHubModels.ProjectView project =
+        new ExternalHubModels.ProjectView(pid, text(projectJson, "name"), text(projectJson, "externalId"));
+
+    Path runDir;
+    try {
+      runDir = safeResolve("projects", pid, "runs", rid);
+    } catch (ResponseStatusException e) {
+      if (e.getStatusCode() == HttpStatus.NOT_FOUND) {
+        throw new ResponseStatusException(HttpStatus.NOT_FOUND, "工单未登记或不属于该项目");
+      }
+      throw e;
+    }
+    JsonNode manifest = readJson(safeChild(runDir, "manifest.json"));
+    checkOwnership(manifest, pid, rid);
+
+    JsonNode worktreeJson = null;
+    try {
+      worktreeJson = readJson(safeChild(runDir, "autonomy-worktree.json"));
+    } catch (RuntimeException ignored) {
+      worktreeJson = null;
+    }
+
+    List<ExternalHubModels.EventView> allEvents = events(runDir, pid, rid);
+    Bundle bundle = review(runDir, manifest, allEvents, false, false);
+    List<ExternalHubModels.DecisionView> decisionViews =
+        decisions(
+            pid,
+            rid,
+            bundle.gate().patchSha256(),
+            bundle.gate().reviewSha256(),
+            bundle.gate().ready());
+    List<ExternalHubModels.RevisionRecord> revisions =
+        deriveRevisions(runDir, manifest, allEvents, bundle, decisionViews);
+
+    ArtifactRef patchRef = latest(manifest, "patch");
+    String manifestPatchSha = patchRef == null ? "" : patchRef.sha256();
+    String patchFileName = patchRef == null ? "" : patchRef.file();
+    String actualPatchSha = "";
+    String patchText = null;
+    if (patchRef != null && ARTIFACT_FILE.matcher(patchRef.file()).matches()) {
+      try {
+        byte[] bytes = readBytes(safeChild(safeChild(runDir, "artifacts"), patchRef.file()));
+        actualPatchSha = sha256(bytes);
+        patchText = new String(bytes, StandardCharsets.UTF_8);
+      } catch (RuntimeException ignored) {
+        actualPatchSha = "";
+        patchText = null;
+      }
+    }
+
+    ArtifactRef receiptRef = latest(manifest, "receipt");
+    String manifestReceiptSha = receiptRef == null ? "" : receiptRef.sha256();
+    String actualReceiptSha = "";
+    JsonNode receiptDoc = null;
+    if (receiptRef != null && ARTIFACT_FILE.matcher(receiptRef.file()).matches()) {
+      try {
+        byte[] bytes = readBytes(safeChild(safeChild(runDir, "artifacts"), receiptRef.file()));
+        actualReceiptSha = sha256(bytes);
+        receiptDoc = mapper.readTree(new String(bytes, StandardCharsets.UTF_8));
+      } catch (IOException | RuntimeException ignored) {
+        actualReceiptSha = "";
+        receiptDoc = null;
+      }
+    }
+
+    List<RawDecisionRecord> rawDecisions = new ArrayList<>();
+    try {
+      Path decDir = safeResolve("decisions", pid, rid);
+      try (DirectoryStream<Path> ds = Files.newDirectoryStream(decDir, "*.json")) {
+        for (Path f : ds) {
+          String fn = f.getFileName().toString();
+          try {
+            Path safeFile = safeChild(decDir, fn);
+            JsonNode doc = readJson(safeFile);
+            rawDecisions.add(new RawDecisionRecord(fn, doc, true));
+          } catch (RuntimeException ignored) {
+            rawDecisions.add(new RawDecisionRecord(fn, null, false));
+          }
+        }
+      } catch (IOException ignored) {
+        // 决定目录不可读时按空处理，后续证据核对会如实标缺失
+      }
+    } catch (ResponseStatusException ignored) {
+      // 尚无决定目录属正常情况
+    }
+    rawDecisions.sort(
+        Comparator.comparing(
+                (RawDecisionRecord r) -> r.doc() == null ? "" : text(r.doc(), "createdAt"))
+            .thenComparing(RawDecisionRecord::fileName));
+
+    List<CompileArtifactCandidate> compileCandidates = collectCompileCandidates(runDir, manifest);
+    boolean explicitReadOnly = isExplicitReadOnlyProject(projectJson);
+
+    return new PreflightInput(
+        project,
+        projectJson,
+        runDir,
+        manifest,
+        worktreeJson,
+        bundle.gate(),
+        bundle.review(),
+        decisionViews,
+        List.copyOf(rawDecisions),
+        manifestPatchSha,
+        actualPatchSha,
+        patchFileName,
+        patchText,
+        manifestReceiptSha,
+        actualReceiptSha,
+        receiptDoc,
+        revisions,
+        compileCandidates,
+        explicitReadOnly);
+  }
+
+  private List<CompileArtifactCandidate> collectCompileCandidates(Path runDir, JsonNode manifest) {
+    List<CompileArtifactCandidate> out = new ArrayList<>();
+    Path artifactsDir = null;
+    try {
+      artifactsDir = safeChild(runDir, "artifacts");
+    } catch (ResponseStatusException ignored) {
+      artifactsDir = null;
+    }
+
+    // 1) manifest.artifacts 中的编译/构建摘要产物
+    for (JsonNode a : manifest.path("artifacts")) {
+      String kind = text(a, "kind").trim().toLowerCase();
+      String label = text(a, "label");
+      String file = text(a, "file");
+      String expectedSha = text(a, "sha256");
+      boolean explicitCompileKind =
+          "compile".equals(kind)
+              || "compile-summary".equals(kind)
+              || "build".equals(kind)
+              || "build-summary".equals(kind);
+      boolean summaryCompileHint =
+          "summary".equals(kind)
+              && (label.toLowerCase().contains("compile")
+                  || label.toLowerCase().contains("build")
+                  || label.toLowerCase().contains("mvn")
+                  || label.contains("编译"));
+      if (!explicitCompileKind && !summaryCompileHint) {
+        continue;
+      }
+      if (artifactsDir == null || !ARTIFACT_FILE.matcher(file).matches()) {
+        out.add(
+            new CompileArtifactCandidate(
+                "manifest.artifacts", kind, label, expectedSha, "", false, null, "", false));
+        continue;
+      }
+      try {
+        byte[] bytes = readBytes(safeChild(artifactsDir, file));
+        String actualSha = sha256(bytes);
+        String rawText = new String(bytes, StandardCharsets.UTF_8);
+        JsonNode doc = null;
+        if (file.endsWith(".json")) {
+          try {
+            doc = mapper.readTree(rawText);
+          } catch (IOException ignored) {
+            doc = null;
+          }
+        }
+        boolean digestOk = !expectedSha.isBlank() && expectedSha.equalsIgnoreCase(actualSha);
+        out.add(
+            new CompileArtifactCandidate(
+                "manifest.artifacts", kind, label, expectedSha, actualSha, digestOk, doc, rawText, true));
+      } catch (RuntimeException ignored) {
+        out.add(
+            new CompileArtifactCandidate(
+                "manifest.artifacts", kind, label, expectedSha, "", false, null, "", false));
+      }
+    }
+
+    // 2) 工单目录下独立的编译摘要 JSON 文件
+    for (String fileName :
+        List.of("compile-summary.json", "compile.json", "build-summary.json", "build.json")) {
+      try {
+        Path f = safeChild(runDir, fileName);
+        byte[] bytes = readBytes(f);
+        String actualSha = sha256(bytes);
+        String rawText = new String(bytes, StandardCharsets.UTF_8);
+        JsonNode doc = mapper.readTree(rawText);
+        out.add(
+            new CompileArtifactCandidate(
+                "runDir:" + fileName, "compile", fileName, actualSha, actualSha, true, doc, rawText, true));
+      } catch (IOException | RuntimeException ignored) {
+        // 文件不存在则跳过
+      }
+    }
+
+    // 3) manifest 内嵌的结构化编译摘要对象
+    for (String field : List.of("compileSummary", "buildSummary", "compile")) {
+      JsonNode embedded = manifest.path(field);
+      if (embedded.isObject() && !embedded.isEmpty()) {
+        out.add(
+            new CompileArtifactCandidate(
+                "manifest." + field, "compile", field, "", "", true, embedded, "", true));
+      }
+    }
+
+    return List.copyOf(out);
+  }
 }

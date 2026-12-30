@@ -31,23 +31,33 @@ public class ExternalHubController {
   private final ExternalHubService service;
   private final ExternalQueueService queueService;
   private final ExternalAutonomyService autonomyService;
+  private final ExternalDeliveryPreflightService preflightService;
 
   public ExternalHubController(ExternalHubService service) {
-    this(service, null, null);
+    this(service, null, null, null);
   }
 
   public ExternalHubController(ExternalHubService service, ExternalQueueService queueService) {
-    this(service, queueService, null);
+    this(service, queueService, null, null);
+  }
+
+  public ExternalHubController(
+      ExternalHubService service,
+      ExternalQueueService queueService,
+      ExternalAutonomyService autonomyService) {
+    this(service, queueService, autonomyService, null);
   }
 
   @Autowired
   public ExternalHubController(
       ExternalHubService service,
       @Autowired(required = false) ExternalQueueService queueService,
-      @Autowired(required = false) ExternalAutonomyService autonomyService) {
+      @Autowired(required = false) ExternalAutonomyService autonomyService,
+      @Autowired(required = false) ExternalDeliveryPreflightService preflightService) {
     this.service = service;
     this.queueService = queueService;
     this.autonomyService = autonomyService;
+    this.preflightService = preflightService;
   }
 
   /** 仅允许本机回环 Host 与实际来源，且带 Origin 时必须同源。 */
@@ -202,6 +212,34 @@ public class ExternalHubController {
       return service.aggregate(projectId, runId);
     }
     return service.aggregate(projectId, runId, mode, version, after);
+  }
+
+  /** SH-08 只读交付预检（结构化结果 + 同源中文报告）；绝不合并、提交、推送、建 PR、部署或改写原记录。 */
+  @GetMapping("/api/external/projects/{projectId}/runs/{runId}/preflight")
+  public ExternalDeliveryPreflightModels.PreflightReport preflight(
+      HttpServletRequest request,
+      @PathVariable String projectId,
+      @PathVariable String runId) {
+    guard(request);
+    if (preflightService == null) {
+      throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "交付预检服务不可用");
+    }
+    return preflightService.preflight(projectId, runId);
+  }
+
+  /** SH-08 只读交付预检规范中文报告（纯文本同源输出）。 */
+  @GetMapping(
+      value = "/api/external/projects/{projectId}/runs/{runId}/preflight/report",
+      produces = "text/plain;charset=UTF-8")
+  public String preflightReport(
+      HttpServletRequest request,
+      @PathVariable String projectId,
+      @PathVariable String runId) {
+    guard(request);
+    if (preflightService == null) {
+      throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "交付预检服务不可用");
+    }
+    return preflightService.preflight(projectId, runId).reportText();
   }
 
   @PostMapping("/api/external/projects/{projectId}/runs/{runId}/decisions")

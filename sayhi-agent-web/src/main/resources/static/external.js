@@ -53,6 +53,9 @@
     budgetBusy: false,
     budgetFeedback: null,
     budgetHistoryOpen: false,
+    preflight: null,
+    preflightBusy: false,
+    preflightReportOpen: true,
     sortOrder: 'asc',
     pendingHash: '',
     typeFilter: 'all',
@@ -2533,6 +2536,9 @@
     state.budgetBusy = false;
     state.budgetFeedback = null;
     state.budgetHistoryOpen = false;
+    state.preflight = null;
+    state.preflightBusy = false;
+    state.preflightReportOpen = true;
     state.loading = false;
     state.queued = false;
     state.queuedForceFullLegacy = false;
@@ -2564,9 +2570,12 @@
   }
 
   function showLoading() {
-    var ids = ['summary', 'stages', 'approval', 'review', 'files'];
+    var ids = ['summary', 'stages', 'approval', 'preflight', 'review', 'files'];
     for (var i = 0; i < ids.length; i += 1) {
-      var body = qs(ids[i]).querySelector('.body');
+      var sec = qs(ids[i]);
+      if (!sec) continue;
+      var body = sec.querySelector('.body');
+      if (!body) continue;
       clear(body);
       body.appendChild(el('p', 'empty', '读取中…'));
     }
@@ -2577,7 +2586,7 @@
     clear(flow);
     flow.appendChild(el('li', 'empty', '正在整理执行经过…'));
     qs('eventCount').textContent = '';
-    var metas = ['approvalMeta', 'diffMeta', 'reviewMeta', 'stagesMeta', 'filesMeta'];
+    var metas = ['approvalMeta', 'preflightMeta', 'diffMeta', 'reviewMeta', 'stagesMeta', 'filesMeta'];
     for (var m = 0; m < metas.length; m += 1) {
       var mn = qs(metas[m]);
       if (mn) {
@@ -3242,6 +3251,7 @@
     renderAggregate(aggregate);
     renderStages(d);
     renderApproval(d);
+    renderPreflight(d);
     appendEvents(evList);
     qs('timelineMode').textContent = (hasAggregate(aggregate) ? '主/子工单合并 · ' : '') +
       (state.sortOrder === 'asc' ? '从早到晚' : '最新在前');
@@ -5441,6 +5451,7 @@
       state.recoveryFeedback && state.recoveryFeedback.runKey === state.runKey ? state.recoveryFeedback : null,
       state.budgetFormOpen, state.budgetBusy, state.budgetHistoryOpen,
       state.budgetFeedback && state.budgetFeedback.runKey === state.runKey ? state.budgetFeedback : null,
+      state.preflightBusy,
       d.stages, d.gate, d.review, d.decisions,
       ledgerSig(d.usage && d.usage.ledger),
       ledgerSig(aggregate && aggregate.usage && aggregate.usage.ledger),
@@ -5557,6 +5568,16 @@
         var viewDiff = el('a', 'jump', '看代码改动');
         viewDiff.href = '#diff';
         cta.appendChild(viewDiff);
+      }
+      if (hasReviewablePatch(d) || sit.decided) {
+        var runPreBtn = el('button', 'btn-ghost', state.preflightBusy ? '预检中…' : '交付预检（只读）');
+        runPreBtn.type = 'button';
+        runPreBtn.disabled = !!state.preflightBusy;
+        runPreBtn.addEventListener('click', function () {
+          revealSection('#preflight', true);
+          runPreflight();
+        });
+        cta.appendChild(runPreBtn);
       }
       if (cta.childNodes.length) bar.appendChild(cta);
       node.appendChild(bar);
@@ -8387,6 +8408,385 @@
           timeOf(x.createdAt)
         ];
       })));
+    });
+  }
+
+  // ---------- SH-08 只读交付预检与同源中文报告 ----------
+
+  function preflightToneOf(verdict) {
+    if (verdict === 'APPLICABLE') return 'done';
+    if (verdict === 'INCLUDED') return 'handoff';
+    if (verdict === 'REAPPROVAL_REQUIRED') return 'quota';
+    if (verdict === 'CONFLICT') return 'fail';
+    return 'quota';
+  }
+
+  function preflightEvidenceTone(st) {
+    if (st === 'PASS') return 'done';
+    if (st === 'MISSING') return 'quota';
+    return 'fail';
+  }
+
+  function preflightFileTone(st) {
+    if (st === 'APPLICABLE') return 'done';
+    if (st === 'INCLUDED' || st === 'INCLUDED_INTEGRATED') return 'handoff';
+    return 'fail';
+  }
+
+  function copyPreflightReportText(text) {
+    if (!text) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(
+        function () { setStatus('已复制同源中文交付预检报告', false); },
+        function () { setStatus('复制失败，请在下方报告区手动选择复制', true); }
+      );
+    } else {
+      setStatus('当前环境不支持剪贴板写入，请在下方报告区手动复制', true);
+    }
+  }
+
+  function downloadPreflightReportText(data) {
+    if (!data || !data.reportText) return;
+    try {
+      var blob = new Blob([data.reportText], { type: 'text/markdown;charset=utf-8' });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = 'preflight-' + String(data.shortRunId || 'report').replace(/[^A-Za-z0-9_-]+/g, '-') + '.md';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 30000);
+    } catch (e) {
+      setStatus('导出报告失败，可直接复制下方中文报告', true);
+    }
+  }
+
+  async function runPreflight() {
+    var d = state.detail;
+    if (!d || !detailFresh(d) || state.preflightBusy) return;
+    var capturedGen = state.gen;
+    var capturedViewKey = state.activeViewKey;
+    var capturedRunKey = state.runKey;
+    var pid = state.projectId;
+    var rid = state.runId;
+    var patchAtCheck = (d.gate && d.gate.patchSha256) || '';
+    var reviewAtCheck = (d.gate && d.gate.reviewSha256) || '';
+    var decCountAtCheck = (d.decisions || []).length;
+
+    state.preflightBusy = true;
+    state.sigs.preflight = '';
+    state.sigs.summary = '';
+    renderPreflight(d);
+    setStatus('正在隔离环境中按当前实时主线执行只读交付预检…', false);
+    try {
+      var endpoint = '/api/external/projects/' + encodeURIComponent(pid) +
+        '/runs/' + encodeURIComponent(rid) + '/preflight';
+      var data = await api(endpoint);
+      if (capturedGen !== state.gen || capturedViewKey !== state.activeViewKey || capturedRunKey !== state.runKey) {
+        return;
+      }
+      state.preflight = {
+        runKey: capturedRunKey,
+        data: data,
+        error: '',
+        patchShaAtCheck: patchAtCheck,
+        reviewShaAtCheck: reviewAtCheck,
+        decisionCountAtCheck: decCountAtCheck
+      };
+      setStatus('交付预检完成（只读）：' + (data.verdictLabel || data.verdict) + ' · ' + (data.releaseActionLabel || ''), false);
+    } catch (e) {
+      if (capturedGen !== state.gen || capturedViewKey !== state.activeViewKey || capturedRunKey !== state.runKey) {
+        return;
+      }
+      var msg = (e && (e.detail || e.message)) || '只读交付预检失败';
+      state.preflight = {
+        runKey: capturedRunKey,
+        data: null,
+        error: msg,
+        patchShaAtCheck: patchAtCheck,
+        reviewShaAtCheck: reviewAtCheck,
+        decisionCountAtCheck: decCountAtCheck
+      };
+      setStatus('交付预检失败：' + msg, true);
+    } finally {
+      if (capturedGen === state.gen && capturedViewKey === state.activeViewKey) {
+        state.preflightBusy = false;
+        state.sigs.preflight = '';
+        state.sigs.summary = '';
+        if (state.detail) {
+          renderPreflight(state.detail);
+          renderSummary(state.detail, state.aggregate, aggregateEventList(state.detail, state.aggregate));
+        }
+      }
+    }
+  }
+
+  function renderPreflight(d) {
+    var card = qs('preflight');
+    if (!card) return;
+    var body = card.querySelector('.body');
+    var meta = qs('preflightMeta');
+    if (!detailFresh(d)) {
+      if (meta) { meta.textContent = '读取中…'; meta.className = 'drawer-meta'; }
+      renderIfChanged('preflight', 'stale', body, function (node) {
+        node.appendChild(el('p', 'empty', '正在读取工单状态…'));
+      });
+      return;
+    }
+
+    var pf = (state.preflight && state.preflight.runKey === state.runKey) ? state.preflight : null;
+    var data = pf && pf.data ? pf.data : null;
+    var curPatch = (d.gate && d.gate.patchSha256) || '';
+    var curReview = (d.gate && d.gate.reviewSha256) || '';
+    var curDecCount = (d.decisions || []).length;
+    var isStale = !!(pf && data && (
+      pf.patchShaAtCheck !== curPatch ||
+      pf.reviewShaAtCheck !== curReview ||
+      pf.decisionCountAtCheck !== curDecCount
+    ));
+
+    if (meta) {
+      meta.className = 'drawer-meta';
+      if (state.preflightBusy) {
+        meta.textContent = '正在实时核对当前主线与八项证据…';
+        meta.className = 'drawer-meta tone-handoff';
+      } else if (pf && pf.error) {
+        meta.textContent = '预检失败 · 点击重试';
+        meta.className = 'drawer-meta tone-fail';
+      } else if (data) {
+        var tone = preflightToneOf(data.verdict);
+        meta.textContent = (isStale ? '工单已变化（旧结果失效）· ' : '') +
+          (data.verdictLabel || data.verdict) +
+          (data.currentMainSha ? (' · 主线 ' + short(data.currentMainSha)) : '');
+        meta.className = 'drawer-meta tone-' + (isStale ? 'quota' : tone);
+      } else {
+        meta.textContent = '未执行 · 按当前实时主线核对（只读）';
+      }
+    }
+
+    var sig = JSON.stringify([
+      state.preflightBusy,
+      state.preflightReportOpen,
+      isStale,
+      pf ? [pf.error, data && data.checkedAt, data && data.verdict, data && data.currentMainSha, data && data.patchSha256] : null,
+      curPatch, curReview, curDecCount
+    ]);
+    renderIfChanged('preflight', sig, body, function (node) {
+      var bar = el('div', 'preflight-toolbar');
+      var triggerBtn = el('button', 'btn-primary',
+        state.preflightBusy ? '预检执行中…' : (data ? '重新执行交付预检（按实时主线）' : '执行交付预检（只读）'));
+      triggerBtn.type = 'button';
+      triggerBtn.disabled = !!state.preflightBusy;
+      triggerBtn.addEventListener('click', function () { runPreflight(); });
+      bar.appendChild(triggerBtn);
+
+      if (data && data.reportText) {
+        var copyBtn = el('button', 'btn-ghost', '复制同一份中文报告');
+        copyBtn.type = 'button';
+        copyBtn.addEventListener('click', function () { copyPreflightReportText(data.reportText); });
+        bar.appendChild(copyBtn);
+
+        var dlBtn = el('button', 'btn-ghost', '导出中文报告 (.md)');
+        dlBtn.type = 'button';
+        dlBtn.addEventListener('click', function () { downloadPreflightReportText(data); });
+        bar.appendChild(dlBtn);
+      }
+      bar.appendChild(el('span', 'preflight-readonly-tag', '仅只读预检 · 不合并 / 不提交 / 不推送 / 不建 PR / 不部署'));
+      node.appendChild(bar);
+
+      if (pf && pf.error) {
+        node.appendChild(el('p', 'warn', '只读交付预检未完成：' + pf.error));
+      }
+
+      if (!data) {
+        node.appendChild(el('p', 'empty',
+          '点击「执行交付预检（只读）」后，本地 Hub 将在独立隔离临时目录中按当前实时主线核对项目、目标分支、开发基线、当前主线、最终补丁、独立复核、本人有效决定与编译摘要八项证据，并逐文件比对实际内容与共享文件。'));
+        return;
+      }
+
+      if (isStale) {
+        node.appendChild(el('div', 'preflight-stale-banner',
+          '检测到工单补丁、复核或审批决定已发生变化（主线也可能已前进），下方旧预检快照已失效，请点击「重新执行交付预检（按实时主线）」重新核对。'));
+      }
+
+      var vTone = preflightToneOf(data.verdict);
+      var hero = el('div', 'preflight-hero tone-' + vTone);
+      var heroTop = el('div', 'preflight-hero-top');
+      heroTop.appendChild(el('span', 'pill tone-' + vTone, '综合结论：' + (data.verdictLabel || data.verdict)));
+      heroTop.appendChild(el('span', 'pill tone-' + (data.allowDelivery ? 'done' : 'fail'), data.releaseActionLabel || (data.allowDelivery ? '预检通过（仅只读）' : '停止放行')));
+      heroTop.appendChild(el('span', 'chip', '隔离内容比对：' + (data.contentVerdictLabel || data.contentVerdict)));
+      if (data.checkedAt) {
+        heroTop.appendChild(el('span', 'flow-time', '检查于 ' + timeOf(data.checkedAt)));
+      }
+      hero.appendChild(heroTop);
+
+      var facts = el('div', 'preflight-facts');
+      facts.appendChild(el('span', 'chip', '目标分支：' + (data.targetBranch || '未解析')));
+      facts.appendChild(el('span', 'chip', '开发基线：' + (data.baselineSha ? short(data.baselineSha) : '缺失')));
+      facts.appendChild(el('span', 'chip', '实时主线：' + (data.currentMainSha ? short(data.currentMainSha) : '无法解析') +
+        (typeof data.commitsAhead === 'number' && data.commitsAhead >= 0 ? ('（前进 ' + num(data.commitsAhead) + ' 提交）') : '')));
+      facts.appendChild(el('span', 'chip', '最终补丁：' + (data.patchSha256 ? short(data.patchSha256) : '缺失')));
+      hero.appendChild(facts);
+
+      hero.appendChild(el('p', 'preflight-readonly-note', data.readOnlyStatement || '本检查在隔离环境只读完成。'));
+      node.appendChild(hero);
+
+      if (Array.isArray(data.blockingReasons) && data.blockingReasons.length > 0) {
+        var blkBox = el('div', 'preflight-blockers');
+        blkBox.appendChild(el('strong', null, '阻断原因（共 ' + num(data.blockingReasons.length) + ' 项）'));
+        var blkOl = el('ol', 'problems');
+        for (var b = 0; b < data.blockingReasons.length; b += 1) {
+          blkOl.appendChild(el('li', null, data.blockingReasons[b]));
+        }
+        blkBox.appendChild(blkOl);
+        node.appendChild(blkBox);
+      }
+
+      if (Array.isArray(data.nextSteps) && data.nextSteps.length > 0) {
+        var nextBox = el('div', 'preflight-next');
+        nextBox.appendChild(el('strong', null, '下一步建议'));
+        var nextOl = el('ol', 'problems');
+        for (var ns = 0; ns < data.nextSteps.length; ns += 1) {
+          nextOl.appendChild(el('li', null, data.nextSteps[ns]));
+        }
+        nextBox.appendChild(nextOl);
+        node.appendChild(nextBox);
+      }
+
+      if (Array.isArray(data.warnings) && data.warnings.length > 0) {
+        for (var w = 0; w < data.warnings.length; w += 1) {
+          node.appendChild(el('p', 'warn', data.warnings[w]));
+        }
+      }
+
+      node.appendChild(el('h3', null, '版本绑定与八项证据链核对'));
+      if (Array.isArray(data.evidences) && data.evidences.length > 0) {
+        var evWrap = el('div', 'table-wrap');
+        var evTable = el('table');
+        var evHead = el('thead');
+        var evHr = el('tr');
+        ['核对要素', '状态', '当前核验值', '核对说明'].forEach(function (h) {
+          var th = el('th', null, h);
+          th.scope = 'col';
+          evHr.appendChild(th);
+        });
+        evHead.appendChild(evHr);
+        evTable.appendChild(evHead);
+        var evBody = el('tbody');
+        for (var ei = 0; ei < data.evidences.length; ei += 1) {
+          var ev = data.evidences[ei];
+          var tr = el('tr');
+          var td0 = el('td', null, ev.label || ev.key);
+          td0.setAttribute('data-label', '核对要素');
+          var td1 = el('td');
+          td1.setAttribute('data-label', '状态');
+          td1.appendChild(el('span', 'pill tone-' + preflightEvidenceTone(ev.status), ev.statusLabel || ev.status));
+          var td2 = el('td', 'mono-cell', ev.value || '—');
+          td2.setAttribute('data-label', '当前核验值');
+          var td3 = el('td', null, ev.detail || '');
+          td3.setAttribute('data-label', '核对说明');
+          tr.appendChild(td0);
+          tr.appendChild(td1);
+          tr.appendChild(td2);
+          tr.appendChild(td3);
+          evBody.appendChild(tr);
+        }
+        evTable.appendChild(evBody);
+        evWrap.appendChild(evTable);
+        node.appendChild(evWrap);
+      }
+
+      if (Array.isArray(data.relatedCommits) && data.relatedCommits.length > 0) {
+        node.appendChild(el('h3', null, '关联主线提交（共 ' + num(data.relatedCommits.length) + ' 个）'));
+        node.appendChild(table(
+          ['提交', '说明', '触及本补丁文件'],
+          data.relatedCommits.map(function (c) {
+            return [
+              c.shortSha || short(c.sha),
+              c.subject || '-',
+              (c.files || []).join('、') + '（' + num(c.touchedPatchFiles || 0) + ' 个）'
+            ];
+          })
+        ));
+      }
+
+      if (Array.isArray(data.sharedFiles) && data.sharedFiles.length > 0) {
+        node.appendChild(el('h3', null, '共享文件逐项核对（共 ' + num(data.sharedFiles.length) + ' 个）'));
+        node.appendChild(table(
+          ['共享文件路径', '核对判定', '关联提交', '核对依据'],
+          data.sharedFiles.map(function (sf) {
+            return [
+              sf.path,
+              sf.statusLabel || sf.status,
+              (sf.relatedCommits && sf.relatedCommits.length) ? sf.relatedCommits.join('、') : '—',
+              sf.basis + (sf.conflictDetail ? ('；冲突：' + sf.conflictDetail) : '')
+            ];
+          })
+        ));
+      }
+
+      node.appendChild(el('h3', null, '全部文件影响明细（共 ' + num((data.fileImpacts || []).length) + ' 个）'));
+      if (Array.isArray(data.fileImpacts) && data.fileImpacts.length > 0) {
+        var fWrap = el('div', 'table-wrap');
+        var fTable = el('table');
+        var fHead = el('thead');
+        var fHr = el('tr');
+        ['文件路径', '共享文件', '变更类型', '隔离比对结论', '关联提交', '核对依据'].forEach(function (h) {
+          var th = el('th', null, h);
+          th.scope = 'col';
+          fHr.appendChild(th);
+        });
+        fHead.appendChild(fHr);
+        fTable.appendChild(fHead);
+        var fBody = el('tbody');
+        for (var fi = 0; fi < data.fileImpacts.length; fi += 1) {
+          var f = data.fileImpacts[fi];
+          var ftr = el('tr');
+          var ftd0 = el('td', 'mono-cell', f.path);
+          ftd0.setAttribute('data-label', '文件路径');
+          var ftd1 = el('td', null, f.sharedFile ? '是' : '否');
+          ftd1.setAttribute('data-label', '共享文件');
+          var ftd2 = el('td', null, f.changeTypeLabel || f.changeType);
+          ftd2.setAttribute('data-label', '变更类型');
+          var ftd3 = el('td');
+          ftd3.setAttribute('data-label', '隔离比对结论');
+          ftd3.appendChild(el('span', 'pill tone-' + preflightFileTone(f.status), f.statusLabel || f.status));
+          var ftd4 = el('td', 'mono-cell', (f.relatedCommits && f.relatedCommits.length) ? f.relatedCommits.join('、') : '—');
+          ftd4.setAttribute('data-label', '关联提交');
+          var ftd5 = el('td', null, f.basis || '');
+          ftd5.setAttribute('data-label', '核对依据');
+          ftr.appendChild(ftd0);
+          ftr.appendChild(ftd1);
+          ftr.appendChild(ftd2);
+          ftr.appendChild(ftd3);
+          ftr.appendChild(ftd4);
+          ftr.appendChild(ftd5);
+          fBody.appendChild(ftr);
+        }
+        fTable.appendChild(fBody);
+        fWrap.appendChild(fTable);
+        node.appendChild(fWrap);
+      } else {
+        node.appendChild(el('p', 'empty', '暂无可比对的补丁文件'));
+      }
+
+      if (Array.isArray(data.workspaceOverlaps) && data.workspaceOverlaps.length > 0) {
+        node.appendChild(el('h3', null, '本地工作区保护提示（仅只读发现，未触碰）'));
+        node.appendChild(table(
+          ['相对路径', '状态', '保护说明'],
+          data.workspaceOverlaps.map(function (ov) {
+            return [ov.path, ov.kindLabel || ov.kind, ov.note || ''];
+          })
+        ));
+      }
+
+      var repDet = el('details', 'fold preflight-report-fold');
+      repDet.open = !!state.preflightReportOpen;
+      repDet.appendChild(el('summary', null, '完整中文报告（与本地 Hub 单一事实源完全一致）'));
+      repDet.addEventListener('toggle', function () { state.preflightReportOpen = repDet.open; });
+      repDet.appendChild(el('pre', 'text preflight-report', data.reportText || ''));
+      node.appendChild(repDet);
     });
   }
   // ---------- 审批 ----------
