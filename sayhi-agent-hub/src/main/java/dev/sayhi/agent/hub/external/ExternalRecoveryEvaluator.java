@@ -230,10 +230,17 @@ final class ExternalRecoveryEvaluator {
 
     String decidedState = validDecisionState(decisions);
     boolean hasDecision = !decidedState.isEmpty();
+    boolean autonomyPresent = autonomy != null && autonomy.present();
+    String autoStatus = autonomyPresent ? safe(autonomy.status()).toLowerCase() : "";
+    String autoReason = autonomyPresent ? safe(autonomy.reasonCode()).toUpperCase() : "";
+    boolean explicitlyRejected =
+        ExternalHubService.hasExplicitHumanRejection(manifest, decisions)
+            || "HUMAN_REJECTED".equals(autoReason);
     String lowRunState = safe(runState).toLowerCase();
     String manifestState = manifest == null ? "" : safe(manifest.path("state").asText("")).toLowerCase();
     boolean completed =
         hasDecision
+            || explicitlyRejected
             || "approved".equals(lowRunState)
             || "rejected".equals(lowRunState)
             || "completed".equals(lowRunState)
@@ -248,16 +255,13 @@ final class ExternalRecoveryEvaluator {
             && (gate.problems() == null || gate.problems().isEmpty());
 
     boolean neonOnlyRoute = isAllNeonRoute(runtime.neonOnlyRoute(), autonomy == null ? "" : autonomy.route());
-    boolean autonomyPresent = autonomy != null && autonomy.present();
-    String autoStatus = autonomyPresent ? safe(autonomy.status()).toLowerCase() : "";
-    String autoReason = autonomyPresent ? safe(autonomy.reasonCode()).toUpperCase() : "";
     String pauseId = rawAutonomyState == null ? "" : safe(rawAutonomyState.path("pauseId").asText(""));
     boolean launchNonEmpty =
         rawAutonomyState != null && !safe(rawAutonomyState.path("launch").path("action").asText("")).isEmpty();
     boolean processAlive =
         runtime.inMemoryBusy() || isManifestPidAlive(manifest) || isLaunchPidAlive(rawAutonomyState);
 
-    // 已完成、已审批或审批就绪：绝不展示误导性恢复或重试按钮。
+    // 已完成、已审批、人工明确拒绝或审批就绪：绝不展示误导性恢复或重试按钮。
     if (completed || gateReady) {
       return new ExternalHubModels.RecoveryView(
           false,
@@ -270,9 +274,11 @@ final class ExternalRecoveryEvaluator {
           manifest == null ? 0 : manifest.path("attemptSeq").asInt(0),
           "",
           CAT_TERMINAL_SUCCESS,
-          "已完成或待审批",
+          explicitlyRejected ? "已人工拒绝并终结" : "已完成或待审批",
           "YES",
-          completed ? "工单已终结，无需恢复操作" : "当前补丁与独立复核已就绪，等待本人审批",
+          explicitlyRejected
+              ? "该工单已被人工明确拒绝并终结，尊重拒绝决定，禁止擅自重启"
+              : (completed ? "工单已终结，无需恢复操作" : "当前补丁与独立复核已就绪，等待本人审批"),
           new ExternalHubModels.RecoveryEvidence("已定稿记录", "run=" + shortId(runId), "", "", false, ""),
           "NONE",
           "无需恢复",
@@ -730,6 +736,21 @@ final class ExternalRecoveryEvaluator {
                             && !CAT_DISPATCHED_NO_TERMINAL.equals(stageReasonCode))
                         || hasAutonomyFailureReason)));
 
+    boolean isIntegrityMismatch =
+        "CHUNK_MISSING".equals(autoReason)
+            || "DIGEST_MISMATCH".equals(autoReason)
+            || "HANDOFF_MISMATCH".equals(autoReason)
+            || "CHUNK_MISSING".equals(stageReasonCode)
+            || "DIGEST_MISMATCH".equals(stageReasonCode)
+            || "HANDOFF_MISMATCH".equals(stageReasonCode);
+
+    boolean isRevisionStopGate =
+        "NO_NEW_DIFF".equals(autoReason)
+            || "REPEATED_BLOCKER".equals(autoReason)
+            || "MAX_REVISIONS_REACHED".equals(autoReason)
+            || "REVIEW_ALREADY_DISPATCHED".equals(autoReason)
+            || "BUDGET_EXHAUSTED".equals(autoReason);
+
     if (processAlive) {
       category = CAT_DISPATCHED_NO_TERMINAL;
       hasNativeResult = "UNKNOWN";
@@ -738,6 +759,40 @@ final class ExternalRecoveryEvaluator {
       recommendedAction = "NONE";
       billingRisk = "LOW_OR_UNKNOWN";
       recoveryHint = "检测到原调用进程仍存活，请等待其自行结束，切勿重复发起。";
+    } else if (isIntegrityMismatch) {
+      category = CAT_REJECTED;
+      hasNativeResult = "UNKNOWN";
+      String detailText = sanitizeText(autonomy == null ? "" : autonomy.detail(), 180);
+      shortReason =
+          !detailText.isEmpty()
+              ? detailText
+              : ("CHUNK_MISSING".equals(autoReason) || "CHUNK_MISSING".equals(stageReasonCode)
+                  ? "检测到分片缺失或覆盖不完整（CHUNK_MISSING），已停止推进，请人工核对"
+                  : ("DIGEST_MISMATCH".equals(autoReason) || "DIGEST_MISMATCH".equals(stageReasonCode)
+                      ? "检测到补丁或复核摘要不符（DIGEST_MISMATCH），已停止推进，请人工核对"
+                      : "检测到交接上下文错配（HANDOFF_MISMATCH），已停止推进，请人工核对"));
+      evidenceType = "完整性与交接一致性校验拦截";
+      recommendedAction = "NONE";
+      billingRisk = "NOT_APPLICABLE";
+      recoveryHint = "缺片、摘要不符或交接错配不会自动重试或放行审批，请核对修订版本、差异文件与回执后再处理。";
+    } else if (isRevisionStopGate) {
+      category = "BUDGET_EXHAUSTED".equals(autoReason) ? CAT_NOT_SENT_CONFIRMED : CAT_REJECTED;
+      hasNativeResult = "NO";
+      String detailText = sanitizeText(autonomy == null ? "" : autonomy.detail(), 180);
+      shortReason =
+          !detailText.isEmpty()
+              ? detailText
+              : switch (autoReason) {
+                case "NO_NEW_DIFF" -> "自动修订未产生新差异（NO_NEW_DIFF），已停止重派";
+                case "REPEATED_BLOCKER" -> "复核阻断项重复未收敛（REPEATED_BLOCKER），已停止自动修订";
+                case "MAX_REVISIONS_REACHED" -> "已达到自动修订轮数上限（MAX_REVISIONS_REACHED），已停止自动重派";
+                case "REVIEW_ALREADY_DISPATCHED" -> "当前补丁本轮已发起过复核请求（REVIEW_ALREADY_DISPATCHED），禁止重复发起";
+                default -> "本单自动修订用量已达边界上限（BUDGET_EXHAUSTED），已停止自动重派";
+              };
+      evidenceType = "自动修订止损闸门";
+      recommendedAction = "NONE";
+      billingRisk = "NOT_APPLICABLE";
+      recoveryHint = "已按止损策略停止自动重派并保留历史记录与用量，请人工查看修订谱系与阻断明细后再决定后续处理。";
     } else if (!reviewChangesBlocked && (stageDone || terminalEventSuccess)) {
       category = CAT_TERMINAL_SUCCESS;
       hasNativeResult = "YES";

@@ -57,6 +57,8 @@ export type Outcome = {
   /** 仅从自主设计阶段 agy 唯一可信终态与结构化只读工具权限拒绝证据识别；零已执行工具、零副作用、已确认真实模型身份。 */
   readOnlyToolDenied: boolean;
   permissionDenial?: DenialEvidence;
+  /** 协议/模型/会话绑定错配分类（用于上层识别 HANDOFF_MISMATCH 并停下请用户核对）。 */
+  mismatchCode?: 'HANDOFF_MISMATCH' | 'PROTOCOL_MISMATCH';
 };
 
 export type Launch = {
@@ -1977,11 +1979,14 @@ export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
       const protocolOk = clientProtocolOk(st, l);
       const ok = st.terminal !== '' && st.statusOk && !timedOut && exitCode === 0 && protocolOk;
       const status: Outcome['status'] = st.terminal === '' ? 'unknown' : ok ? 'succeeded' : 'failed';
+      let mismatchCode: Outcome['mismatchCode'];
       let reason = '';
       if (timedOut) reason = '超时已终止';
       else if (st.terminal === '') reason = '未收到真实终态事件';
-      else if (st.dupTerminal) reason = '收到重复终态事件';
-      else if (!st.statusOk) {
+      else if (st.dupTerminal) {
+        reason = '收到重复终态事件';
+        mismatchCode = 'PROTOCOL_MISMATCH';
+      } else if (!st.statusOk) {
         reason = st.isError
           ? `终态失败（is_error=true${st.statusText ? `，subtype=${st.statusText}` : ''}）`
           : st.statusText === 'success'
@@ -1989,7 +1994,22 @@ export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
             : `终态 status=${st.statusText || '未知'}`;
       }
       else if (exitCode !== 0) reason = `退出码 ${String(exitCode)}`;
-      else if (!protocolOk) reason = '终态未通过协议核实（会话/模型/init/唯一终态/单轮/零工具/零拒绝）';
+      else if (!protocolOk) {
+        const modelMismatch =
+          st.modelConflict ||
+          (Boolean(l.model) && Boolean(st.initModel) && st.initModel !== l.model) ||
+          (Boolean(l.model) && Boolean(st.model) && st.model !== l.model);
+        const sessionMismatch =
+          st.sessionConflict ||
+          (Boolean(st.initSessionId) && Boolean(st.sessionId) && st.initSessionId !== st.sessionId);
+        if (modelMismatch || sessionMismatch) {
+          mismatchCode = 'HANDOFF_MISMATCH';
+          reason = `终态绑定错配（${modelMismatch ? '模型冲突或与预期模型不一致' : '会话标识冲突'}）`;
+        } else {
+          mismatchCode = 'PROTOCOL_MISMATCH';
+          reason = '终态未通过协议核实（会话/模型/init/唯一终态/单轮/零工具/零拒绝）';
+        }
+      }
       // 1) 先保留并执行原有明确拒权规则（denied_actions / 明确 DENIED 步骤状态）。
       let agyAudit = l.client === 'agy' ? analyzeAgyToolExecution(st, false) : undefined;
       let permissionDenial = agyAudit
@@ -2089,6 +2109,7 @@ export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
         failureCategory,
         readOnlyToolDenied: permissionDenial !== undefined,
         ...(permissionDenial ? { permissionDenial } : {}),
+        ...(mismatchCode ? { mismatchCode } : {}),
       });
     };
 

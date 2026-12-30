@@ -284,6 +284,32 @@ public final class ExternalHubModels {
       boolean current,
       int previousVersion) {}
 
+  /** 单条复核阻断项（稳定指纹 + 新增/遗留归类）。 */
+  public record BlockerItem(String blockerKey, String origin, String filePath, String text) {}
+
+  /** 原根单内只增不改的补丁修订、独立复核覆盖、阻断与决定绑定记录。 */
+  public record RevisionRecord(
+      int round,
+      String revisionId,
+      String baseline,
+      String patchSha256,
+      String patchLabel,
+      String patchSummary,
+      int diffFileCount,
+      List<String> diffFiles,
+      String reviewSha256,
+      String reviewVerdict,
+      String reviewCoverage,
+      boolean reviewMatchesPatch,
+      List<BlockerItem> blockers,
+      int newBlockerCount,
+      int legacyBlockerCount,
+      int resolvedBlockerCount,
+      String decision,
+      boolean decisionValid,
+      String createdAt,
+      boolean current) {}
+
   /** SH-06 首屏一屏看懂摘要：需求关系、当前阶段、客户端与模型、最后有效进展、当前用量与下一步。 */
   public record RunOverview(
       String requirementTitle,
@@ -526,7 +552,57 @@ public final class ExternalHubModels {
       boolean readOnlyProject,
       RunOverview overview,
       List<ReviewVersionView> reviewVersions,
-      EventWindow eventWindow) {
+      EventWindow eventWindow,
+      List<RevisionRecord> revisions) {
+    public RunDetail(
+        ProjectView project,
+        RunSummary run,
+        String brief,
+        List<StageView> stages,
+        List<EventView> events,
+        List<ArtifactView> artifacts,
+        List<DiffLine> diff,
+        ReviewView review,
+        Gate gate,
+        List<DecisionView> decisions,
+        String cursor,
+        String url,
+        int eventsTotal,
+        UsageView usage,
+        AutonomyView autonomy,
+        String waitingOn,
+        RecoveryView recovery,
+        BudgetSnapshot budget,
+        boolean readOnlyProject,
+        RunOverview overview,
+        List<ReviewVersionView> reviewVersions,
+        EventWindow eventWindow) {
+      this(
+          project,
+          run,
+          brief,
+          stages,
+          events,
+          artifacts,
+          diff,
+          review,
+          gate,
+          decisions,
+          cursor,
+          url,
+          eventsTotal,
+          usage,
+          autonomy,
+          waitingOn,
+          recovery,
+          budget,
+          readOnlyProject,
+          overview,
+          reviewVersions,
+          eventWindow,
+          List.of());
+    }
+
     public RunDetail(
         ProjectView project,
         RunSummary run,
@@ -569,7 +645,8 @@ public final class ExternalHubModels {
           readOnlyProject,
           null,
           List.of(),
-          null);
+          null,
+          List.of());
     }
 
     public RunDetail(
@@ -612,7 +689,8 @@ public final class ExternalHubModels {
           false,
           null,
           List.of(),
-          null);
+          null,
+          List.of());
     }
 
     public RunDetail(
@@ -654,7 +732,8 @@ public final class ExternalHubModels {
           false,
           null,
           List.of(),
-          null);
+          null,
+          List.of());
     }
   }
 

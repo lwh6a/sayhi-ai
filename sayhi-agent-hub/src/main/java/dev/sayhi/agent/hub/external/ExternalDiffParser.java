@@ -1,7 +1,9 @@
 package dev.sayhi.agent.hub.external;
 
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -187,5 +189,31 @@ public final class ExternalDiffParser {
       }
     }
     return n;
+  }
+
+  /** 按出现顺序提取统一 diff 中全部变更文件路径（去重）。 */
+  public static List<String> extractAllFiles(String patch) {
+    if (patch == null || patch.isEmpty()) {
+      return List.of();
+    }
+    Set<String> files = new LinkedHashSet<>();
+    int len = patch.length();
+    int pos = 0;
+    while (pos <= len) {
+      int nl = patch.indexOf('\n', pos);
+      boolean last = nl < 0;
+      String line = last ? patch.substring(pos) : patch.substring(pos, nl);
+      if (line.startsWith("diff --git ")) {
+        String name = extractFileName(line);
+        if (!name.isEmpty()) {
+          files.add(name);
+        }
+      }
+      if (last) {
+        break;
+      }
+      pos = nl + 1;
+    }
+    return List.copyOf(files);
   }
 }

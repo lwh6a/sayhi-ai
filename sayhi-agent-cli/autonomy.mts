@@ -115,6 +115,28 @@ export type WorktreeRecord = {
   createdAt: string;
 };
 
+export type RevisionBlocker = {
+  blockerKey: string;
+  origin: 'NEW' | 'LEGACY';
+  filePath: string;
+  text: string;
+};
+
+export type RevisionHandoff = {
+  version: number;
+  projectId: string;
+  runId: string;
+  round: number;
+  baseline: string;
+  previousPatchSha256: string;
+  previousReviewSha256: string;
+  blockers: RevisionBlocker[];
+  affectedFiles: string[];
+  diffFiles: string[];
+  handoffDigest: string;
+  createdAt: string;
+};
+
 type ProcessResult = { code: number | null; stdout: string; overflow: boolean };
 
 type WorktreeAudit = {
@@ -694,6 +716,131 @@ function worktreeFile(projectId: string, runId: string): string {
   return path.join(runDir(projectId, runId), 'autonomy-worktree.json');
 }
 
+export function revisionHandoffFile(projectId: string, runId: string): string {
+  return path.join(runDir(projectId, runId), 'autonomy-revision-handoff.json');
+}
+
+export function computeRevisionHandoffDigest(h: {
+  projectId: string;
+  runId: string;
+  round: number;
+  baseline: string;
+  previousPatchSha256: string;
+  previousReviewSha256: string;
+  blockers: RevisionBlocker[];
+  affectedFiles: string[];
+  diffFiles: string[];
+}): string {
+  const lines = [
+    'revision-handoff-v1',
+    h.projectId,
+    h.runId,
+    String(h.round),
+    h.baseline,
+    h.previousPatchSha256,
+    h.previousReviewSha256,
+    `affected:${h.affectedFiles.join(',')}`,
+    `diff:${h.diffFiles.join(',')}`,
+    ...h.blockers.map((b) => `blocker:${b.origin}|${b.blockerKey}|${b.filePath}|${b.text}`),
+  ];
+  return crypto.createHash('sha256').update(lines.join('\n'), 'utf8').digest('hex');
+}
+
+export function loadAndVerifyRevisionHandoff(
+  projectId: string,
+  runId: string,
+  expectedRound: number,
+  expectedBaseline: string,
+  expectedPrevPatchSha: string,
+): { ok: true; handoff: RevisionHandoff } | { ok: false; reason: string } {
+  const text = readText(revisionHandoffFile(projectId, runId), 262144);
+  if (!text) return { ok: false, reason: '缺少修订退回交接文件（autonomy-revision-handoff.json）' };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ok: false, reason: '修订退回交接文件 JSON 损坏' };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, reason: '修订退回交接文件结构非法' };
+  }
+  const v = parsed as Record<string, unknown>;
+  if (v.version !== VERSION || v.projectId !== projectId || v.runId !== runId) {
+    return { ok: false, reason: '修订退回交接归属的项目或工单号与当前运行不匹配' };
+  }
+  if (typeof v.round !== 'number' || !Number.isSafeInteger(v.round) || v.round !== expectedRound || v.round < 2) {
+    return { ok: false, reason: `修订退回交接轮次（${String(v.round)}）与期望第 ${expectedRound} 轮不匹配` };
+  }
+  if (typeof v.baseline !== 'string' || !v.baseline || v.baseline !== expectedBaseline) {
+    return { ok: false, reason: '修订退回交接基线与隔离副本 baseRevision 不一致' };
+  }
+  if (
+    typeof v.previousPatchSha256 !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(v.previousPatchSha256) ||
+    v.previousPatchSha256 !== expectedPrevPatchSha
+  ) {
+    return { ok: false, reason: '修订退回交接引用的上一版补丁摘要与当前最新补丁不一致' };
+  }
+  const previousReviewSha256 = typeof v.previousReviewSha256 === 'string' ? v.previousReviewSha256 : '';
+  if (previousReviewSha256 && !/^[a-f0-9]{64}$/.test(previousReviewSha256)) {
+    return { ok: false, reason: '修订退回交接引用的复核摘要格式非法' };
+  }
+  if (!Array.isArray(v.blockers) || v.blockers.length === 0) {
+    return { ok: false, reason: '修订退回交接缺少确切阻断项' };
+  }
+  const blockers: RevisionBlocker[] = [];
+  for (const raw of v.blockers) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { ok: false, reason: '修订退回交接阻断项格式非法' };
+    }
+    const b = raw as Record<string, unknown>;
+    const origin = b.origin === 'LEGACY' ? 'LEGACY' : b.origin === 'NEW' ? 'NEW' : '';
+    if (!origin || typeof b.blockerKey !== 'string' || !b.blockerKey || typeof b.text !== 'string' || !b.text.trim()) {
+      return { ok: false, reason: '修订退回交接阻断项缺少必要字段（origin/blockerKey/text）' };
+    }
+    blockers.push({
+      blockerKey: b.blockerKey,
+      origin,
+      filePath: typeof b.filePath === 'string' ? b.filePath : '',
+      text: b.text,
+    });
+  }
+  if (!isStringArray(v.affectedFiles) || !isStringArray(v.diffFiles)) {
+    return { ok: false, reason: '修订退回交接缺少合法的受影响文件列表' };
+  }
+  const expectedDigest = computeRevisionHandoffDigest({
+    projectId,
+    runId,
+    round: v.round,
+    baseline: v.baseline,
+    previousPatchSha256: v.previousPatchSha256,
+    previousReviewSha256,
+    blockers,
+    affectedFiles: v.affectedFiles,
+    diffFiles: v.diffFiles,
+  });
+  if (typeof v.handoffDigest !== 'string' || v.handoffDigest !== expectedDigest) {
+    return { ok: false, reason: '修订退回交接摘要（handoffDigest）校验不匹配' };
+  }
+  return {
+    ok: true,
+    handoff: {
+      version: VERSION,
+      projectId,
+      runId,
+      round: v.round,
+      baseline: v.baseline,
+      previousPatchSha256: v.previousPatchSha256,
+      previousReviewSha256,
+      blockers,
+      affectedFiles: v.affectedFiles,
+      diffFiles: v.diffFiles,
+      handoffDigest: v.handoffDigest,
+      createdAt: typeof v.createdAt === 'string' ? v.createdAt : '',
+    },
+  };
+}
+
 function isStringRecord(v: unknown): v is Record<string, string> {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
   for (const val of Object.values(v as Record<string, unknown>)) {
@@ -1075,7 +1222,7 @@ export function autonomyPrompt(
   manifest: Manifest,
   stage: string,
   model = '',
-  options?: { designPlainRetry?: boolean },
+  options?: { designPlainRetry?: boolean; revisionHandoff?: RevisionHandoff },
 ): string {
   const base = `公开需求：\n${manifest.brief}`;
   if (stage === 'design') {
@@ -1095,6 +1242,34 @@ export function autonomyPrompt(
     ].join('\n');
   }
   if (stage === 'develop') {
+    if (options?.revisionHandoff) {
+      const h = options.revisionHandoff;
+      const blockerLines = h.blockers.map((b, idx) => {
+        const tag = b.origin === 'LEGACY' ? '遗留 LEGACY' : '新增 NEW';
+        const filePart = b.filePath ? ` [${b.filePath}]` : '';
+        return `${idx + 1}. [${tag}]${filePart} ${b.text}`;
+      });
+      const targetFiles = h.affectedFiles.length > 0 ? h.affectedFiles : h.diffFiles;
+      const extraDiffFiles = h.diffFiles.filter((f) => !targetFiles.includes(f));
+      return [
+        `【受控修订退回交接 · 第 ${h.round} 轮（仅交接确切阻断与受影响文件）】`,
+        `根单：${h.projectId}/${h.runId}`,
+        `固定基线：${h.baseline}`,
+        `上一版补丁摘要：${h.previousPatchSha256}`,
+        ...(h.previousReviewSha256 ? [`对应复核回执摘要：${h.previousReviewSha256}`] : []),
+        '',
+        '确切阻断项（必须逐条修复，不要引入无关改动）：',
+        ...blockerLines,
+        '',
+        '受影响文件清单：',
+        ...(targetFiles.length > 0 ? targetFiles.map((f) => `- ${f}`) : ['- （阻断未指定单文件，请按当前差异范围定位）']),
+        ...(extraDiffFiles.length > 0
+          ? ['', '同单其余当前差异文件（仅供边界核对，无阻断勿随意改动）：', ...extraDiffFiles.map((f) => `- ${f}`)]
+          : []),
+        '',
+        '实施约束：你只在当前独立 worktree 中针对以上确切阻断项修复受影响文件，保留其他已生效改动，不得写原工程或私有数据目录，不得提交、合并、推送，不要读取或更改凭据与忽略文件。完成后请简要逐条列出针对各阻断项的实际修改与未验证事项。',
+      ].join('\n');
+    }
     const design = artifactText(manifest.projectId, manifest.runId, manifest, 'design');
     return `${base}\n\n上一设计阶段的真实完整输出：\n${design}\n\n你只在当前独立 worktree 中实现，不得写原工程或私有数据目录，不得提交、合并、推送。可以修改源码，但不要读取或更改凭据与忽略文件。完成后简要说明真实改动与未验证事项。`;
   }

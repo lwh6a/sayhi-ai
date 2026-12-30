@@ -3584,6 +3584,33 @@
     if (!auto) return '';
     var code = String(auto.reasonCode || '').toUpperCase();
     var raw = String(auto.pauseReason || auto.detail || '').trim();
+    if (code === 'HUMAN_REJECTED') {
+      return raw || '该工单已被人工明确拒绝并终结，尊重拒绝决定，禁止擅自重启';
+    }
+    if (code === 'CHUNK_MISSING') {
+      return raw || '分片复核存在缺片或覆盖不完整（CHUNK_MISSING），已停止推进，请人工核对';
+    }
+    if (code === 'DIGEST_MISMATCH') {
+      return raw || '补丁或复核回执摘要不符（DIGEST_MISMATCH），已停止推进，请人工核对';
+    }
+    if (code === 'HANDOFF_MISMATCH') {
+      return raw || '交接上下文、轮次或会话归属错配（HANDOFF_MISMATCH），已停止推进，请人工核对';
+    }
+    if (code === 'NO_NEW_DIFF') {
+      return raw || '自动修订未产生新差异或与历史补丁重复（NO_NEW_DIFF），已停止重派';
+    }
+    if (code === 'REPEATED_BLOCKER') {
+      return raw || '复核阻断项重复未收敛（REPEATED_BLOCKER），已停止自动修订';
+    }
+    if (code === 'MAX_REVISIONS_REACHED') {
+      return raw || '已达到自动修订轮数上限（MAX_REVISIONS_REACHED），已停止自动重派';
+    }
+    if (code === 'REVIEW_ALREADY_DISPATCHED') {
+      return raw || '当前补丁本轮已发起过独立复核请求（REVIEW_ALREADY_DISPATCHED），每轮仅允许发起一次';
+    }
+    if (code === 'BUDGET_EXHAUSTED') {
+      return raw || '本单自动修订累计用量已达上限（BUDGET_EXHAUSTED），已停止自动重派';
+    }
     if (code === 'AUTH_ERROR') {
       return '客户端登录或鉴权异常，已暂停；请重新登录后再确认重试';
     }
@@ -3858,6 +3885,76 @@
         (review.model ? ' · ' + review.model : '') +
         (review.blocking > 0 ? ' · 阻断 ' + num(review.blocking) + ' 条' : ''))
       : '无有效复核回执';
+
+    var revisions = Array.isArray(d && d.revisions) ? d.revisions : [];
+    var curRev = null;
+    for (var ri = 0; ri < revisions.length; ri += 1) {
+      if (revisions[ri] && revisions[ri].current) {
+        curRev = revisions[ri];
+        break;
+      }
+    }
+    if (!curRev && gate.patchSha256) {
+      for (var rj = revisions.length - 1; rj >= 0; rj -= 1) {
+        if (revisions[rj] && revisions[rj].patchSha256 === gate.patchSha256) {
+          curRev = revisions[rj];
+          break;
+        }
+      }
+    }
+    if (!curRev && revisions.length > 0) {
+      curRev = revisions[revisions.length - 1];
+    }
+
+    var diffFileCount = (curRev && curRev.diffFileCount > 0) ? curRev.diffFileCount : files;
+    var diffFiles = (curRev && Array.isArray(curRev.diffFiles)) ? curRev.diffFiles : [];
+    var baseline = (curRev && curRev.baseline) ? String(curRev.baseline) : '';
+    var revisionLabel = curRev
+      ? ('第 ' + num(curRev.round) + ' 轮（' + (curRev.revisionId || ('rev-' + curRev.round)) + '）' +
+        (revisions.length > 1 ? (' / 共 ' + num(revisions.length) + ' 轮') : ''))
+      : (hasPatch ? '单版补丁' : '无补丁版本');
+    var reviewCoverage = (curRev && curRev.reviewCoverage)
+      ? String(curRev.reviewCoverage)
+      : (review && review.present ? '整份补丁复核回执' : '未复核');
+    var blockerBreakdown = curRev
+      ? ('新增 ' + num(curRev.newBlockerCount || 0) + ' / 遗留 ' + num(curRev.legacyBlockerCount || 0) +
+        (curRev.resolvedBlockerCount > 0 ? (' · 已解决 ' + num(curRev.resolvedBlockerCount)) : ''))
+      : '';
+
+    var decisions = Array.isArray(d && d.decisions) ? d.decisions : [];
+    var explicitHumanRejected = String(run.state || '').toLowerCase() === 'rejected' ||
+      String((d && d.autonomy && d.autonomy.reasonCode) || '').toUpperCase() === 'HUMAN_REJECTED';
+    if (!explicitHumanRejected) {
+      for (var di = 0; di < decisions.length; di += 1) {
+        if (decisions[di] && decisions[di].decision === 'reject') {
+          explicitHumanRejected = true;
+          break;
+        }
+      }
+    }
+
+    var autoCode = String((d && d.autonomy && d.autonomy.reasonCode) || '').toUpperCase();
+    var integrityCode = (autoCode === 'CHUNK_MISSING' || autoCode === 'DIGEST_MISMATCH' || autoCode === 'HANDOFF_MISMATCH')
+      ? autoCode
+      : '';
+    if (!integrityCode && Array.isArray(gate.problems)) {
+      for (var pi = 0; pi < gate.problems.length; pi += 1) {
+        var gp = String(gate.problems[pi] || '');
+        if (gp.indexOf('CHUNK_MISSING') >= 0 || gp.indexOf('缺片') >= 0) {
+          integrityCode = 'CHUNK_MISSING';
+          break;
+        }
+        if (gp.indexOf('HANDOFF_MISMATCH') >= 0 || gp.indexOf('错配') >= 0) {
+          integrityCode = 'HANDOFF_MISMATCH';
+          break;
+        }
+        if (gp.indexOf('DIGEST_MISMATCH') >= 0 || gp.indexOf('摘要与实际字节不一致') >= 0) {
+          integrityCode = 'DIGEST_MISMATCH';
+          break;
+        }
+      }
+    }
+
     return {
       title: run.title || '未命名任务',
       projectId: project.projectId || '',
@@ -3867,8 +3964,16 @@
       hasPatch: hasPatch,
       patchSha256: gate.patchSha256 || '',
       shortPatch: short(gate.patchSha256),
-      patchSummary: patchSummary,
+      patchSummary: (curRev && curRev.patchSummary) ? curRev.patchSummary : patchSummary,
       changeScope: changeScope,
+      diffFileCount: diffFileCount,
+      diffFiles: diffFiles,
+      baseline: baseline,
+      revisionLabel: revisionLabel,
+      reviewCoverage: reviewCoverage,
+      blockerBreakdown: blockerBreakdown,
+      explicitHumanRejected: explicitHumanRejected,
+      integrityCode: integrityCode,
       reviewSha256: gate.reviewSha256 || '',
       shortReview: short(gate.reviewSha256),
       reviewText: reviewText
@@ -7950,6 +8055,22 @@
     if (rv.reviewSha256) meta.appendChild(el('span', null, '回执 ' + short(rv.reviewSha256)));
     if (rv.tokens && rv.tokens.known) meta.appendChild(el('span', null, '用量 ' + tokensShort(rv.tokens)));
     if (rv.source) meta.appendChild(el('span', null, '来源 ' + rv.source));
+    var matchedRev = null;
+    if (d && Array.isArray(d.revisions) && rv.patchSha256) {
+      for (var mr = 0; mr < d.revisions.length; mr += 1) {
+        if (d.revisions[mr] && d.revisions[mr].patchSha256 === rv.patchSha256) {
+          matchedRev = d.revisions[mr];
+          break;
+        }
+      }
+    }
+    if (matchedRev) {
+      meta.appendChild(el('span', null, '修订 ' + matchedRev.revisionId));
+      if (matchedRev.reviewCoverage) meta.appendChild(el('span', null, '覆盖 ' + matchedRev.reviewCoverage));
+      if ((matchedRev.newBlockerCount || 0) > 0 || (matchedRev.legacyBlockerCount || 0) > 0) {
+        meta.appendChild(el('span', null, '阻断分布：新增 ' + num(matchedRev.newBlockerCount || 0) + ' / 遗留 ' + num(matchedRev.legacyBlockerCount || 0)));
+      }
+    }
     card.appendChild(meta);
 
     var bodyText = sanitizePublicText(rv.body || rv.summary || '');
@@ -8113,15 +8234,23 @@
       return;
     }
     var decided = currentDecision(d);
-    var ready = !!(d.gate && d.gate.ready && !decided);
+    var info = describeTargetIdentity(d);
+    var blockedByHumanReject = !!info.explicitHumanRejected && !decided;
+    var ready = !!(d.gate && d.gate.ready && !decided && !info.explicitHumanRejected && !info.integrityCode && d.readOnlyProject !== true);
     card.classList.toggle('needs-attention', ready);
     if (meta) {
       if (ready) {
-        meta.textContent = '等待你审批 · 点击展开确认';
+        meta.textContent = '等待你审批 · ' + info.revisionLabel + ' · ' + num(info.diffFileCount) + ' 个文件';
         meta.className = 'drawer-meta tone-approval';
       } else if (decided) {
         meta.textContent = decisionText(decided) + '（当前摘要）';
         meta.className = 'drawer-meta ' + (decided.decision === 'approve' ? 'tone-done' : 'tone-fail');
+      } else if (blockedByHumanReject) {
+        meta.textContent = '已人工拒绝并终结';
+        meta.className = 'drawer-meta tone-fail';
+      } else if (info.integrityCode) {
+        meta.textContent = '核验异常（' + info.integrityCode + '）待人工核对';
+        meta.className = 'drawer-meta tone-fail';
       } else if (d.run && d.run.state === 'discussion-complete') {
         meta.textContent = '纯讨论，无需审批';
         meta.className = 'drawer-meta';
@@ -8130,22 +8259,48 @@
         meta.className = 'drawer-meta';
       }
     }
-    var info = describeTargetIdentity(d);
-    var sig = JSON.stringify([d.gate, d.decisions, info]);
+    var revisions = Array.isArray(d.revisions) ? d.revisions : [];
+    var sig = JSON.stringify([d.gate, d.decisions, info, revisions, d.autonomy]);
     renderIfChanged('approval', sig, body, function (node) {
       var gate = d.gate;
-      var targetBox = dl([
+      var targetRows = [
         ['任务标题', info.title],
         ['所属项目', info.projectLabel],
         ['短工单号', info.shortRunId + (info.runId ? '（完整：' + info.runId + '）' : '')],
+        ['对应版本', info.revisionLabel + (info.baseline ? (' · 基线 ' + short(info.baseline)) : '')],
+        ['差异文件数', info.hasPatch ? (num(info.diffFileCount) + ' 个文件 · ' + info.changeScope) : '无代码改动'],
         ['补丁摘要', info.patchSummary],
-        ['改动范围', info.changeScope],
         ['补丁校验', info.patchSha256 || '无'],
-        ['复核版本', info.reviewText + (info.reviewSha256 ? ' · ' + info.shortReview : '')]
-      ]);
+        ['独立复核覆盖', info.reviewText + ' · ' + info.reviewCoverage + (info.reviewSha256 ? ' · ' + info.shortReview : '')]
+      ];
+      if (info.blockerBreakdown) {
+        targetRows.push(['本版阻断统计', info.blockerBreakdown]);
+      }
+      var targetBox = dl(targetRows);
       targetBox.className = 'kv approval-target';
       node.appendChild(targetBox);
-      node.appendChild(el('p', 'warn', '审批只记录外部意见，不合并、不推送、不发布，也不授予内部执行权。'));
+
+      if (info.diffFiles && info.diffFiles.length > 0) {
+        var filesFold = el('details', 'fold');
+        filesFold.appendChild(el('summary', null, '查看当前版本全部差异文件（' + num(info.diffFiles.length) + ' 个）'));
+        var filesUl = el('ul', 'problems');
+        for (var fi = 0; fi < info.diffFiles.length; fi += 1) {
+          filesUl.appendChild(el('li', null, info.diffFiles[fi]));
+        }
+        filesFold.appendChild(filesUl);
+        node.appendChild(filesFold);
+      }
+
+      node.appendChild(el('p', 'warn', '审批只记录外部意见，不合并、不推送、不发布，也不授予内部执行权；旧版本的复核或决定绝不解锁新补丁。'));
+
+      if (info.integrityCode) {
+        node.appendChild(el('p', 'warn',
+          '完整性与交接校验拦截（' + info.integrityCode + '）：检测到缺片、摘要不符或交接错配，已锁定审批按钮并停止自动推进，请逐项核对版本、差异文件与回执。'));
+      }
+      if (blockedByHumanReject) {
+        node.appendChild(el('p', 'warn',
+          '该工单已有明确人工拒绝决定并已终结，尊重拒绝决定，不可继续审批或自动重启。'));
+      }
 
       if (gate.problems && gate.problems.length) {
         node.appendChild(el('h3', null, '暂不可审批的原因'));
@@ -8158,7 +8313,7 @@
         node.appendChild(buildDecisionBanner(decided, info));
         node.appendChild(el('p', 'warn', '当前补丁与复核版本已记录决定，不可重复提交。'));
       }
-      if (gate.ready && !decided) {
+      if (ready) {
         var actions = el('div', 'actions');
         var approve = el('button', 'btn-primary', '同意');
         approve.type = 'button';
@@ -8173,7 +8328,51 @@
         node.appendChild(el('p', 'empty', '当前不可审批。'));
       }
 
-      node.appendChild(el('h3', null, '已记录的决定'));
+      if (revisions.length > 0) {
+        node.appendChild(el('h3', null, '原根单修订与复核谱系（只增不改，共 ' + num(revisions.length) + ' 版）'));
+        node.appendChild(table(
+          ['版本', '基线', '补丁摘要 / 文件数', '独立复核覆盖与结论', '阻断（新增/遗留/已解）', '人工决定', '时间'],
+          revisions.map(function (rv) {
+            var revTitle = (rv.revisionId || ('rev-' + rv.round)) + (rv.current ? '（当前）' : '（历史）');
+            var revDec = !rv.decision
+              ? '未决定'
+              : ((rv.decision === 'approve' ? '同意' : '驳回') + (rv.decisionValid ? '（当前有效）' : '（历史版本）'));
+            var blkText = '新增 ' + num(rv.newBlockerCount || 0) + ' / 遗留 ' + num(rv.legacyBlockerCount || 0) +
+              (rv.resolvedBlockerCount > 0 ? (' / 已解 ' + num(rv.resolvedBlockerCount)) : '');
+            var revInfo = (rv.reviewVerdict ? label(VERDICT_LABEL, rv.reviewVerdict) : '未复核') +
+              (rv.reviewCoverage ? (' · ' + rv.reviewCoverage) : '') +
+              (rv.reviewSha256 ? (' · ' + short(rv.reviewSha256)) : '');
+            return [
+              revTitle,
+              rv.baseline ? short(rv.baseline) : '-',
+              (rv.patchSummary || short(rv.patchSha256)) + ' · ' + short(rv.patchSha256),
+              revInfo,
+              blkText,
+              revDec,
+              timeOf(rv.createdAt)
+            ];
+          })
+        ));
+        for (var bi = 0; bi < revisions.length; bi += 1) {
+          var revItem = revisions[bi];
+          if (!revItem || !Array.isArray(revItem.blockers) || revItem.blockers.length === 0) continue;
+          var blkFold = el('details', 'fold');
+          blkFold.appendChild(el('summary', null,
+            (revItem.revisionId || ('rev-' + revItem.round)) + ' 阻断明细（共 ' + num(revItem.blockers.length) +
+            ' 条：新增 ' + num(revItem.newBlockerCount || 0) + ' / 遗留 ' + num(revItem.legacyBlockerCount || 0) + '）'));
+          var blkUl = el('ul', 'problems');
+          for (var bj = 0; bj < revItem.blockers.length; bj += 1) {
+            var bItem = revItem.blockers[bj];
+            var tag = bItem.origin === 'LEGACY' ? '[遗留 LEGACY]' : '[新增 NEW]';
+            var fp = bItem.filePath ? (' [' + bItem.filePath + ']') : '';
+            blkUl.appendChild(el('li', null, tag + fp + ' ' + bItem.text));
+          }
+          blkFold.appendChild(blkUl);
+          node.appendChild(blkFold);
+        }
+      }
+
+      node.appendChild(el('h3', null, '已记录的决定（历史只增不改）'));
       if (!d.decisions.length) {
         node.appendChild(el('p', 'empty', '暂无决定'));
         return;
@@ -8210,10 +8409,10 @@
   function openConfirm(decision) {
     var d = state.detail;
     if (!d || !detailFresh(d)) return; // 切换期间或旧状态一律不许发起确认
-    if (!d.gate || !d.gate.ready || currentDecision(d)) return;
+    var info = describeTargetIdentity(d);
+    if (!d.gate || !d.gate.ready || currentDecision(d) || info.explicitHumanRejected || info.integrityCode) return;
     var dlg = qs('confirm');
     if (dlg.open) return; // 已有确认弹窗时不叠加，避免误批
-    var info = describeTargetIdentity(d);
     // 冻结确认时的切换代次、视图键、项目、运行与两项完整摘要：提交只针对这一版。
     state.frozen = {
       gen: state.gen,
@@ -8234,10 +8433,11 @@
         ['任务标题', info.title],
         ['所属项目', info.projectLabel],
         ['短工单号', info.shortRunId + (info.runId ? '（完整：' + info.runId + '）' : '')],
+        ['对应版本', info.revisionLabel + (info.baseline ? (' · 基线 ' + short(info.baseline)) : '')],
+        ['差异文件数', num(info.diffFileCount) + ' 个文件 · ' + info.changeScope],
         ['补丁摘要', info.patchSummary],
-        ['改动范围', info.changeScope],
         ['补丁校验', d.gate.patchSha256],
-        ['复核版本', info.reviewText + ' · ' + d.gate.reviewSha256]
+        ['复核版本与覆盖', info.reviewText + ' · ' + info.reviewCoverage + ' · ' + d.gate.reviewSha256]
       ];
       for (var i = 0; i < rows.length; i += 1) {
         targetEl.appendChild(el('dt', null, rows[i][0]));

@@ -64,6 +64,7 @@ import {
   collectWorktreePatch,
   evaluateRunBudgetOffline,
   formatBudgetSnapshotLines,
+  loadAndVerifyRevisionHandoff,
   loadAutonomyRequest,
   loadAutonomyState,
   loadAutonomyStateDetail,
@@ -73,6 +74,7 @@ import {
   submitAutonomy,
   updateRunBudget,
   verifyWorktreeStatic,
+  type RevisionHandoff,
 } from './autonomy.mts';
 import { isStrictLowerUuid, verifyAgyNativeDesignReadDenial } from './agy-design-denial-evidence.mts';
 import { cmdQueue } from './queue.mts';
@@ -565,6 +567,28 @@ function patchAlreadyDecided(projectId: string, runId: string, manifest: Manifes
   return decided;
 }
 
+// 尊重明确的人工拒绝：一旦该根单存在人工 reject 决定，即视为已终结，禁止擅自重启或继续修订。
+function hasAnyExplicitRejectDecision(projectId: string, runId: string): boolean {
+  return listDecisions(projectId, runId).some((d) => d.decision === 'reject');
+}
+
+// 每轮只允许针对同一份补丁发起一次独立复核请求（除非人工显式 --confirm-retry）。
+function reviewAlreadyDispatchedForCurrentPatch(projectId: string, runId: string, manifest: Manifest): boolean {
+  const patch = latestArtifact(manifest, 'patch');
+  if (!patch?.sha256) return false;
+  const events = listEvents(projectId, runId);
+  const splitPrefix = `review-part|${patch.sha256}|`;
+  return events.some((ev) => {
+    if (ev.provenance !== 'live' || ev.stage !== 'review') return false;
+    if (ev.source === 'hub-autonomy' || ev.source === 'codex-dispatch' || ev.source === 'cli:reconcile') return false;
+    if (ev.source.startsWith(splitPrefix)) return true;
+    if ((ev.type === 'terminal' || ev.type === 'review' || (ev.type === 'meta' && ev.title === '阶段开始：review')) && ev.time >= patch.createdAt) {
+      return true;
+    }
+    return false;
+  });
+}
+
 // 已验证的分片 CHANGES_REQUESTED/BLOCK 绑定当前补丁：未登记不同新补丁前禁止原补丁重试。
 function splitReviewChangesRequestedOnCurrentPatch(
   projectId: string,
@@ -872,6 +896,10 @@ function hasImportedClientTerminal(projectId: string, runId: string, stage: stri
   });
 }
 
+type NativeReceiptResult =
+  | { ok: true }
+  | { ok: false; reasonCode: 'DIGEST_MISMATCH' | 'HANDOFF_MISMATCH' | 'RECEIPT_INVALID'; reason: string };
+
 // 本机复核闭环：真实 result 自动得到同一受审绑定与外部审批入口。
 function registerNativeReceipt(
   projectId: string,
@@ -880,31 +908,59 @@ function registerNativeReceipt(
   o: Outcome,
   client: 'agy' | 'claude',
   requestedModel?: string,
-): boolean {
+): NativeReceiptResult {
   const patch = latestPatchText(projectId, runId, manifest);
-  if (!patch) return false;
-  if (!o.strict) return false; // 关键字段缺失一律不登记，绝不默认补齐
-  if (!UUID_RE.test(o.sessionId) || !o.model) return false;
-  if (o.terminal !== 'result') return false;
-  if (o.turns !== 1 || o.tools !== 0 || o.denied !== 0 || o.exitCode !== 0) return false;
-  if (client === 'agy' && !o.tokens.known) return false; // 旧 agy 仍要求用量自洽可核
-  if (client === 'claude' && (!requestedModel || requestedModel !== o.model)) return false;
+  if (!patch) return { ok: false, reasonCode: 'HANDOFF_MISMATCH', reason: '缺少可核对的当前补丁产物' };
+  if (!o.strict) {
+    return {
+      ok: false,
+      reasonCode: o.mismatchCode === 'HANDOFF_MISMATCH' ? 'HANDOFF_MISMATCH' : 'RECEIPT_INVALID',
+      reason: o.reason || '复核回执未通过严格协议校验',
+    };
+  }
+  if (!UUID_RE.test(o.sessionId) || !o.model) {
+    return { ok: false, reasonCode: 'HANDOFF_MISMATCH', reason: '复核回执缺少合法 UUID 会话或真实模型' };
+  }
+  if (o.terminal !== 'result') {
+    return { ok: false, reasonCode: 'RECEIPT_INVALID', reason: '复核回执终态类型非 result' };
+  }
+  if (o.turns !== 1 || o.tools !== 0 || o.denied !== 0 || o.exitCode !== 0) {
+    return { ok: false, reasonCode: 'RECEIPT_INVALID', reason: '复核回执未满足单轮/零工具/零拒绝/退出码 0' };
+  }
+  if (client === 'agy' && !o.tokens.known) {
+    return { ok: false, reasonCode: 'RECEIPT_INVALID', reason: 'Antigravity 复核回执缺少可核对用量' };
+  }
+  if (client === 'claude' && (!requestedModel || requestedModel !== o.model)) {
+    return { ok: false, reasonCode: 'HANDOFF_MISMATCH', reason: '复核真实模型与显式请求模型不一致' };
+  }
   const reviewAttempt = manifest.stages.review?.attemptId ?? '';
-  if (!UUID_RE.test(reviewAttempt)) return false;
+  if (!UUID_RE.test(reviewAttempt)) {
+    return { ok: false, reasonCode: 'HANDOFF_MISMATCH', reason: '复核阶段 attemptId 缺失或非法' };
+  }
   // 两种原生复核都不得复用本任务设计/开发会话（包括历史 attempt）。
-  if (['design', 'develop'].some((name) => manifest.stages[name]?.sessionId === o.sessionId)) return false;
+  if (['design', 'develop'].some((name) => manifest.stages[name]?.sessionId === o.sessionId)) {
+    return { ok: false, reasonCode: 'HANDOFF_MISMATCH', reason: '复核会话复用了本任务设计或开发会话' };
+  }
   if (
     listEvents(projectId, runId).some(
       (ev) => (ev.stage === 'design' || ev.stage === 'develop') && ev.sessionId !== '' && ev.sessionId === o.sessionId,
     )
   ) {
-    return false;
+    return { ok: false, reasonCode: 'HANDOFF_MISMATCH', reason: '复核会话复用了历史设计或开发会话' };
   }
   const lines = o.finalText.split('\n');
   const verdict = (lines[0] ?? '').trim();
   const claimed = (lines[1] ?? '').trim();
-  if (verdict !== 'PASS' && verdict !== 'CHANGES_REQUESTED') return false;
-  if (claimed !== patch.sha) return false; // 必须核对要求的 sha
+  if (verdict !== 'PASS' && verdict !== 'CHANGES_REQUESTED') {
+    return { ok: false, reasonCode: 'RECEIPT_INVALID', reason: '复核首行结论非 PASS 或 CHANGES_REQUESTED' };
+  }
+  if (claimed !== patch.sha) {
+    return {
+      ok: false,
+      reasonCode: 'DIGEST_MISMATCH',
+      reason: `复核回执声明补丁摘要（${claimed.slice(0, 12) || '空'}）与实际补丁摘要（${patch.sha.slice(0, 12)}）不符`,
+    };
+  }
   saveReceipt(projectId, runId, manifest, {
     source: 'native-review',
     provenance: 'live',
@@ -919,7 +975,7 @@ function registerNativeReceipt(
     tokens: o.tokens,
     usage: o.usage,
   });
-  return true;
+  return { ok: true };
 }
 async function cmdRunStart(args: Args): Promise<void> {
   const projectId = need(args, 'project');
@@ -939,6 +995,13 @@ async function cmdRunStart(args: Args): Promise<void> {
   const designPlainRetry = args.flags.has('design-plain-retry');
   if (designPlainRetry && (!autonomous || stage !== 'design' || !args.flags.has('confirm-retry'))) {
     fail('--design-plain-retry 仅自主设计阶段受控续跑使用');
+  }
+  const revisionRoundRaw = opt(args, 'revision-round');
+  const revisionRound = revisionRoundRaw ? Number.parseInt(revisionRoundRaw, 10) : 0;
+  if (revisionRoundRaw !== undefined) {
+    if (!autonomous || stage !== 'develop' || !Number.isSafeInteger(revisionRound) || revisionRound < 2) {
+      fail('--revision-round 仅自主开发受控修订轮次（>= 2）使用');
+    }
   }
   if (!STAGE_NAMES.includes(stage)) fail(`--stage 必须是 ${STAGE_NAMES.join(' / ')}`);
   if (!CLIENT_NAMES.includes(clientRaw)) fail(`--client 必须是 ${CLIENT_NAMES.join(' / ')}`);
@@ -965,8 +1028,11 @@ async function cmdRunStart(args: Args): Promise<void> {
     if (!manifest) fail(`run ${runId} 不存在`);
     const st = manifest.stages[stage];
     if (!st) fail('阶段不存在');
-    if (st.status === 'done') fail(`阶段 ${stage} 已完成，不重发已完成的模型请求`);
-    if (manifest.state === 'approved' || manifest.state === 'rejected') fail('该 run 已有用户决定，请新建 run');
+    const isFreshRevisionDevelop = autonomous && stage === 'develop' && revisionRound >= 2 && st.status === 'done';
+    if (st.status === 'done' && !isFreshRevisionDevelop) fail(`阶段 ${stage} 已完成，不重发已完成的模型请求`);
+    if (manifest.state === 'approved' || manifest.state === 'rejected' || hasAnyExplicitRejectDecision(projectId, runId)) {
+      fail('该 run 已有明确人工决定并已终结，禁止擅自重启，请新建 run');
+    }
     if (manifest.activeAttemptId) {
       if (pidAlive(manifest.pid)) fail('该 run 仍有存活进程，拒绝重复发起');
       fail('已有发起记录但终态未核实；请先 run resume，再显式加 --confirm-retry 重试');
@@ -974,7 +1040,7 @@ async function cmdRunStart(args: Args): Promise<void> {
     if (suppliedAttemptId && st.attemptId === suppliedAttemptId) {
       fail(`阶段 ${stage} 已使用过该 attempt-id，拒绝重复发起`);
     }
-    if (st.attemptId && !args.flags.has('confirm-retry')) {
+    if (st.attemptId && !args.flags.has('confirm-retry') && !isFreshRevisionDevelop) {
       fail(`阶段 ${stage} 已有未核实的发起记录；确认重试请显式加 --confirm-retry`);
     }
     const patchDecided = patchAlreadyDecided(projectId, runId, manifest);
@@ -987,8 +1053,11 @@ async function cmdRunStart(args: Args): Promise<void> {
     if (stage === 'review' && splitReviewChangesRequestedOnCurrentPatch(projectId, runId, manifest)) {
       fail('当前补丁已由分片独立复核返回 CHANGES_REQUESTED 或含 BLOCK，不能在原补丁上重试；请修改并登记不同的新补丁后再复核');
     }
+    if (stage === 'review' && !args.flags.has('confirm-retry') && reviewAlreadyDispatchedForCurrentPatch(projectId, runId, manifest)) {
+      fail('当前补丁本轮已发起过一次独立复核请求，每轮仅允许发起一次复核；如需人工确认续验请显式加 --confirm-retry');
+    }
     // 同一阶段已有外部导入的终态：必须显式确认才允许重发；失败可明确重试，新补丁可审。
-    if (!args.flags.has('confirm-retry') && hasImportedClientTerminal(projectId, runId, stage, manifest)) {
+    if (!args.flags.has('confirm-retry') && !isFreshRevisionDevelop && hasImportedClientTerminal(projectId, runId, stage, manifest)) {
       fail(`阶段 ${stage} 已有外部导入的终态记录；确认重发请显式加 --confirm-retry`);
     }
     // SH-05：发起新模型调用前按 SH-01 口径核验单单软预算与复核预留；余额不足仅暂停本次调用，不修改原任务状态。
@@ -1001,8 +1070,49 @@ async function cmdRunStart(args: Args): Promise<void> {
     }
     const requestedModel = opt(args, 'model');
     if (autonomous && !requestedModel) fail('自主调度必须显式使用本机配置模型');
+    const worktree = autonomous && stage === 'develop' ? loadWorktree(projectId, runId) : undefined;
+    if (autonomous && stage === 'develop' && !worktree) fail('自主开发缺少已核实的隔离 worktree');
+    if (worktree) {
+      try {
+        verifyWorktreeStatic(worktree, project);
+      } catch (e) {
+        fail(e instanceof Error ? e.message : '自主调度工作目录不是可信隔离副本');
+      }
+    }
+    let revisionHandoff: RevisionHandoff | undefined;
+    if (autonomous && stage === 'develop' && revisionRound >= 2) {
+      const latestPatch = latestPatchText(projectId, runId, manifest);
+      const verifyResult =
+        worktree && latestPatch
+          ? loadAndVerifyRevisionHandoff(projectId, runId, revisionRound, worktree.baseRevision, latestPatch.sha)
+          : { ok: false as const, reason: '缺少可核对的隔离副本基线或上一版补丁，无法启动受控修订' };
+      if (!verifyResult.ok) {
+        appendEvent(
+          newEvent({
+            projectId,
+            runId,
+            attemptId: suppliedAttemptId ?? '',
+            agent: client,
+            stage: 'develop',
+            type: 'meta',
+            title: `修订交接错配（第 ${revisionRound} 轮）`,
+            body: verifyResult.reason,
+            model: requestedModel ?? '',
+            sessionId: '',
+            tokens: unknownTokens('交接校验未通过，未调用模型'),
+            provenance: 'live',
+            source: `cli:${client}`,
+            dedupKey: `handoff-mismatch|${revisionRound}|${suppliedAttemptId || Date.now()}`,
+            nativeId: '',
+            reasonCode: 'HANDOFF_MISMATCH',
+          }),
+        );
+        fail(`HANDOFF_MISMATCH: ${verifyResult.reason}`, 1);
+      }
+      revisionHandoff = verifyResult.handoff;
+    }
     let prompt = autonomous
-      ? autonomyPrompt(manifest, stage, requestedModel, { designPlainRetry })
+      ? autonomyPrompt(manifest, stage, requestedModel, { designPlainRetry, revisionHandoff })
       : (await readInput(promptSpec, MAX_PROMPT_BYTES, '任务简报')).trim();
     if (!prompt) fail('任务简报为空');
     if (utf8Bytes(prompt) > MAX_PROMPT_BYTES) fail('自主调度交接提示超过上限，未启动模型');
@@ -1048,15 +1158,6 @@ async function cmdRunStart(args: Args): Promise<void> {
       }
     }
     const nativeReview = stage === 'review' && (client === 'agy' || claudeNativeReview);
-    const worktree = autonomous && stage === 'develop' ? loadWorktree(projectId, runId) : undefined;
-    if (autonomous && stage === 'develop' && !worktree) fail('自主开发缺少已核实的隔离 worktree');
-    if (worktree) {
-      try {
-        verifyWorktreeStatic(worktree, project);
-      } catch (e) {
-        fail(e instanceof Error ? e.message : '自主调度工作目录不是可信隔离副本');
-      }
-    }
     const executionCwd = autonomous && stage === 'develop' && worktree ? worktree.cwd : project.root;
 
     const attemptId = suppliedAttemptId || crypto.randomUUID();
@@ -1152,9 +1253,10 @@ async function cmdRunStart(args: Args): Promise<void> {
     const outcome = await runClient(launch, emit);
 
     const nativeReviewSucceeded = nativeReview && outcome.status === 'succeeded';
-    const receiptOk = nativeReviewSucceeded
+    const receiptResult: NativeReceiptResult = nativeReviewSucceeded
       ? registerNativeReceipt(projectId, runId, manifest, outcome, client as 'agy' | 'claude', requestedModel)
-      : false;
+      : { ok: false, reasonCode: 'RECEIPT_INVALID', reason: '' };
+    const receiptOk = nativeReviewSucceeded && receiptResult.ok;
     const receiptRejected = nativeReviewSucceeded && !receiptOk;
     let stageSucceeded = outcome.status === 'succeeded' && !receiptRejected;
     const designRetryReusedSession =
@@ -1175,7 +1277,11 @@ async function cmdRunStart(args: Args): Promise<void> {
           runId,
           kind,
           stage,
-          stage === 'design' ? '自主设计交接（真实完整输出）' : '自主开发交接（真实完整输出）',
+          stage === 'design'
+            ? '自主设计交接（真实完整输出）'
+            : revisionRound >= 2
+              ? `自主修订第 ${revisionRound} 轮开发交接（真实完整输出）`
+              : '自主开发交接（真实完整输出）',
           outcome.finalText,
         );
         registerArtifact(manifest, artifact);
@@ -1193,21 +1299,27 @@ async function cmdRunStart(args: Args): Promise<void> {
       !designReadDenied &&
       !outcome.notSentConfirmed &&
       outcome.failureCategory === 'DISPATCHED_NO_TERMINAL';
+    const receiptFailCode = receiptRejected && !receiptResult.ok ? receiptResult.reasonCode : undefined;
+    const receiptFailReason = receiptRejected && !receiptResult.ok ? receiptResult.reason : '';
     const terminalReasonCode = outcome.quota5h
       ? 'QUOTA_5H'
       : designReadDenied
         ? 'DESIGN_READ_DENIED'
-        : outcome.notSentConfirmed
-          ? 'NOT_SENT_CONFIRMED'
-          : dispatchedNoTerminal
-            ? 'DISPATCHED_NO_TERMINAL'
-            : !stageSucceeded && outcome.quotaExhausted
-              ? 'QUOTA_EXHAUSTED'
-              : !stageSucceeded && outcome.authError
-                ? 'AUTH_ERROR'
-                : !stageSucceeded && outcome.rejected
-                  ? 'REJECTED'
-                  : undefined;
+        : receiptFailCode === 'DIGEST_MISMATCH' || receiptFailCode === 'HANDOFF_MISMATCH'
+          ? receiptFailCode
+          : !stageSucceeded && outcome.mismatchCode === 'HANDOFF_MISMATCH'
+            ? 'HANDOFF_MISMATCH'
+            : outcome.notSentConfirmed
+              ? 'NOT_SENT_CONFIRMED'
+              : dispatchedNoTerminal
+                ? 'DISPATCHED_NO_TERMINAL'
+                : !stageSucceeded && outcome.quotaExhausted
+                  ? 'QUOTA_EXHAUSTED'
+                  : !stageSucceeded && outcome.authError
+                    ? 'AUTH_ERROR'
+                    : !stageSucceeded && outcome.rejected
+                      ? 'REJECTED'
+                      : undefined;
     const terminalBody = designReadDenied
       ? outcome.finalText.trim()
         ? `${outcome.reason}\n\n${outcome.finalText}`
@@ -1258,7 +1370,7 @@ async function cmdRunStart(args: Args): Promise<void> {
       : autonomyArtifactRejected
         ? '自主阶段真实输出为空或疑似含凭据，未登记交接产物'
         : receiptRejected
-          ? '复核回执未通过校验，可重试'
+          ? receiptFailReason || '复核回执未通过校验，请核对后再处理'
           : outcome.notSentConfirmed
             ? '本机客户端未能启动（已确认请求未发送）'
             : outcome.reason;
@@ -1422,7 +1534,9 @@ async function cmdAutonomy(args: Args): Promise<void> {
     const existing = suppliedRun ? loadManifest(projectId, suppliedRun) : undefined;
     if (existing) {
       if (args.opts.has('brief-file')) fail('接手已有工单时使用原简报，不接受 --brief-file 覆盖');
-      if (existing.state === 'approved' || existing.state === 'rejected') fail('该 run 已有用户决定，请新建 run');
+      if (existing.state === 'approved' || existing.state === 'rejected' || hasAnyExplicitRejectDecision(projectId, suppliedRun!)) {
+        fail('该 run 已有明确用户决定并已终结，禁止擅自重启，请新建 run');
+      }
       const existingDecided = patchAlreadyDecided(projectId, suppliedRun!, existing);
       if (existingDecided) {
         fail(`当前补丁已有用户${existingDecided === 'approve' ? '同意' : '拒绝'}决定，请新建 run`);
@@ -1451,8 +1565,8 @@ async function cmdAutonomy(args: Args): Promise<void> {
   if (sub === 'retry') {
     if (isReadOnlyProjectRecord(project)) fail('当前为只读历史项目，不可重试或重派');
     if (!args.flags.has('confirm-retry')) fail('恢复重试必须显式加 --confirm-retry');
-    if (checkedManifest.state === 'approved' || checkedManifest.state === 'rejected') {
-      fail('该 run 已有用户决定，请新建 run');
+    if (checkedManifest.state === 'approved' || checkedManifest.state === 'rejected' || hasAnyExplicitRejectDecision(projectId, runId)) {
+      fail('该 run 已有明确用户决定并已终结，禁止擅自重启，请新建 run');
     }
     const retryDecided = patchAlreadyDecided(projectId, runId, checkedManifest);
     if (retryDecided) {
@@ -1507,8 +1621,8 @@ async function cmdAutonomy(args: Args): Promise<void> {
   try {
     const manifest = loadManifest(projectId, runId);
     if (!manifest) fail('run 不存在');
-    if (manifest.state === 'approved' || manifest.state === 'rejected') {
-      fail('该 run 已有用户最终决定，拒绝隔离操作，请新建 run');
+    if (manifest.state === 'approved' || manifest.state === 'rejected' || hasAnyExplicitRejectDecision(projectId, runId)) {
+      fail('该 run 已有明确用户最终决定并已终结，拒绝隔离操作，请新建 run');
     }
     const decided = patchAlreadyDecided(projectId, runId, manifest);
     if (decided) {
@@ -1521,8 +1635,62 @@ async function cmdAutonomy(args: Args): Promise<void> {
       return;
     }
     if (manifest.stages.develop?.status !== 'done') fail('开发尚未真实完成，不能登记补丁');
-    const patch = await collectWorktreePatch(project, manifest, gitBin);
     const previous = latestArtifact(manifest, 'patch');
+    const historicalPatchShas = new Set(manifest.artifacts.filter((a) => a.kind === 'patch').map((a) => a.sha256));
+    let patch: string;
+    try {
+      patch = await collectWorktreePatch(project, manifest, gitBin);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : '完整补丁采集失败';
+      if (previous && msg.includes('没有可登记的完整改动')) {
+        appendEvent(
+          newEvent({
+            projectId,
+            runId,
+            attemptId: manifest.stages.develop?.attemptId ?? '',
+            agent: 'Hub',
+            stage: 'develop',
+            type: 'meta',
+            title: '补丁采集停止：无新差异',
+            body: '自动修订后隔离副本相对基线无有效差异，已停止自动修订。',
+            model: '',
+            sessionId: '',
+            tokens: unknownTokens('补丁采集无模型计量'),
+            provenance: 'live',
+            source: 'cli:collect',
+            dedupKey: `no-new-diff|empty|${manifest.stages.develop?.attemptId || Date.now()}`,
+            nativeId: '',
+            reasonCode: 'NO_NEW_DIFF',
+          }),
+        );
+        fail('NO_NEW_DIFF: 隔离副本相对基线无有效差异', 1);
+      }
+      throw e;
+    }
+    const newSha = digest(patch);
+    if (historicalPatchShas.has(newSha)) {
+      appendEvent(
+        newEvent({
+          projectId,
+          runId,
+          attemptId: manifest.stages.develop?.attemptId ?? '',
+          agent: 'Hub',
+          stage: 'develop',
+          type: 'meta',
+          title: '补丁采集停止：无新差异',
+          body: `修订后完整补丁摘要（${newSha.slice(0, 12)}）与本根单已有历史版本完全相同，未产生新差异，已停止自动修订。`,
+          model: '',
+          sessionId: '',
+          tokens: unknownTokens('补丁采集无模型计量'),
+          provenance: 'live',
+          source: 'cli:collect',
+          dedupKey: `no-new-diff|dup|${newSha}|${manifest.stages.develop?.attemptId || Date.now()}`,
+          nativeId: '',
+          reasonCode: 'NO_NEW_DIFF',
+        }),
+      );
+      fail(`NO_NEW_DIFF: 修订后补丁摘要 ${newSha.slice(0, 12)} 与历史版本相同，未产生新差异`, 1);
+    }
     const artifact = putArtifact(projectId, runId, 'patch', 'develop', '自主开发完整补丁（含新增文件）', patch);
     registerArtifact(manifest, artifact);
     if (!previous || previous.sha256 !== artifact.sha256) {
@@ -2087,7 +2255,7 @@ function cmdAutonomyReconcile(args: Args, project: ProjectRecord, runId: string)
   try {
     const manifest = loadManifest(projectId, runId);
     if (!manifest) fail(`run ${runId} 不存在`);
-    if (manifest.state === 'approved' || manifest.state === 'rejected' || patchAlreadyDecided(projectId, runId, manifest)) {
+    if (manifest.state === 'approved' || manifest.state === 'rejected' || hasAnyExplicitRejectDecision(projectId, runId) || patchAlreadyDecided(projectId, runId, manifest)) {
       fail('工单已有用户最终决定，拒绝补读改写');
     }
     const autonomyState = loadAutonomyStateDetail(projectId, runId);
@@ -3748,6 +3916,32 @@ function appendLiveSplitPart(
   appendEvent(ev);
 }
 
+function diagnoseSplitResultFailure(
+  o: Outcome,
+  client: 'agy' | 'claude',
+  requestedModel: string | undefined,
+  patchSha: string,
+  part: ReviewPart,
+  isFinal: boolean,
+): 'DIGEST_MISMATCH' | 'HANDOFF_MISMATCH' | 'CHUNK_MISSING' | '' {
+  if (o.quota5h) return '';
+  if (o.mismatchCode === 'HANDOFF_MISMATCH') return 'HANDOFF_MISMATCH';
+  if (client === 'claude' && requestedModel && o.model && requestedModel !== o.model) return 'HANDOFF_MISMATCH';
+  if (o.status === 'succeeded' && o.strict && o.terminal === 'result') {
+    const lines = o.finalText.split('\n');
+    const verdict = (lines[0] ?? '').trim();
+    const claimedPatch = (lines[1] ?? '').trim();
+    const claimedPart = (lines[2] ?? '').trim();
+    const claimedFull = (lines[3] ?? '').trim();
+    if (verdict === 'PASS' || verdict === 'CHANGES_REQUESTED') {
+      if (claimedPatch !== patchSha || claimedPart !== `COVERED ${part.sha}` || (isFinal && claimedFull !== `FULL_PATCH ${patchSha}`)) {
+        return 'DIGEST_MISMATCH';
+      }
+    }
+  }
+  return isFinal ? '' : 'CHUNK_MISSING';
+}
+
 async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
   const st = c.manifest.stages.review;
   if (!st) fail('复核阶段不存在');
@@ -3760,13 +3954,26 @@ async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
   let failure = '';
   let splitChangesRequested = false;
   let budgetPaused = false;
+  let integrityCode: 'CHUNK_MISSING' | 'DIGEST_MISMATCH' | 'HANDOFF_MISMATCH' | '' = '';
 
   for (const part of c.plan.parts) {
     const isFinal = part.index === part.count;
+    if (isFinal) {
+      const expectedPrior = c.plan.parts.length - 1;
+      const priorComplete =
+        passed.length === expectedPrior &&
+        passed.every((p, idx) => p.part.index === idx + 1 && p.part.sha === c.plan.parts[idx]?.sha);
+      if (!priorComplete) {
+        integrityCode = 'CHUNK_MISSING';
+        failure = `分片复核前片覆盖不完整（预期 ${expectedPrior} 片，实际 ${passed.length} 片），已立即停止请人工核对`;
+        break;
+      }
+    }
     if (!isFinal) {
       const reused = reusableSplitPass(previousEvents, c.client, c.model, c.plan.patchSha, part, blockedSessions);
       if (reused) {
         if (passed.some((p) => p.sessionId === reused.sessionId)) {
+          integrityCode = 'HANDOFF_MISMATCH';
           failure = `第 ${part.index}/${part.count} 片与前片复用了同一原生会话 ${reused.sessionId}，各组必须独立，已立即停止`;
           break;
         }
@@ -3789,11 +3996,13 @@ async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
     }
     const history = isFinal ? buildSplitHistory(passed) : '';
     if (utf8Bytes(history) > REVIEW_HISTORY_RESERVE) {
+      integrityCode = 'CHUNK_MISSING';
       failure = '前片摘要超过预检预留，已停止且未发送最后一片；请缩短审查要点后续验';
       break;
     }
     const prompt = buildSplitReviewPrompt(c.plan.basePrompt, c.plan.patchSha, part, isFinal, history);
     if (reviewRequestBytes(prompt, c.client) > REVIEW_SINGLE_MAX_BYTES) {
+      integrityCode = 'CHUNK_MISSING';
       failure = `第 ${part.index}/${part.count} 片实际请求超出预检上限，已停止，后续片未发送`;
       break;
     }
@@ -3820,17 +4029,25 @@ async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
       finalOutcome = outcome;
       finalResult = result;
       if (!result) {
+        integrityCode = diagnoseSplitResultFailure(outcome, c.client, c.requestedModel, c.plan.patchSha, part, true);
         failure = outcome.quota5h
           ? `最后一片触发 ${quotaLabel} 5h 限额，未登记审批回执，已立即停止`
-          : '最后一片未产生有效 FULL_PATCH 全量回执，未登记审批回执；核实后可显式 --confirm-retry 续验';
+          : integrityCode === 'DIGEST_MISMATCH'
+            ? '最后一片声明的补丁摘要/COVERED/FULL_PATCH 与实际摘要不符，已停止请人工核对'
+            : integrityCode === 'HANDOFF_MISMATCH'
+              ? '最后一片复核模型或会话绑定错配，已停止请人工核对'
+              : '最后一片未产生有效 FULL_PATCH 全量回执，未登记审批回执；核实后可显式 --confirm-retry 续验';
       } else if (!UUID_RE.test(st.attemptId)) {
         finalResult = undefined;
+        integrityCode = 'HANDOFF_MISMATCH';
         failure = '本轮复核 attemptId 非法，未登记审批回执';
       } else if (blockedSessions.has(outcome.sessionId)) {
         finalResult = undefined;
+        integrityCode = 'HANDOFF_MISMATCH';
         failure = `最后一片复用了本任务设计/开发会话 ${outcome.sessionId}，复核会话必须独立，未登记审批回执`;
       } else if (passed.some((p) => p.sessionId === outcome.sessionId)) {
         finalResult = undefined;
+        integrityCode = 'HANDOFF_MISMATCH';
         failure = `最后一片与前片复用了同一原生会话 ${outcome.sessionId}，各组必须独立，未登记审批回执`;
       }
       break;
@@ -3840,15 +4057,30 @@ async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
     const cleanPass = result !== undefined && result.verdict === 'PASS' && reviewBlockingCount(result.bodyText) === 0;
     const partChangesRequested =
       independent && result !== undefined && (result.verdict !== 'PASS' || reviewBlockingCount(result.bodyText) > 0);
-    const partReasonCode = partChangesRequested ? 'CHANGES_REQUESTED' : outcome.quota5h ? 'QUOTA_5H' : '';
+    const partDiagCode = !result
+      ? diagnoseSplitResultFailure(outcome, c.client, c.requestedModel, c.plan.patchSha, part, false)
+      : !independent
+        ? 'HANDOFF_MISMATCH'
+        : '';
+    const partReasonCode = partChangesRequested
+      ? 'CHANGES_REQUESTED'
+      : outcome.quota5h
+        ? 'QUOTA_5H'
+        : partDiagCode;
     appendLiveSplitPart(c, part, outcome, independent && cleanPass, partReasonCode);
     if (!result) {
+      integrityCode = partDiagCode;
       failure = outcome.quota5h
         ? `第 ${part.index}/${part.count} 片触发 ${quotaLabel} 5h 限额，已立即停止，后续片未发送`
-        : `第 ${part.index}/${part.count} 片未成功或 COVERED 回显/严格协议校验失败，已立即停止，后续片未发送；不会自动重试`;
+        : partDiagCode === 'DIGEST_MISMATCH'
+          ? `第 ${part.index}/${part.count} 片声明的补丁或 COVERED 摘要不符，已立即停止请人工核对`
+          : partDiagCode === 'HANDOFF_MISMATCH'
+            ? `第 ${part.index}/${part.count} 片模型或会话绑定错配，已立即停止请人工核对`
+            : `第 ${part.index}/${part.count} 片未成功或分片覆盖中断（缺片），已立即停止，后续片未发送；请人工核对`;
       break;
     }
     if (!independent) {
+      integrityCode = 'HANDOFF_MISMATCH';
       failure = blockedSessions.has(outcome.sessionId)
         ? `第 ${part.index}/${part.count} 片复用了本任务设计/开发会话 ${outcome.sessionId}，复核会话必须独立，已立即停止`
         : `第 ${part.index}/${part.count} 片与前片复用了同一原生会话 ${outcome.sessionId}，各组必须独立，已立即停止`;
@@ -3878,7 +4110,13 @@ async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
   st.exitCode = lastOutcome?.exitCode ?? null;
   st.terminal = lastOutcome?.terminal ?? '';
   st.reason = completed ? (lastOutcome?.reason ?? '') : failure || lastOutcome?.reason || '分片复核未完成';
-  st.reasonCode = changesRequested ? 'CHANGES_REQUESTED' : budgetPaused ? 'BUDGET_PAUSED' : quota5h ? 'QUOTA_5H' : '';
+  st.reasonCode = changesRequested
+    ? 'CHANGES_REQUESTED'
+    : budgetPaused
+      ? 'BUDGET_PAUSED'
+      : quota5h
+        ? 'QUOTA_5H'
+        : integrityCode;
   if (changesRequested) st.patchSha256 = c.plan.patchSha;
   else delete st.patchSha256;
   st.tokens = lastOutcome?.tokens ?? unknownTokens('本次没有新的客户端终态');
@@ -3904,7 +4142,13 @@ async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
         source: `cli:${c.client}`,
         dedupKey: `live|${c.attemptId}|terminal`,
         nativeId: finalOutcome.terminal,
-        reasonCode: finalChangesRequested ? 'CHANGES_REQUESTED' : !completed && finalOutcome.quota5h ? 'QUOTA_5H' : undefined,
+        reasonCode: finalChangesRequested
+          ? 'CHANGES_REQUESTED'
+          : !completed && finalOutcome.quota5h
+            ? 'QUOTA_5H'
+            : !completed && integrityCode
+              ? integrityCode
+              : undefined,
       }),
     );
     if (finalResult) {

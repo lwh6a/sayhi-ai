@@ -73,6 +73,12 @@ public class ExternalHubService {
           "(?i)\\b((?:api|access|refresh|auth|client|session|private|secret)[_-]?(?:key|token|secret)|password|passwd|x-api-key|set-cookie|cookie)(\\s*[:=]\\s*)([\"']?)([^\\s,'\";\\r\\n]{8,})\\3");
   private static final Pattern REVIEW_PART_TITLE =
       Pattern.compile("^分片独立复核\\s*\\d+\\s*/\\s*\\d+.*|.*分片独立复核[\\s\\S]*非审批回执.*");
+  private static final Pattern BLOCKER_LINE =
+      Pattern.compile("(?i)^(?:[-*•]\\s*|\\d+[.)、]\\s*)?BLOCK\\s*[:：]\\s*(.+)$");
+  private static final Pattern BLOCKER_LINE_NUM_NOISE =
+      Pattern.compile("(?i)(?:[:#]L?\\d+(?:\\s*[-~]\\s*L?\\d+)?|\\bline\\s+\\d+|第\\s*\\d+(?:\\s*[-~到至]\\s*\\d+)?\\s*行)");
+  private static final Pattern CODE_PATH_TOKEN =
+      Pattern.compile("([A-Za-z0-9_./-]+\\.(?:java|mts|ts|tsx|js|jsx|json|html|css|md|yml|yaml|xml|properties|sh))");
   private static final List<String> STAGES = List.of("design", "develop", "review");
   private static final Set<String> EVENT_TYPES =
       Set.of("meta", "message", "tool", "step", "terminal", "file", "handoff", "review");
@@ -312,7 +318,8 @@ public class ExternalHubService {
         base.readOnlyProject(),
         base.overview(),
         base.reviewVersions(),
-        base.eventWindow());
+        base.eventWindow(),
+        base.revisions());
   }
 
   boolean isAllowedProject(String pid) {
@@ -920,6 +927,7 @@ public class ExternalHubService {
     boolean canApprove =
         gatePassReady
             && decidedState.isEmpty()
+            && !hasExplicitHumanRejection(m, decisionViews)
             && !explicitReadOnly
             && !activeAttempt
             && !stageRunning
@@ -1720,6 +1728,8 @@ public class ExternalHubService {
     List<String> sampleFiles = List.of();
     String patchSha = "";
     String patchLabel = "";
+    Path verifiedPatchPath = null;
+    String patchTextForCoverage = null;
     int files = 0;
     int adds = 0;
     int dels = 0;
@@ -1736,14 +1746,17 @@ public class ExternalHubService {
       patchLabel = patch.label() == null ? "" : patch.label();
       try {
         Path patchPath = safeChild(safeChild(runDir, "artifacts"), patch.file());
+        verifiedPatchPath = patchPath;
         if (includeDiffLines) {
           byte[] bytes = readBytes(patchPath);
           patchSha = sha256(bytes);
           if (!patch.sha256().equalsIgnoreCase(patchSha)) {
             problems.add("清单登记的补丁摘要与实际字节不一致");
           }
+          String patchText = new String(bytes, StandardCharsets.UTF_8);
+          patchTextForCoverage = patchText;
           ExternalDiffParser.Parsed parsed =
-              ExternalDiffParser.parseAll(new String(bytes, StandardCharsets.UTF_8), maxDiffLines);
+              ExternalDiffParser.parseAll(patchText, maxDiffLines);
           diff = parsed.lines();
           files = parsed.files();
           adds = parsed.adds();
@@ -1787,9 +1800,10 @@ public class ExternalHubService {
           if (stat == null) {
             byte[] bytes = readBytes(patchPath);
             String computedSha = sha256(bytes);
+            String patchText = new String(bytes, StandardCharsets.UTF_8);
+            patchTextForCoverage = patchText;
             ExternalDiffParser.Summary sum =
-                ExternalDiffParser.summarize(
-                    new String(bytes, StandardCharsets.UTF_8), maxDiffLines);
+                ExternalDiffParser.summarize(patchText, maxDiffLines);
             stat =
                 new PatchStat(
                     computedSha,
@@ -1862,6 +1876,7 @@ public class ExternalHubService {
                   + patchSha.substring(0, 12)
                   + " 需重新复核");
         } else if (receiptDigestOk) {
+          // 此分支已保证回执 patchSha256 与当前补丁一致，后续 attemptId 与 coverage 校验不会命中旧补丁回执
           reviewSha = actualReviewSha;
           String verdict = text(n, "verdict");
           String source = text(n, "source");
@@ -1926,6 +1941,14 @@ public class ExternalHubService {
           if (exitCode != 0) {
             problems.add("回执 execution.exitCode 非 0");
           }
+          String receiptPid = text(n, "projectId");
+          String receiptRid = text(n, "runId");
+          String manifestPidAll = text(manifest, "projectId");
+          String manifestRidAll = text(manifest, "runId");
+          if ((!receiptPid.isBlank() && !manifestPidAll.isBlank() && !manifestPidAll.equals(receiptPid))
+              || (!receiptRid.isBlank() && !manifestRidAll.isBlank() && !manifestRidAll.equals(receiptRid))) {
+            problems.add("回执归属项目或工单与当前清单错配（HANDOFF_MISMATCH）");
+          }
           if (nativeReceipt) {
             // 本机回执与当前清单逐项对应；Claude 额外绑定项目、run、attempt、显式请求模型和独立会话。
             JsonNode rs = manifest.path("stages").path("review");
@@ -1947,6 +1970,23 @@ public class ExternalHubService {
             }
             if (!"result".equals(text(rs, "terminal"))) {
               problems.add("清单复核阶段终态非 result");
+            }
+            if (agyNative) {
+              String agyAttemptId = text(n, "attemptId");
+              String stageAttemptId = text(rs, "attemptId");
+              if (!agyAttemptId.isBlank()
+                  && !stageAttemptId.isBlank()
+                  && !agyAttemptId.equals(stageAttemptId)) {
+                problems.add("复核回执 attemptId 与本轮清单不一致（HANDOFF_MISMATCH）");
+              }
+              if (!sessionId.isBlank()) {
+                for (String earlier : List.of("design", "develop")) {
+                  String earlierSession = text(manifest.path("stages").path(earlier), "sessionId");
+                  if (!earlierSession.isBlank() && sessionId.equals(earlierSession)) {
+                    problems.add("复核复用了本任务" + earlier + "会话（HANDOFF_MISMATCH）");
+                  }
+                }
+              }
             }
             if (claudeNative) {
               String attemptId = text(n, "attemptId");
@@ -2002,6 +2042,54 @@ public class ExternalHubService {
                   problems.add("Claude 复核复用了本任务" + earlier + "会话");
                 }
               }
+            }
+          }
+          JsonNode cov = n.path("coverage");
+          if (!cov.isMissingNode() && !cov.isNull()) {
+            String covScope = text(cov, "scope");
+            int covParts = exactInt(cov, "parts", -1);
+            JsonNode partArr = cov.path("partSha256");
+            List<String> partShas = new ArrayList<>();
+            boolean covShapeOk =
+                "FULL_PATCH".equals(covScope)
+                    && covParts >= 2
+                    && covParts <= 8
+                    && partArr.isArray()
+                    && partArr.size() == covParts;
+            if (covShapeOk) {
+              for (JsonNode ps : partArr) {
+                String s = ps == null ? "" : ps.asText("");
+                if (!s.matches("^[a-f0-9]{64}$")) {
+                  covShapeOk = false;
+                  break;
+                }
+                partShas.add(s);
+              }
+            }
+            if (!covShapeOk) {
+              problems.add("分片复核覆盖清单不完整或格式非法（CHUNK_MISSING）");
+            } else {
+              String covPatchText = patchTextForCoverage;
+              if (covPatchText == null && verifiedPatchPath != null) {
+                try {
+                  covPatchText = new String(readBytes(verifiedPatchPath), StandardCharsets.UTF_8);
+                } catch (ResponseStatusException ignored) {
+                  covPatchText = null;
+                }
+              }
+              if (covPatchText == null || !verifySplitCoverageAgainstPatch(covPatchText, partShas)) {
+                problems.add("分片复核覆盖与实际完整补丁不匹配或存在缺片（CHUNK_MISSING）");
+              }
+            }
+          } else if (!patchSha.isBlank()) {
+            List<ExternalHubModels.EventView> evList = loadedEvents;
+            if (evList == null) {
+              String mPid = text(manifest, "projectId");
+              String mRid = text(manifest, "runId");
+              evList = !mPid.isBlank() && !mRid.isBlank() ? events(runDir, mPid, mRid) : List.of();
+            }
+            if (hasSplitPartEvent(evList, patchSha)) {
+              problems.add("检测到该补丁的分片复核记录，但回执缺少完整分片覆盖清单（CHUNK_MISSING）");
             }
           }
           if (!"PASS".equals(verdict)) {
@@ -2068,6 +2156,146 @@ public class ExternalHubService {
     return state;
   }
 
+  /** 尊重明确的人工拒绝：任一历史或当前 reject 决定（或清单 rejected 状态）均视作人工终结。 */
+  static boolean hasExplicitHumanRejection(
+      JsonNode manifest, List<ExternalHubModels.DecisionView> decisionViews) {
+    if (manifest != null && "rejected".equalsIgnoreCase(text(manifest, "state"))) {
+      return true;
+    }
+    if (decisionViews != null) {
+      for (ExternalHubModels.DecisionView d : decisionViews) {
+        if (d != null && "reject".equals(d.decision())) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /** 按 diff --git 完整文件边界顺序校验分片 SHA-256 列表是否无损、无缺片覆盖整份实际补丁。 */
+  static boolean verifySplitCoverageAgainstPatch(String patchText, List<String> partShas) {
+    if (patchText == null || patchText.isEmpty() || partShas == null || partShas.size() < 2) {
+      return false;
+    }
+    List<Integer> starts = new ArrayList<>();
+    if (patchText.startsWith("diff --git ")) {
+      starts.add(0);
+    }
+    int found = patchText.indexOf("\ndiff --git ");
+    while (found >= 0) {
+      starts.add(found + 1);
+      found = patchText.indexOf("\ndiff --git ", found + 1);
+    }
+    if (starts.isEmpty()) {
+      return false;
+    }
+    List<String> units = new ArrayList<>(starts.size());
+    for (int i = 0; i < starts.size(); i++) {
+      int from = i == 0 ? 0 : starts.get(i);
+      int to = i + 1 < starts.size() ? starts.get(i + 1) : patchText.length();
+      units.add(patchText.substring(from, to));
+    }
+    int unitIdx = 0;
+    for (String expectedSha : partShas) {
+      StringBuilder buf = new StringBuilder();
+      boolean matched = false;
+      while (unitIdx < units.size()) {
+        buf.append(units.get(unitIdx));
+        unitIdx += 1;
+        String computed = sha256(buf.toString().getBytes(StandardCharsets.UTF_8));
+        if (computed.equals(expectedSha)) {
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) {
+        return false;
+      }
+    }
+    return unitIdx == units.size();
+  }
+
+  /** 提取复核正文中的 BLOCK 阻断项，计算稳定指纹并相对上一轮区分 NEW / LEGACY。 */
+  static List<ExternalHubModels.BlockerItem> extractBlockers(
+      String body, List<String> diffFiles, Set<String> prevBlockerKeys) {
+    if (body == null || body.isBlank()) {
+      return List.of();
+    }
+    List<String> files = diffFiles == null ? List.of() : diffFiles;
+    List<ExternalHubModels.BlockerItem> out = new ArrayList<>();
+    Set<String> seenKeys = new LinkedHashSet<>();
+    for (String rawLine : body.split("\\r?\\n")) {
+      var m = BLOCKER_LINE.matcher(rawLine.trim());
+      if (!m.matches()) {
+        continue;
+      }
+      String text = sanitizePublicText(m.group(1)).trim();
+      if (text.isEmpty()) {
+        continue;
+      }
+      String filePath = inferBlockerFilePath(text, files);
+      String key = computeBlockerKey(filePath, text);
+      if (!seenKeys.add(key)) {
+        continue;
+      }
+      String origin = prevBlockerKeys != null && prevBlockerKeys.contains(key) ? "LEGACY" : "NEW";
+      out.add(new ExternalHubModels.BlockerItem(key, origin, filePath, text));
+    }
+    return List.copyOf(out);
+  }
+
+  private static String inferBlockerFilePath(String blockerText, List<String> diffFiles) {
+    String bestFull = "";
+    if (diffFiles != null) {
+      for (String f : diffFiles) {
+        if (f != null && !f.isBlank() && blockerText.contains(f) && f.length() > bestFull.length()) {
+          bestFull = f;
+        }
+      }
+      if (!bestFull.isEmpty()) {
+        return bestFull;
+      }
+      for (String f : diffFiles) {
+        if (f == null || f.isBlank()) {
+          continue;
+        }
+        String base = shortDisplayFile(f);
+        if (!base.isEmpty() && !base.endsWith("…") && blockerText.contains(base)) {
+          return f;
+        }
+      }
+    }
+    var m = CODE_PATH_TOKEN.matcher(blockerText);
+    if (m.find()) {
+      String token = m.group(1);
+      if (diffFiles != null) {
+        for (String f : diffFiles) {
+          if (f != null && (f.equals(token) || f.endsWith("/" + token))) {
+            return f;
+          }
+        }
+      }
+      return token;
+    }
+    return "";
+  }
+
+  private static String computeBlockerKey(String filePath, String text) {
+    String stripped = BLOCKER_LINE_NUM_NOISE.matcher(text == null ? "" : text).replaceAll(" ");
+    String normalized =
+        stripped
+            .toLowerCase()
+            .replaceAll("[`\"'“”‘’()\\[\\]{}<>《》【】,:;，。；：!?！？]+", " ")
+            .replaceAll("\\s+", " ")
+            .trim();
+    if (normalized.length() > 160) {
+      normalized = normalized.substring(0, 160);
+    }
+    String fp = filePath == null ? "" : filePath.trim().toLowerCase();
+    String full = sha256((fp + "|" + normalized).getBytes(StandardCharsets.UTF_8));
+    return full.substring(0, 16);
+  }
+
   private List<ExternalHubModels.DecisionView> decisions(
       String pid, String rid, String patchSha, String reviewSha, boolean ready) {
     List<ExternalHubModels.DecisionView> out = new ArrayList<>();
@@ -2112,6 +2340,18 @@ public class ExternalHubService {
 
   private List<ExternalHubModels.EventView> events(Path runDir, String pid, String rid) {
     return loadEventsWithMeta(runDir, pid, rid).events();
+  }
+
+  private static boolean hasSplitPartEvent(
+      List<ExternalHubModels.EventView> eventList, String patchSha) {
+    if (eventList == null || patchSha == null || patchSha.isBlank()) return false;
+    String splitPrefix = "review-part|" + patchSha + "|";
+    for (ExternalHubModels.EventView ev : eventList) {
+      if (ev != null && ev.source() != null && ev.source().startsWith(splitPrefix)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static String dedupKeyOf(ExternalHubModels.EventView e) {
@@ -3530,6 +3770,8 @@ public class ExternalHubService {
                         : currentStage)));
     List<ExternalHubModels.ReviewVersionView> reviewVersions =
         deriveReviewVersions(runDir, m, all, bundle);
+    List<ExternalHubModels.RevisionRecord> revisions =
+        deriveRevisions(runDir, m, all, bundle, decisionViews);
     ExternalHubModels.MeteringGap meteringGap = buildMeteringGap(eventLoad, usage);
     WindowSelection windowSel = selectEventWindow(pid, rid, all, eventLoad, after, meteringGap);
     ExternalHubModels.RunOverview overview =
@@ -3568,7 +3810,286 @@ public class ExternalHubService {
         explicitReadOnly,
         overview,
         reviewVersions,
-        windowSel.window());
+        windowSel.window(),
+        revisions);
+  }
+
+  /** 在原根单内只读派生每一轮补丁修订谱系（摘要、基线、差异文件、复核覆盖、新增/遗留阻断与决定绑定）。 */
+  private List<ExternalHubModels.RevisionRecord> deriveRevisions(
+      Path runDir,
+      JsonNode manifest,
+      List<ExternalHubModels.EventView> allEvents,
+      Bundle latestBundle,
+      List<ExternalHubModels.DecisionView> decisionViews) {
+    List<ArtifactRef> patchRefs = new ArrayList<>();
+    List<ArtifactRef> receiptRefs = new ArrayList<>();
+    for (JsonNode a : manifest.path("artifacts")) {
+      String kind = text(a, "kind");
+      if ("patch".equals(kind) && !text(a, "sha256").isBlank()) {
+        patchRefs.add(
+            new ArtifactRef(
+                "patch",
+                text(a, "sha256"),
+                text(a, "file"),
+                text(a, "stage"),
+                text(a, "label"),
+                a.path("bytes").asLong(0),
+                text(a, "createdAt")));
+      } else if ("receipt".equals(kind) && "review".equals(text(a, "stage"))) {
+        receiptRefs.add(
+            new ArtifactRef(
+                "receipt",
+                text(a, "sha256"),
+                text(a, "file"),
+                text(a, "stage"),
+                text(a, "label"),
+                a.path("bytes").asLong(0),
+                text(a, "createdAt")));
+      }
+    }
+    if (patchRefs.isEmpty()) {
+      return List.of();
+    }
+    patchRefs.sort(Comparator.comparing(ArtifactRef::createdAt).thenComparing(ArtifactRef::sha256));
+    receiptRefs.sort(Comparator.comparing(ArtifactRef::createdAt).thenComparing(ArtifactRef::sha256));
+
+    // 按出现顺序按 sha256 去重，保留每份不同补丁的首次登记轮次。
+    List<ArtifactRef> uniquePatches = new ArrayList<>();
+    Set<String> seenPatchShas = new LinkedHashSet<>();
+    for (ArtifactRef ref : patchRefs) {
+      if (seenPatchShas.add(ref.sha256())) {
+        uniquePatches.add(ref);
+      }
+    }
+
+    String baseline = "";
+    try {
+      Path wtPath = safeChild(runDir, "autonomy-worktree.json");
+      JsonNode wt = readJson(wtPath);
+      baseline = text(wt, "baseRevision");
+    } catch (RuntimeException ignored) {
+      baseline = "";
+    }
+
+    Path artifactsDir = null;
+    try {
+      artifactsDir = safeChild(runDir, "artifacts");
+    } catch (ResponseStatusException ignored) {
+      artifactsDir = null;
+    }
+
+    record ReceiptSnapshot(String sha256, JsonNode doc) {}
+    Map<String, ReceiptSnapshot> latestReceiptByPatch = new LinkedHashMap<>();
+    if (artifactsDir != null) {
+      for (ArtifactRef rec : receiptRefs) {
+        if (!ARTIFACT_FILE.matcher(rec.file()).matches() || !rec.file().endsWith(".json")) {
+          continue;
+        }
+        try {
+          byte[] bytes = readBytes(safeChild(artifactsDir, rec.file()));
+          String actualSha = sha256(bytes);
+          JsonNode doc = mapper.readTree(new String(bytes, StandardCharsets.UTF_8));
+          String ps = text(doc, "patchSha256").trim();
+          if (!ps.isEmpty()) {
+            latestReceiptByPatch.put(ps, new ReceiptSnapshot(actualSha, doc));
+          }
+        } catch (IOException | RuntimeException ignored) {
+          // 忽略单个损坏回执
+        }
+      }
+    }
+
+    String latestPatchSha =
+        latestBundle != null && latestBundle.gate() != null && !latestBundle.gate().patchSha256().isBlank()
+            ? latestBundle.gate().patchSha256()
+            : uniquePatches.get(uniquePatches.size() - 1).sha256();
+
+    List<ExternalHubModels.RevisionRecord> records = new ArrayList<>(uniquePatches.size());
+    Set<String> prevBlockerKeys = null;
+    for (int i = 0; i < uniquePatches.size(); i++) {
+      ArtifactRef p = uniquePatches.get(i);
+      int round = i + 1;
+      String revisionId = "rev-" + round;
+      List<String> diffFiles = List.of();
+      int diffFileCount = 0;
+      int adds = 0;
+      int dels = 0;
+      String patchText = null;
+      if (artifactsDir != null && ARTIFACT_FILE.matcher(p.file()).matches()) {
+        try {
+          byte[] bytes = readBytes(safeChild(artifactsDir, p.file()));
+          patchText = new String(bytes, StandardCharsets.UTF_8);
+          diffFiles = ExternalDiffParser.extractAllFiles(patchText);
+          ExternalDiffParser.Summary sum = ExternalDiffParser.summarize(patchText, maxDiffLines);
+          diffFileCount = diffFiles.isEmpty() ? sum.files() : diffFiles.size();
+          adds = sum.adds();
+          dels = sum.dels();
+        } catch (RuntimeException ignored) {
+          diffFiles = List.of();
+        }
+      }
+      List<String> previewNames = new ArrayList<>();
+      for (String df : diffFiles) {
+        String shortName = shortDisplayFile(df);
+        if (!shortName.isEmpty() && !previewNames.contains(shortName)) {
+          previewNames.add(shortName);
+          if (previewNames.size() >= 3) break;
+        }
+      }
+      String filesBrief = previewNames.isEmpty() ? "" : String.join("、", previewNames);
+      if (diffFileCount > previewNames.size() && !filesBrief.isEmpty()) {
+        filesBrief += " 等 " + diffFileCount + " 个文件";
+      }
+      String statSuffix = diffFileCount > 0 ? ("（" + diffFileCount + " 个文件，+" + adds + " / −" + dels + "）") : "";
+      String patchSummary =
+          !filesBrief.isEmpty()
+              ? (filesBrief + statSuffix)
+              : (!p.label().isBlank() ? (p.label() + statSuffix) : ("补丁 " + shortSha(p.sha256())));
+
+      String reviewSha = "";
+      String reviewVerdict = "";
+      String reviewCoverage = "未复核";
+      boolean reviewMatchesPatch = false;
+      boolean splitEarlyBlocked = false;
+      String reviewBody = "";
+
+      ReceiptSnapshot rec = latestReceiptByPatch.get(p.sha256());
+      if (rec != null) {
+        reviewSha = rec.sha256();
+        reviewVerdict = text(rec.doc(), "verdict");
+        reviewBody = sanitizePublicText(text(rec.doc(), "body"));
+        reviewMatchesPatch = true;
+        JsonNode cov = rec.doc().path("coverage");
+        if (!cov.isMissingNode() && !cov.isNull()) {
+          int parts = exactInt(cov, "parts", 0);
+          JsonNode partArr = cov.path("partSha256");
+          List<String> partShas = new ArrayList<>();
+          boolean covShapeOk = "FULL_PATCH".equals(text(cov, "scope"))
+              && parts >= 2 && parts <= 8 && partArr.isArray() && partArr.size() == parts;
+          if (covShapeOk) {
+            for (JsonNode ps : partArr) {
+              String s = ps == null ? "" : ps.asText("");
+              if (!s.matches("^[a-f0-9]{64}$")) {
+                covShapeOk = false;
+                break;
+              }
+              partShas.add(s);
+            }
+          }
+          boolean covOk = covShapeOk && patchText != null
+              && verifySplitCoverageAgainstPatch(patchText, partShas);
+          reviewCoverage =
+              covOk
+                  ? ("分片全量复核（" + parts + "/" + parts + " 片已核验）")
+                  : ("分片覆盖异常（声明 " + parts + " 片，待人工核对）");
+          if (!covOk) {
+            reviewMatchesPatch = false;
+          }
+        } else if (hasSplitPartEvent(allEvents, p.sha256())) {
+          reviewCoverage = "分片覆盖异常（回执缺少覆盖清单，CHUNK_MISSING）";
+          reviewMatchesPatch = false;
+        } else {
+          reviewCoverage = "整份实际差异单次独立复核";
+        }
+      } else if (allEvents != null) {
+        String splitPrefix = "review-part|" + p.sha256() + "|";
+        int seenParts = 0;
+        boolean hasNegativePart = false;
+        StringBuilder partBodies = new StringBuilder();
+        for (ExternalHubModels.EventView ev : allEvents) {
+          if (ev == null || ev.source() == null || !ev.source().startsWith(splitPrefix)) {
+            continue;
+          }
+          seenParts += 1;
+          String evVerdict = detectEventVerdict(ev);
+          if ("CHANGES_REQUESTED".equals(ev.reasonCode()) || isNegativeVerdict(evVerdict)) {
+            hasNegativePart = true;
+            if (ev.body() != null && !ev.body().isBlank()) {
+              if (partBodies.length() > 0) partBodies.append('\n');
+              partBodies.append(ev.body());
+            }
+          }
+        }
+        if (seenParts > 0) {
+          splitEarlyBlocked = hasNegativePart;
+          reviewVerdict = hasNegativePart ? "CHANGES_REQUESTED" : "PARTIAL";
+          reviewCoverage =
+              hasNegativePart
+                  ? ("分片独立复核提前阻断（已审 " + seenParts + " 片）")
+                  : ("分片独立复核未完整收口（已见 " + seenParts + " 片）");
+          reviewBody = sanitizePublicText(partBodies.toString());
+        }
+      }
+
+      List<ExternalHubModels.BlockerItem> blockers =
+          extractBlockers(reviewBody, diffFiles, prevBlockerKeys);
+      int newCount = 0;
+      int legacyCount = 0;
+      Set<String> currentKeys = new LinkedHashSet<>();
+      for (ExternalHubModels.BlockerItem b : blockers) {
+        currentKeys.add(b.blockerKey());
+        if ("LEGACY".equals(b.origin())) {
+          legacyCount += 1;
+        } else {
+          newCount += 1;
+        }
+      }
+      int resolvedCount = 0;
+      boolean completeVerdict = reviewMatchesPatch
+          && ("PASS".equals(reviewVerdict) || "CHANGES_REQUESTED".equals(reviewVerdict));
+      if (prevBlockerKeys != null && completeVerdict) {
+        for (String pk : prevBlockerKeys) {
+          if (!currentKeys.contains(pk)) {
+            resolvedCount += 1;
+          }
+        }
+      }
+      if (completeVerdict) {
+        prevBlockerKeys = currentKeys;
+      } else if (splitEarlyBlocked && !currentKeys.isEmpty()) {
+        Set<String> merged = new LinkedHashSet<>();
+        if (prevBlockerKeys != null) {
+          merged.addAll(prevBlockerKeys);
+        }
+        merged.addAll(currentKeys);
+        prevBlockerKeys = merged;
+      }
+
+      String revDecision = "";
+      boolean revDecisionValid = false;
+      if (decisionViews != null) {
+        for (ExternalHubModels.DecisionView dv : decisionViews) {
+          if (dv != null && p.sha256().equals(dv.patchSha256())) {
+            revDecision = dv.decision();
+            revDecisionValid = dv.valid();
+          }
+        }
+      }
+
+      records.add(
+          new ExternalHubModels.RevisionRecord(
+              round,
+              revisionId,
+              baseline,
+              p.sha256(),
+              p.label(),
+              patchSummary,
+              diffFileCount,
+              diffFiles,
+              reviewSha,
+              reviewVerdict,
+              reviewCoverage,
+              reviewMatchesPatch,
+              blockers,
+              newCount,
+              legacyCount,
+              resolvedCount,
+              revDecision,
+              revDecisionValid,
+              p.createdAt(),
+              p.sha256().equals(latestPatchSha)));
+    }
+    return List.copyOf(records);
   }
 
   private record WindowSelection(
@@ -5532,8 +6053,14 @@ public class ExternalHubService {
     Path runDir = safeResolve("projects", pid, "runs", rid);
     JsonNode m = readJson(safeChild(runDir, "manifest.json"));
     checkOwnership(m, pid, rid);
-    Bundle bundle = review(runDir, m);
+    Bundle bundle = review(runDir, m, events(runDir, pid, rid), false, false);
     ExternalHubModels.Gate gate = bundle.gate();
+    List<ExternalHubModels.DecisionView> existingDecisions =
+        decisions(pid, rid, gate.patchSha256(), gate.reviewSha256(), gate.ready());
+    if (hasExplicitHumanRejection(m, existingDecisions)) {
+      throw new ResponseStatusException(
+          HttpStatus.CONFLICT, "该工单已有明确人工拒绝决定并已终结，尊重拒绝决定，不可继续审批或重启");
+    }
     if (!gate.ready()) {
       throw new ResponseStatusException(
           HttpStatus.CONFLICT, "当前不满足审批条件：" + String.join("；", gate.problems()));

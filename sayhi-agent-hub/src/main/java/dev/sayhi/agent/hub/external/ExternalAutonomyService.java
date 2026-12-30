@@ -3,6 +3,7 @@ package dev.sayhi.agent.hub.external;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import jakarta.annotation.PreDestroy;
 import java.io.ByteArrayOutputStream;
@@ -19,6 +20,8 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
@@ -31,6 +34,8 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -62,6 +67,15 @@ public class ExternalAutonomyService {
   private static final String NOT_SENT_CONFIRMED = "NOT_SENT_CONFIRMED";
   private static final String REJECTED = "REJECTED";
   private static final String BUDGET_PAUSED = ExternalBudgetEvaluator.REASON_BUDGET_PAUSED;
+  private static final String HUMAN_REJECTED = "HUMAN_REJECTED";
+  private static final String CHUNK_MISSING = "CHUNK_MISSING";
+  private static final String DIGEST_MISMATCH = "DIGEST_MISMATCH";
+  private static final String HANDOFF_MISMATCH = "HANDOFF_MISMATCH";
+  private static final String NO_NEW_DIFF = "NO_NEW_DIFF";
+  private static final String REPEATED_BLOCKER = "REPEATED_BLOCKER";
+  private static final String MAX_REVISIONS_REACHED = "MAX_REVISIONS_REACHED";
+  private static final String REVIEW_ALREADY_DISPATCHED = "REVIEW_ALREADY_DISPATCHED";
+  private static final String BUDGET_EXHAUSTED = "BUDGET_EXHAUSTED";
   private static final String DESIGN_READ_DENIED = "DESIGN_READ_DENIED";
   private static final String EVIDENCE_READ_ONLY_TOOL_DENIED = "READ_ONLY_TOOL_DENIED";
   private static final Set<String> READ_ONLY_TOOLS = Set.of(
@@ -113,6 +127,10 @@ public class ExternalAutonomyService {
   private final Set<String> evaluatedHistoricalRechecks = new HashSet<>();
   @Value("${sayhi.hub.autonomy.recheck-design-run-id:}")
   private String recheckDesignRunId = "";
+  @Value("${sayhi.hub.autonomy.max-auto-revisions:2}")
+  private int maxAutoRevisions = 2;
+  @Value("${sayhi.hub.autonomy.max-revision-tokens:0}")
+  private long maxRevisionTokens = 0L;
 
   public ExternalAutonomyService(
       ObjectMapper mapper,
@@ -427,6 +445,10 @@ public class ExternalAutonomyService {
             if (!projectId.equals(manifest.path("projectId").asText(""))
                 || !runId.equals(manifest.path("runId").asText(""))) {
               throw new ResponseStatusException(HttpStatus.FORBIDDEN, "工单清单归属不匹配");
+            }
+            if (isExplicitlyHumanRejected(context, manifest, detail.decisions())) {
+              throw new ResponseStatusException(
+                  HttpStatus.CONFLICT, "该工单已被人工明确拒绝并终结，尊重拒绝决定，禁止擅自重启或恢复");
             }
             ExternalHubModels.RecoveryView current =
                 evaluateRecoveryForLockedRun(projectId, runId, manifest, context.state, detail);
@@ -872,7 +894,8 @@ public class ExternalAutonomyService {
         return;
       }
       if (requestConfirmRetry) {
-        if (!isValidPauseConfirmation(state, request, requestCreatedAt)
+        if (HUMAN_REJECTED.equals(state.path("reasonCode").asText(""))
+            || !isValidPauseConfirmation(state, request, requestCreatedAt)
             || isMarkedSplitChangesBlocked(context)) {
           state.put("lastRequestCreatedAt", requestCreatedAt);
           saveState(context);
@@ -1074,9 +1097,73 @@ public class ExternalAutonomyService {
       return;
     }
     String manifestState = manifest.path("state").asText("");
-    if ("approved".equals(manifestState) || "rejected".equals(manifestState)) {
-      pause(context, "review", "原工单已有用户最终决定（" + manifestState + "），自主调度不再执行", "USER_DECIDED");
+    if ("rejected".equals(manifestState)) {
+      clearRevisionLoopState(state);
+      pause(context, "review", "该工单已被人工明确拒绝并终结，尊重拒绝决定，禁止擅自重启", HUMAN_REJECTED);
       return;
+    }
+    if ("approved".equals(manifestState)) {
+      clearRevisionLoopState(state);
+      pause(context, "review", "原工单已有用户最终决定（approved），自主调度不再执行", "USER_DECIDED");
+      return;
+    }
+
+    // 若已进入受控自动修订阶段，先核查是否被人工终结，再按修订阶段（develop -> collect）推进，不落入旧补丁复核分支。
+    String revisionPhase = state.path("revisionPhase").asText("");
+    if (!revisionPhase.isEmpty()) {
+      ExternalHubModels.RunDetail revDetail;
+      try {
+        revDetail = hubService.detail(context.projectId, context.runId, null);
+      } catch (ResponseStatusException e) {
+        pause(context, "develop", "修订推进前核验工单详情失败，已暂停", "GATE_UNKNOWN");
+        return;
+      }
+      if (isExplicitlyHumanRejected(context, manifest, revDetail.decisions())) {
+        clearRevisionLoopState(state);
+        pause(context, "review", "该工单已被人工明确拒绝并终结，尊重拒绝决定，禁止擅自重启", HUMAN_REJECTED);
+        return;
+      }
+      String revDecided = validDecisionState(revDetail.decisions());
+      if (!revDecided.isEmpty()) {
+        clearRevisionLoopState(state);
+        pause(context, "review", "原工单已有用户最终决定（" + revDecided + "），自主调度不再执行", "USER_DECIDED");
+        return;
+      }
+      if ("develop".equals(revisionPhase)) {
+        int nextRound = Math.max(2, state.path("activeRevisionRound").asInt(2));
+        context.state.put("currentStage", "develop");
+        if (!Files.isRegularFile(worktreeFile(context), LinkOption.NOFOLLOW_LINKS)) {
+          clearRevisionLoopState(state);
+          pause(context, "develop", "自动修订缺少本调度器隔离副本，已停止自动修订", "PATCH_UNKNOWN");
+          return;
+        }
+        if (!Files.isRegularFile(revisionHandoffFile(context), LinkOption.NOFOLLOW_LINKS)) {
+          clearRevisionLoopState(state);
+          pause(context, "develop", "缺少修订退回交接清单（HANDOFF_MISMATCH），已停止推进，请人工核对", HANDOFF_MISMATCH);
+          return;
+        }
+        JsonNode devNode = manifest.path("stages").path("develop");
+        if (!retryAllowed(context, devNode)) return;
+        if (neonOnly) {
+          start(context, new Action("develop", "develop", "agy", NEON_MODEL, UUID.randomUUID().toString(), false, nextRound), manifest);
+        } else {
+          boolean devFallback = ROUTE_FALLBACK.equals(state.path("routes").path("develop").asText(""));
+          start(context, new Action("develop", "develop", devFallback ? "agy" : "claude",
+              devFallback ? DEVELOP_FALLBACK_MODEL : developModel, UUID.randomUUID().toString(), false, nextRound), manifest);
+        }
+        return;
+      }
+      if ("collect".equals(revisionPhase)) {
+        context.state.put("currentStage", "develop");
+        if (!Files.isRegularFile(worktreeFile(context), LinkOption.NOFOLLOW_LINKS)) {
+          clearRevisionLoopState(state);
+          pause(context, "develop", "自动修订采集缺少隔离副本，已停止", "PATCH_UNKNOWN");
+          return;
+        }
+        start(context, new Action("collect", "develop", "hub", "", ""), manifest);
+        return;
+      }
+      clearRevisionLoopState(state);
     }
 
     JsonNode design = manifest.path("stages").path("design");
@@ -1102,6 +1189,11 @@ public class ExternalAutonomyService {
       }
       ExternalHubModels.Gate gate = detail.gate();
       ExternalHubModels.ReviewView reviewView = detail.review();
+      if (isExplicitlyHumanRejected(context, manifest, detail.decisions())) {
+        if (!gate.patchSha256().isBlank()) state.put("lastPatchSha256", gate.patchSha256());
+        pause(context, "review", "该工单已被人工明确拒绝并终结，尊重拒绝决定，禁止擅自重启", HUMAN_REJECTED);
+        return;
+      }
       String decidedState = validDecisionState(detail.decisions());
       if (!decidedState.isEmpty()) {
         if (!gate.patchSha256().isBlank()) state.put("lastPatchSha256", gate.patchSha256());
@@ -1127,6 +1219,7 @@ public class ExternalAutonomyService {
           return;
         }
         state.put("lastPatchSha256", verifiedPatchSha);
+        recordKnownPatchSha(state, verifiedPatchSha);
         boolean reviewMatchesPatch = reviewView.present()
             && verifiedPatchSha.equals(reviewView.patchSha256())
             && !gate.reviewSha256().isBlank();
@@ -1134,9 +1227,23 @@ public class ExternalAutonomyService {
             && !reviewView.present()
             && isAtOrAfter(latestReceipt.path("createdAt").asText(""), latestPatch.path("createdAt").asText(""));
 
+        String integrityCode = detectIntegrityMismatchFromGate(
+            gate, isStaleHistoryReceiptOnSplitEarlyBlock(context, manifest, detail, verifiedPatchSha));
+        if (!integrityCode.isEmpty() && (reviewDone || "awaiting_user".equals(manifestState) || reviewMatchesPatch || currentReceiptBroken)) {
+          pause(context, "review",
+              "复核结果触发完整性或交接一致性异常（" + integrityCode + "），已停止推进，请人工核对" + problemSuffix(gate),
+              integrityCode);
+          return;
+        }
+
         if ("changes_requested".equals(manifestState)
             || (reviewMatchesPatch && "CHANGES_REQUESTED".equals(reviewView.verdict()))) {
-          pause(context, "review", "独立复核结论为 CHANGES_REQUESTED，请打开原工单查看复核意见并决定后续修改，未进入人工审批", "CHANGES_REQUESTED");
+          tryStartAutoRevision(
+              context,
+              manifest,
+              detail,
+              verifiedPatchSha,
+              "独立复核结论为 CHANGES_REQUESTED");
           return;
         }
         if (reviewMatchesPatch && isGatePassReady(gate, reviewView, verifiedPatchSha)) {
@@ -1147,7 +1254,7 @@ public class ExternalAutonomyService {
           if (!receiptPresent || !reviewView.present()) {
             pause(context, "review", "复核回执缺失或不可读，未通过审批闸门校验，请打开原工单人工核查" + problemSuffix(gate), "RECEIPT_MISSING");
           } else if (!reviewMatchesPatch) {
-            pause(context, "review", "复核回执与当前补丁摘要不匹配（陈旧回执），未进入人工审批，请打开原工单人工核查" + problemSuffix(gate), "RECEIPT_STALE");
+            pause(context, "review", "复核回执与当前补丁摘要不匹配（DIGEST_MISMATCH / 陈旧回执），已停止推进，请人工核对" + problemSuffix(gate), DIGEST_MISMATCH);
           } else {
             pause(context, "review", "当前补丁的复核回执未通过工作台审批闸门校验，未进入人工审批" + problemSuffix(gate), "RECEIPT_INVALID");
           }
@@ -1205,10 +1312,31 @@ public class ExternalAutonomyService {
         || ("failed".equals(review.path("status").asText(""))
             && !reviewRetryConfirmed
             && isSplitPartChangesRequested(review.path("reason").asText("")))) {
+      tryStartAutoRevision(
+          context,
+          manifest,
+          null,
+          currentPatchSha,
+          "分片独立复核提前返回 CHANGES_REQUESTED 或含 BLOCK（" + review.path("reason").asText("") + "）");
+      return;
+    }
+    String reviewStageReasonCode = review.path("reasonCode").asText("");
+    if (CHUNK_MISSING.equals(reviewStageReasonCode)
+        || DIGEST_MISMATCH.equals(reviewStageReasonCode)
+        || HANDOFF_MISMATCH.equals(reviewStageReasonCode)) {
       pause(context, "review",
-          "分片独立复核提前返回 CHANGES_REQUESTED 或含 BLOCK（" + review.path("reason").asText("")
-              + "），请打开原工单查看复核意见并决定后续修改，未进入人工审批",
-          "CHANGES_REQUESTED");
+          "复核阶段检测到完整性或交接异常（" + reviewStageReasonCode + "：" + review.path("reason").asText("")
+              + "），已停止推进，请人工核对",
+          reviewStageReasonCode);
+      return;
+    }
+    if (!currentPatchSha.isBlank()
+        && !reviewRetryConfirmed
+        && state.path("dispatchedReviews").has(currentPatchSha)) {
+      pause(context, "review",
+          "当前补丁（" + shortSha(currentPatchSha)
+              + "）本轮已发起过一次独立复核请求，每轮只发起一次复核，禁止重复发起；请核对原复核结果或回执",
+          REVIEW_ALREADY_DISPATCHED);
       return;
     }
     if (!retryAllowed(context, review)) return;
@@ -1267,7 +1395,8 @@ public class ExternalAutonomyService {
         || "ATTEMPT_MISMATCH".equals(code)
         || "MANIFEST_UNKNOWN".equals(code)
         || "GATE_UNKNOWN".equals(code)
-        || "USER_DECIDED".equals(code);
+        || "USER_DECIDED".equals(code)
+        || HUMAN_REJECTED.equals(code);
   }
 
   private boolean retryAllowed(Context context, JsonNode stage) throws IOException {
@@ -1381,6 +1510,7 @@ public class ExternalAutonomyService {
     }
     if (!newPatchSha.equals(detail.gate().patchSha256())
         || hasPatchProblem(detail.gate())
+        || isExplicitlyHumanRejected(context, manifest, detail.decisions())
         || !validDecisionState(detail.decisions()).isEmpty()
         || (detail.review().present() && newPatchSha.equals(detail.review().patchSha256()))) {
       state.put("lastRequestCreatedAt", requestCreatedAt);
@@ -1404,6 +1534,7 @@ public class ExternalAutonomyService {
       return false;
     }
 
+    clearRevisionLoopState(state);
     state.put("lastRequestCreatedAt", requestCreatedAt);
     state.put("status", "queued");
     state.put("waitingOn", "hub");
@@ -1482,6 +1613,7 @@ public class ExternalAutonomyService {
     }
     ExternalHubModels.Gate gate = detail.gate();
     ExternalHubModels.ReviewView reviewView = detail.review();
+    if (isExplicitlyHumanRejected(context, manifest, detail.decisions())) return false;
     if (!validDecisionState(detail.decisions()).isEmpty()) return false;
     if (!newPatchSha.equals(gate.patchSha256()) || hasPatchProblem(gate)) return false;
     if (!manifestReceiptSha.equals(gate.reviewSha256())) return false;
@@ -2598,21 +2730,43 @@ public class ExternalAutonomyService {
     if ("collect".equals(action)) {
       JsonNode latestPatch = latestArtifact(manifest, "patch");
       String prevPatchCreatedAt = launch.path("previousPatchCreatedAt").asText("");
+      String launchStartedAt = launch.path("startedAt").asText("");
       boolean newPatchRecorded = latestPatch != null
           && !latestPatch.path("createdAt").asText("").isEmpty()
           && !latestPatch.path("createdAt").asText("").equals(prevPatchCreatedAt);
       if (newPatchRecorded) {
+        String newPatchSha = latestPatch.path("sha256").asText("");
+        String revBaseSha = context.state.path("revisionBasePatchSha").asText("");
+        boolean repeatedPatch = !newPatchSha.isBlank()
+            && (newPatchSha.equals(revBaseSha) || arrayContains(context.state.path("knownPatchShas"), newPatchSha));
         context.state.putObject("launch");
+        clearRevisionLoopState(context.state);
+        if (repeatedPatch) {
+          pause(context, stageName,
+              "自动修订采集的补丁摘要（" + shortSha(newPatchSha) + "）与本根单历史补丁完全一致，无新差异，已停止自动重派",
+              NO_NEW_DIFF);
+          return;
+        }
+        recordKnownPatchSha(context.state, newPatchSha);
+        context.state.put("lastPatchSha256", newPatchSha);
         context.state.put("status", "queued");
         context.state.put("waitingOn", "hub");
         context.state.put("confirmRetry", false);
         context.state.remove("retryStage");
         saveState(context);
         event(context.projectId, context.runId, stageName, "meta", "完整补丁已登记",
-            "已检查 Git 补丁与疑似凭据；下一步由新会话只读复核。", "");
+            "已检查 Git 补丁与疑似凭据（摘要 " + shortSha(newPatchSha) + "）；下一步由新会话只读复核整份实际差异。", "");
         return;
       }
       context.state.putObject("launch");
+      boolean noNewDiff = hasRecentEventWithReasonCode(context, NO_NEW_DIFF, launchStartedAt);
+      clearRevisionLoopState(context.state);
+      if (noNewDiff) {
+        pause(context, stageName,
+            "自动修订后无新差异或补丁摘要与本根单历史版本完全一致（NO_NEW_DIFF），已停止自动修订，禁止无限重派",
+            NO_NEW_DIFF);
+        return;
+      }
       pause(context, stageName, "完整补丁未能采集或未通过检查，保留隔离副本现场并暂停", "COLLECT_FAILED");
       return;
     }
@@ -2625,6 +2779,16 @@ public class ExternalAutonomyService {
     if (!manifest.path("activeAttemptId").asText("").isEmpty()) {
       context.state.putObject("launch");
       pause(context, stageName, "调用已退出但清单仍保留进行中尝试，未核实终态，不自动重试或切换", "ATTEMPT_INTERRUPTED");
+      return;
+    }
+
+    if ("develop".equals(stageName)
+        && hasRecentEventWithReasonCode(context, HANDOFF_MISMATCH, launch.path("startedAt").asText(""))) {
+      context.state.putObject("launch");
+      clearRevisionLoopState(context.state);
+      pause(context, stageName,
+          "修订退回交接核验未通过（HANDOFF_MISMATCH：轮次、基线、补丁摘要或交接摘要不匹配），已停止推进，请人工核对",
+          HANDOFF_MISMATCH);
       return;
     }
 
@@ -2651,16 +2815,23 @@ public class ExternalAutonomyService {
       return;
     }
     if ("done".equals(stageStatus)) {
+      int revRound = launch.path("revisionRound").asInt(0);
       context.state.putObject("launch");
       context.state.put("status", "queued");
       context.state.put("waitingOn", "hub");
       context.state.put("reasonCode", "");
       context.state.put("confirmRetry", false);
       context.state.remove("retryStage");
+      if ("develop".equals(stageName)
+          && (revRound >= 2 || "develop".equals(context.state.path("revisionPhase").asText("")))) {
+        context.state.put("revisionPhase", "collect");
+      }
       saveState(context);
       String realModel = stage.path("model").asText("");
       event(context.projectId, context.runId, stageName, "meta", "阶段真实完成：" + stageName,
-          "已核实本次 attempt 与 CLI 清单终态" + (realModel.isEmpty() ? "" : "（模型=" + realModel + "）")
+          "已核实本次 attempt 与 CLI 清单终态"
+              + (realModel.isEmpty() ? "" : "（模型=" + realModel + "）")
+              + (revRound >= 2 ? "（第 " + revRound + " 轮受控修订）" : "")
               + "；保留实际用量，继续下一项。", "");
       return;
     }
@@ -2675,6 +2846,7 @@ public class ExternalAutonomyService {
         && !ROUTE_FALLBACK.equals(stageRoute)
         && !ROUTE_FALLBACK_NEON.equals(stageRoute);
     if (quota && canFallback) {
+      int fallbackRevRound = launch.path("revisionRound").asInt(0);
       context.state.putObject("launch");
       ensureObject(context.state, "fallbacks").put(stageName, 1);
       ensureObject(context.state, "routes").put(stageName, ROUTE_FALLBACK);
@@ -2696,7 +2868,7 @@ public class ExternalAutonomyService {
       event(context.projectId, context.runId, stageName, "meta", "五小时限额：单次切换 Antigravity",
           "已核实本次 Claude 唯一可信 5h 限额失败终态；保留原失败用量和全部编辑，仅此阶段切换一次到 agy / " + fallbackModel + "。",
           QUOTA_5H);
-      start(context, new Action(action, stageName, "agy", fallbackModel, UUID.randomUUID().toString()), manifest, true);
+      start(context, new Action(action, stageName, "agy", fallbackModel, UUID.randomUUID().toString(), false, fallbackRevRound), manifest, true);
       return;
     }
 
@@ -2773,17 +2945,38 @@ public class ExternalAutonomyService {
         && ("agy".equals(launchClient) || "claude".equals(launchClient))
         && "failed".equals(stageStatus)
         && (isMarkedSplitChangesRequested(stage, latestPatchSha)
+            || hasMarkedSplitChangesEvent(context, latestPatchSha)
             || isSplitPartChangesRequested(stage.path("reason").asText("")))) {
       if (!latestPatchSha.isBlank()) {
         context.state.put("lastPatchSha256", latestPatchSha);
       }
-      pause(context, stageName,
-          "分片独立复核提前返回 CHANGES_REQUESTED 或含 BLOCK（" + stage.path("reason").asText("")
-              + "），请打开原工单查看复核意见并决定后续修改，未进入人工审批",
-          "CHANGES_REQUESTED");
+      tryStartAutoRevision(
+          context,
+          manifest,
+          null,
+          latestPatchSha,
+          "分片独立复核提前返回 CHANGES_REQUESTED 或含 BLOCK（" + stage.path("reason").asText("") + "）");
       return;
     }
     String stageReasonCode = stage.path("reasonCode").asText("");
+    if (CHUNK_MISSING.equals(stageReasonCode)
+        || DIGEST_MISMATCH.equals(stageReasonCode)
+        || HANDOFF_MISMATCH.equals(stageReasonCode)) {
+      clearRevisionLoopState(context.state);
+      String detailReason = stage.path("reason").asText("");
+      pause(
+          context,
+          stageName,
+          (CHUNK_MISSING.equals(stageReasonCode)
+              ? "分片复核存在缺片或未完整覆盖（CHUNK_MISSING）"
+              : DIGEST_MISMATCH.equals(stageReasonCode)
+                  ? "复核回执补丁摘要与实际差异不符（DIGEST_MISMATCH）"
+                  : "交接上下文或会话归属错配（HANDOFF_MISMATCH）")
+              + (detailReason.isBlank() ? "" : "：" + detailReason)
+              + "；已立即停止推进，请人工核对",
+          stageReasonCode);
+      return;
+    }
     if (BUDGET_PAUSED.equals(stageReasonCode)) {
       ExternalHubModels.BudgetSnapshot snap =
           hubService.budgetSnapshot(context.projectId, context.runId, allowedProject);
@@ -2889,9 +3082,22 @@ public class ExternalAutonomyService {
     launch.put("pid", 0);
     launch.put("processStartedAt", "");
     launch.put("exited", false);
+    if (action.revisionRound() >= 2) {
+      launch.put("revisionRound", action.revisionRound());
+    }
     if ("collect".equals(action.action)) {
       JsonNode prevPatch = latestArtifact(manifest, "patch");
       launch.put("previousPatchCreatedAt", prevPatch == null ? "" : prevPatch.path("createdAt").asText(""));
+    }
+    if ("review".equals(action.action) && "review".equals(action.stage)) {
+      JsonNode curPatch = latestArtifact(manifest, "patch");
+      String curPatchSha = curPatch == null ? "" : curPatch.path("sha256").asText("");
+      if (!curPatchSha.isBlank()) {
+        ObjectNode rec = ensureObject(state, "dispatchedReviews").putObject(curPatchSha);
+        rec.put("attemptId", action.attemptId);
+        rec.put("dispatchedAt", Instant.now().toString());
+        rec.put("round", Math.max(1, state.path("autoRevisionCount").asInt(0) + 1));
+      }
     }
     state.put("status", "launching");
     state.put("waitingOn", "hub");
@@ -2913,7 +3119,10 @@ public class ExternalAutonomyService {
                   + " · 任务=仅基于公开需求直接输出完整设计（禁止工具）"
               : "Agent=Antigravity · 调用方式=CLI 新会话只读 · 模型=" + action.model + " · 任务=形成完整设计交接";
           case "develop" -> "Agent=" + ("agy".equals(action.client) ? "Antigravity" : "Claude Code")
-              + " · 调用方式=CLI 新会话 · 模型=" + action.model + " · 任务=仅在隔离副本开发，禁止提交";
+              + " · 调用方式=CLI 新会话 · 模型=" + action.model
+              + (action.revisionRound() >= 2
+                  ? " · 任务=受控修订第 " + action.revisionRound() + " 轮（仅针对复核确切阻断与受影响文件），禁止提交"
+                  : " · 任务=仅在隔离副本开发，禁止提交");
           case "review" -> "Agent=" + ("agy".equals(action.client) ? "Antigravity" : "Claude Code")
               + " · 调用方式=" + (useSplitReview ? "CLI 全新只读单会话（超限时严格分片独立会话）" : "CLI 全新只读单会话")
               + " · 模型=" + action.model + " · 任务=完整补丁独立复核";
@@ -2935,6 +3144,10 @@ public class ExternalAutonomyService {
       if (useSplitReview) command.add("--split-review");
       if (passConfirmRetry) command.add("--confirm-retry");
       if (action.designPlainRetry()) command.add("--design-plain-retry");
+      if (action.revisionRound() >= 2) {
+        command.add("--revision-round");
+        command.add(Integer.toString(action.revisionRound()));
+      }
     }
     Process process;
     try {
@@ -3161,10 +3374,441 @@ public class ExternalAutonomyService {
     }
   }
 
+  private Path revisionHandoffFile(Context context) {
+    return root.resolve("projects").resolve(context.projectId).resolve("runs").resolve(context.runId)
+        .resolve("autonomy-revision-handoff.json");
+  }
+
+  private boolean isExplicitlyHumanRejected(
+      Context context, JsonNode manifest, List<ExternalHubModels.DecisionView> decisions) {
+    if (ExternalHubService.hasExplicitHumanRejection(manifest, decisions)) {
+      return true;
+    }
+    return context != null
+        && context.state != null
+        && HUMAN_REJECTED.equals(context.state.path("reasonCode").asText(""));
+  }
+
+  private static void clearRevisionLoopState(ObjectNode state) {
+    if (state == null) return;
+    state.remove("revisionPhase");
+    state.remove("revisionBasePatchSha");
+    state.remove("activeRevisionRound");
+  }
+
+  private static ArrayNode ensureArray(ObjectNode parent, String field) {
+    JsonNode existing = parent.get(field);
+    if (existing instanceof ArrayNode arr) return arr;
+    return parent.putArray(field);
+  }
+
+  private static boolean arrayContains(JsonNode arr, String value) {
+    if (arr == null || !arr.isArray() || value == null || value.isBlank()) return false;
+    for (JsonNode item : arr) {
+      if (value.equals(item.asText(""))) return true;
+    }
+    return false;
+  }
+
+  private static void recordKnownPatchSha(ObjectNode state, String patchSha) {
+    if (state == null || patchSha == null || patchSha.isBlank()) return;
+    ArrayNode known = ensureArray(state, "knownPatchShas");
+    if (!arrayContains(known, patchSha)) {
+      known.add(patchSha);
+    }
+  }
+
+  private static String detectIntegrityMismatchFromGate(ExternalHubModels.Gate gate) {
+    return detectIntegrityMismatchFromGate(gate, false);
+  }
+
+  private static String detectIntegrityMismatchFromGate(
+      ExternalHubModels.Gate gate, boolean ignoreStaleReceipt) {
+    if (gate == null || gate.problems() == null) return "";
+    for (String p : gate.problems()) {
+      if (p == null) continue;
+      if (p.contains(CHUNK_MISSING) || p.contains("缺片") || p.contains("分片复核覆盖")) {
+        return CHUNK_MISSING;
+      }
+      if (p.contains(HANDOFF_MISMATCH) || p.contains("错配") || p.contains("复用了本任务")) {
+        return HANDOFF_MISMATCH;
+      }
+      if (p.contains(DIGEST_MISMATCH) || p.contains("摘要与实际字节不一致")
+          || (!ignoreStaleReceipt && p.contains("另一份补丁"))) {
+        return DIGEST_MISMATCH;
+      }
+    }
+    return "";
+  }
+
+  private boolean isStaleHistoryReceiptOnSplitEarlyBlock(
+      Context context, JsonNode manifest, ExternalHubModels.RunDetail detail, String patchSha) {
+    if (manifest == null || detail == null || detail.gate() == null
+        || patchSha == null || patchSha.isBlank()
+        || !patchSha.equals(detail.gate().patchSha256()) || hasPatchProblem(detail.gate())) {
+      return false;
+    }
+    JsonNode reviewStage = manifest.path("stages").path("review");
+    if ("awaiting_user".equals(manifest.path("state").asText(""))
+        || "done".equals(reviewStage.path("status").asText(""))
+        || (detail.review() != null && detail.review().present()
+            && patchSha.equals(detail.review().patchSha256()))) {
+      return false;
+    }
+    JsonNode latestPatch = latestArtifact(manifest, "patch");
+    JsonNode latestReceipt = latestArtifact(manifest, "receipt");
+    if (latestPatch == null || latestReceipt == null
+        || !patchSha.equals(latestPatch.path("sha256").asText(""))) {
+      return false;
+    }
+    Instant receiptAt = parseInstant(latestReceipt.path("createdAt").asText(""));
+    Instant patchAt = parseInstant(latestPatch.path("createdAt").asText(""));
+    return receiptAt != null && patchAt != null && receiptAt.isBefore(patchAt)
+        && (isMarkedSplitChangesRequested(reviewStage, patchSha)
+            || hasMarkedSplitChangesEvent(context, patchSha));
+  }
+
+  private boolean hasRecentEventWithReasonCode(Context context, String reasonCode, String sinceIso) {
+    if (reasonCode == null || reasonCode.isBlank()) return false;
+    Path eventsDir = root.resolve("projects").resolve(context.projectId).resolve("runs").resolve(context.runId)
+        .resolve("events");
+    if (!Files.isDirectory(eventsDir, LinkOption.NOFOLLOW_LINKS)) return false;
+    Instant since = parseInstant(sinceIso);
+    try (DirectoryStream<Path> files = Files.newDirectoryStream(eventsDir, "*.json")) {
+      for (Path file : files) {
+        JsonNode ev;
+        try {
+          ev = readJson(file, 256 * 1024);
+        } catch (IOException ignored) {
+          continue;
+        }
+        if (!"external".equals(ev.path("namespace").asText(""))
+            || !context.projectId.equals(ev.path("projectId").asText(""))
+            || !context.runId.equals(ev.path("runId").asText(""))) {
+          continue;
+        }
+        if (!reasonCode.equals(ev.path("reasonCode").asText(""))) {
+          continue;
+        }
+        if (since != null) {
+          Instant evTime = parseInstant(ev.path("time").asText(""));
+          if (evTime != null && evTime.isBefore(since.minusSeconds(2))) {
+            continue;
+          }
+        }
+        return true;
+      }
+    } catch (IOException ignored) {
+      return false;
+    }
+    return false;
+  }
+
+  private static String sha256Hex(String text) {
+    try {
+      return HexFormat.of().formatHex(
+          MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)));
+    } catch (NoSuchAlgorithmException e) {
+      throw new IllegalStateException("SHA-256 unavailable", e);
+    }
+  }
+
+  private static String computeRevisionHandoffDigest(
+      String projectId,
+      String runId,
+      int round,
+      String baseline,
+      String previousPatchSha256,
+      String previousReviewSha256,
+      List<ExternalHubModels.BlockerItem> blockers,
+      List<String> affectedFiles,
+      List<String> diffFiles) {
+    List<String> lines = new ArrayList<>();
+    lines.add("revision-handoff-v1");
+    lines.add(projectId);
+    lines.add(runId);
+    lines.add(Integer.toString(round));
+    lines.add(baseline);
+    lines.add(previousPatchSha256);
+    lines.add(previousReviewSha256 == null ? "" : previousReviewSha256);
+    lines.add("affected:" + String.join(",", affectedFiles));
+    lines.add("diff:" + String.join(",", diffFiles));
+    for (ExternalHubModels.BlockerItem b : blockers) {
+      lines.add("blocker:" + b.origin() + "|" + b.blockerKey() + "|" + b.filePath() + "|" + b.text());
+    }
+    return sha256Hex(String.join("\n", lines));
+  }
+
+  /**
+   * 复核阻断后进入受控自动修订止损闸门：
+   * 仅当未人工拒绝/终结、无完整性错配、存在隔离副本与确切阻断项、非重复补丁、阻断未重复卡死、未超自动修订轮数且预算充足时，
+   * 才写入最小精准退回交接包并启动下一轮受控修订；否则立即停止并说明清晰原因。
+   */
+  private void tryStartAutoRevision(
+      Context context,
+      JsonNode manifest,
+      ExternalHubModels.RunDetail existingDetail,
+      String patchSha,
+      String blockContextSummary)
+      throws IOException {
+    ObjectNode state = context.state;
+    ExternalHubModels.RunDetail detail = existingDetail;
+    if (detail == null) {
+      try {
+        detail = hubService.detail(context.projectId, context.runId, null);
+      } catch (ResponseStatusException e) {
+        pause(context, "review", blockContextSummary + "；但读取工单详情失败，已暂停等待人工处理", "CHANGES_REQUESTED");
+        return;
+      }
+    }
+    if (isExplicitlyHumanRejected(context, manifest, detail.decisions())) {
+      clearRevisionLoopState(state);
+      pause(context, "review", "该工单已被人工明确拒绝并终结，尊重拒绝决定，禁止擅自重启", HUMAN_REJECTED);
+      return;
+    }
+    String decidedState = validDecisionState(detail.decisions());
+    if (!decidedState.isEmpty()) {
+      clearRevisionLoopState(state);
+      pause(context, "review", "原工单已有用户最终决定（" + decidedState + "），自主调度不再执行", "USER_DECIDED");
+      return;
+    }
+    String integrityCode = detectIntegrityMismatchFromGate(
+        detail.gate(), isStaleHistoryReceiptOnSplitEarlyBlock(context, manifest, detail, patchSha));
+    if (!integrityCode.isEmpty()) {
+      clearRevisionLoopState(state);
+      pause(context, "review",
+          "复核存在完整性或交接异常（" + integrityCode + "），已停止推进，请人工核对" + problemSuffix(detail.gate()),
+          integrityCode);
+      return;
+    }
+
+    Path wtFile = worktreeFile(context);
+    if (!Files.isRegularFile(wtFile, LinkOption.NOFOLLOW_LINKS)) {
+      pause(context, "review",
+          blockContextSummary + "，请打开原工单查看复核意见并决定后续修改，未进入人工审批",
+          "CHANGES_REQUESTED");
+      return;
+    }
+    String baseline;
+    try {
+      JsonNode wt = readJson(wtFile, 262144);
+      baseline = wt.path("baseRevision").asText("");
+    } catch (IOException e) {
+      pause(context, "review",
+          blockContextSummary + "；隔离副本元数据不可读，已停止自动修订",
+          "CHANGES_REQUESTED");
+      return;
+    }
+    if (baseline.isBlank()) {
+      pause(context, "review",
+          blockContextSummary + "；隔离副本缺少基线记录，已停止自动修订",
+          "CHANGES_REQUESTED");
+      return;
+    }
+
+    List<ExternalHubModels.RevisionRecord> revisions =
+        detail.revisions() == null ? List.of() : detail.revisions();
+    ExternalHubModels.RevisionRecord currentRev = null;
+    ExternalHubModels.RevisionRecord prevBlockedRev = null;
+    for (ExternalHubModels.RevisionRecord r : revisions) {
+      if (patchSha != null && patchSha.equals(r.patchSha256())) {
+        currentRev = r;
+        break;
+      }
+      if (r.blockers() != null && !r.blockers().isEmpty()) {
+        prevBlockedRev = r;
+      }
+    }
+    if (currentRev == null || currentRev.blockers() == null || currentRev.blockers().isEmpty()) {
+      pause(context, "review",
+          blockContextSummary + "；未解析到确切 BLOCK 阻断项，已停止自动修订，请打开原工单人工核查复核意见",
+          "CHANGES_REQUESTED");
+      return;
+    }
+
+    if (arrayContains(state.path("revisedFromPatchShas"), patchSha)) {
+      clearRevisionLoopState(state);
+      pause(context, "review",
+          "已基于补丁（" + shortSha(patchSha) + "）执行过自动修订且未产生新差异（NO_NEW_DIFF），已停止自动重派",
+          NO_NEW_DIFF);
+      return;
+    }
+
+    Set<String> curKeys = new LinkedHashSet<>();
+    for (ExternalHubModels.BlockerItem b : currentRev.blockers()) {
+      curKeys.add(b.blockerKey());
+    }
+    ObjectNode blockerCounts = ensureObject(state, "blockerKeyCounts");
+    boolean repeatedBlocker = false;
+    List<String> repeatedTexts = new ArrayList<>();
+    if (prevBlockedRev != null && prevBlockedRev.blockers() != null && !prevBlockedRev.blockers().isEmpty()) {
+      Set<String> prevKeys = new LinkedHashSet<>();
+      for (ExternalHubModels.BlockerItem pb : prevBlockedRev.blockers()) {
+        prevKeys.add(pb.blockerKey());
+      }
+      if (curKeys.equals(prevKeys)
+          || (currentRev.legacyBlockerCount() > 0 && currentRev.resolvedBlockerCount() == 0)) {
+        repeatedBlocker = true;
+        for (ExternalHubModels.BlockerItem b : currentRev.blockers()) {
+          if ("LEGACY".equals(b.origin()) || prevKeys.contains(b.blockerKey())) {
+            repeatedTexts.add((b.filePath().isBlank() ? "" : b.filePath() + ": ") + b.text());
+          }
+        }
+      }
+    }
+    if (!repeatedBlocker) {
+      for (ExternalHubModels.BlockerItem b : currentRev.blockers()) {
+        if (blockerCounts.path(b.blockerKey()).asInt(0) >= 2) {
+          repeatedBlocker = true;
+          repeatedTexts.add((b.filePath().isBlank() ? "" : b.filePath() + ": ") + b.text());
+        }
+      }
+    }
+    if (repeatedBlocker) {
+      clearRevisionLoopState(state);
+      String summary = repeatedTexts.isEmpty()
+          ? "阻断项与上一轮完全一致"
+          : String.join("；", repeatedTexts.subList(0, Math.min(3, repeatedTexts.size())));
+      if (summary.length() > 220) {
+        summary = summary.substring(0, 218) + "…";
+      }
+      pause(context, "review",
+          "复核阻断项重复未收敛（REPEATED_BLOCKER：" + summary + "），已触发止损并停止自动修订，禁止无限重派",
+          REPEATED_BLOCKER);
+      return;
+    }
+
+    int usedRevisions = state.path("autoRevisionCount").asInt(0);
+    if (maxAutoRevisions <= 0 || usedRevisions >= maxAutoRevisions) {
+      clearRevisionLoopState(state);
+      pause(context, "review",
+          "已达到自动修订轮数上限（" + usedRevisions + "/" + Math.max(0, maxAutoRevisions)
+              + " 轮，MAX_REVISIONS_REACHED），已停止自动重派；请人工审阅修订谱系与阻断项",
+          MAX_REVISIONS_REACHED);
+      return;
+    }
+
+    ExternalHubModels.BudgetSnapshot snap;
+    try {
+      snap = hubService.budgetSnapshot(context.projectId, context.runId, allowedProject);
+    } catch (RuntimeException ignored) {
+      pause(context, "develop", "自动修订前预算检查异常，已停止自动重派", "BUDGET_CHECK_FAILED");
+      return;
+    }
+    if (snap != null && snap.configured() && !ExternalBudgetEvaluator.isStageAllowed(snap, "develop")) {
+      clearRevisionLoopState(state);
+      pauseForBudget(context, "develop", "develop", manifest, snap);
+      return;
+    }
+    if (maxRevisionTokens > 0L && snap != null && snap.countedUsageTokens() >= maxRevisionTokens) {
+      clearRevisionLoopState(state);
+      pause(context, "review",
+          "本单累计用量（" + snap.countedUsageTokens() + " Token）已达自动修订用量上限（"
+              + maxRevisionTokens + " Token，BUDGET_EXHAUSTED），已停止自动重派",
+          BUDGET_EXHAUSTED);
+      return;
+    }
+
+    int nextRound = Math.max(currentRev.round() + 1, usedRevisions + 2);
+    Set<String> affectedSet = new LinkedHashSet<>();
+    for (ExternalHubModels.BlockerItem b : currentRev.blockers()) {
+      if (b.filePath() != null && !b.filePath().isBlank()) {
+        affectedSet.add(b.filePath());
+      }
+    }
+    List<String> diffFiles = currentRev.diffFiles() == null ? List.of() : currentRev.diffFiles();
+    List<String> affectedFiles = affectedSet.isEmpty() ? diffFiles : List.copyOf(affectedSet);
+    String prevReviewSha = currentRev.reviewSha256() == null ? "" : currentRev.reviewSha256();
+    String handoffDigest = computeRevisionHandoffDigest(
+        context.projectId,
+        context.runId,
+        nextRound,
+        baseline,
+        patchSha,
+        prevReviewSha,
+        currentRev.blockers(),
+        affectedFiles,
+        diffFiles);
+
+    ObjectNode handoffDoc = mapper.createObjectNode();
+    handoffDoc.put("version", 1);
+    handoffDoc.put("projectId", context.projectId);
+    handoffDoc.put("runId", context.runId);
+    handoffDoc.put("round", nextRound);
+    handoffDoc.put("baseline", baseline);
+    handoffDoc.put("previousPatchSha256", patchSha);
+    handoffDoc.put("previousReviewSha256", prevReviewSha);
+    ArrayNode blockersNode = handoffDoc.putArray("blockers");
+    for (ExternalHubModels.BlockerItem b : currentRev.blockers()) {
+      ObjectNode bn = blockersNode.addObject();
+      bn.put("blockerKey", b.blockerKey());
+      bn.put("origin", b.origin());
+      bn.put("filePath", b.filePath());
+      bn.put("text", b.text());
+    }
+    ArrayNode affNode = handoffDoc.putArray("affectedFiles");
+    for (String f : affectedFiles) affNode.add(f);
+    ArrayNode diffNode = handoffDoc.putArray("diffFiles");
+    for (String f : diffFiles) diffNode.add(f);
+    handoffDoc.put("handoffDigest", handoffDigest);
+    handoffDoc.put("createdAt", Instant.now().toString());
+    writeJsonAtomic(revisionHandoffFile(context), handoffDoc);
+
+    state.put("autoRevisionCount", usedRevisions + 1);
+    ArrayNode revisedFrom = ensureArray(state, "revisedFromPatchShas");
+    if (!arrayContains(revisedFrom, patchSha)) {
+      revisedFrom.add(patchSha);
+    }
+    recordKnownPatchSha(state, patchSha);
+    for (ExternalHubModels.BlockerItem b : currentRev.blockers()) {
+      blockerCounts.put(b.blockerKey(), blockerCounts.path(b.blockerKey()).asInt(0) + 1);
+    }
+    state.put("activeRevisionRound", nextRound);
+    state.put("revisionPhase", "develop");
+    state.put("revisionBasePatchSha", patchSha);
+    state.put("currentStage", "develop");
+    state.put("status", "queued");
+    state.put("waitingOn", "hub");
+    state.put("reasonCode", "");
+    state.put("confirmRetry", false);
+    state.remove("retryStage");
+    state.remove("pauseId");
+    state.remove("pausedAt");
+    state.remove("pauseReason");
+    state.remove("budgetPause");
+    saveState(context);
+
+    event(context.projectId, context.runId, "develop", "meta",
+        "触发受控自动修订：第 " + nextRound + " 轮",
+        "已基于补丁 " + shortSha(patchSha) + " 的独立复核阻断（新增 " + currentRev.newBlockerCount()
+            + " / 遗留 " + currentRev.legacyBlockerCount() + "）生成最小精准退回交接包（仅含确切阻断与受影响文件 "
+            + affectedFiles.size() + " 个；已用自动修订 " + (usedRevisions + 1) + "/" + maxAutoRevisions
+            + " 轮；交接摘要 " + shortSha(handoffDigest) + "）。",
+        "");
+
+    if (neonOnly) {
+      start(context, new Action("develop", "develop", "agy", NEON_MODEL, UUID.randomUUID().toString(), false, nextRound), manifest);
+    } else {
+      boolean devFallback = ROUTE_FALLBACK.equals(state.path("routes").path("develop").asText(""));
+      start(context, new Action("develop", "develop", devFallback ? "agy" : "claude",
+          devFallback ? DEVELOP_FALLBACK_MODEL : developModel, UUID.randomUUID().toString(), false, nextRound), manifest);
+    }
+  }
+
   private record Action(
-      String action, String stage, String client, String model, String attemptId, boolean designPlainRetry) {
+      String action,
+      String stage,
+      String client,
+      String model,
+      String attemptId,
+      boolean designPlainRetry,
+      int revisionRound) {
     Action(String action, String stage, String client, String model, String attemptId) {
-      this(action, stage, client, model, attemptId, false);
+      this(action, stage, client, model, attemptId, false, 0);
+    }
+
+    Action(String action, String stage, String client, String model, String attemptId, boolean designPlainRetry) {
+      this(action, stage, client, model, attemptId, designPlainRetry, 0);
     }
   }
 
