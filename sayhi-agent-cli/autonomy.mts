@@ -105,6 +105,7 @@ export type WorktreeRecord = {
   projectId: string;
   runId: string;
   baseRevision: string;
+  workspacePaths?: string[];
   cwd: string;
   gitDir: string;
   commonDir: string;
@@ -877,6 +878,9 @@ export function loadWorktree(projectId: string, runId: string): WorktreeRecord |
     ) {
       return undefined;
     }
+    if (value.workspacePaths !== undefined && !isStringArray(value.workspacePaths)) {
+      delete value.workspacePaths;
+    }
     return value;
   } catch {
     return undefined;
@@ -1205,6 +1209,8 @@ export async function prepareWorktree(
     createdAt: new Date().toISOString(),
   };
   await verifyWorktree(record, project, gitBin);
+  const workspacePaths = await collectWorktreePaths(gitBin, record, project.projectId, manifest);
+  if (workspacePaths.length > 0) record.workspacePaths = workspacePaths;
   writeJson(worktreeFile(project.projectId, manifest.runId), record);
   return record;
 }
@@ -2322,4 +2328,40 @@ export function formatBudgetSnapshotLines(snap: RunBudgetSnapshot): string[] {
   lines.push(`  口径：${snap.accountingBasis.summaryText}`);
   lines.push(`  供应商 5h 限额（独立）：${snap.providerQuota5h.summaryText}`);
   return lines;
+}
+
+import { MAX_LS_TREE_BYTES, selectWorkspacePathsFromLsTree } from './workspace-index.mts';
+
+async function collectWorktreePaths(
+  gitBin: string,
+  record: WorktreeRecord,
+  projectId: string,
+  manifest: Manifest,
+): Promise<string[]> {
+  try {
+    const res = await gitWorktree(
+      gitBin,
+      record,
+      ['ls-tree', '-r', '-z', '--full-tree', record.baseRevision],
+      '',
+      MAX_LS_TREE_BYTES,
+    );
+    let design = '';
+    if (latestArtifact(manifest, 'design')) {
+      try {
+        design = artifactText(projectId, manifest.runId, manifest, 'design');
+      } catch {
+        design = '';
+      }
+    }
+    const contextText = design ? `${manifest.brief}\n${design}` : manifest.brief;
+    return selectWorkspacePathsFromLsTree(res.stdout, contextText, isSensitiveFilePath);
+  } catch {
+    return [];
+  }
+}
+
+// 只读复用既有敏感路径判定规则，供工作区路径索引等独立模块使用。
+export function isSensitiveWorktreePath(rel: string): boolean {
+  return isSensitiveFilePath(rel);
 }

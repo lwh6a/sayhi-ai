@@ -1237,7 +1237,10 @@ async function cmdRunStart(args: Args): Promise<void> {
     const launch: Launch = {
       client,
       bin,
-      prompt,
+      prompt:
+        autonomous && stage === 'develop' && worktree
+          ? attachWorkspacePathHintsToDevPrompt(prompt, worktree)
+          : prompt,
       stage,
       settings: REVIEW_SETTINGS,
       model: requestedModel ?? (client === 'agy' ? 'gemini-4-neon-high' : ''),
@@ -4229,4 +4232,12 @@ function receiptUsage(doc: Json): { usage: Json; tokens: Tokens } {
     note: 'total_tokens 不含缓存，已加 cache_read',
   });
   return { usage, tokens };
+}
+
+import { isSensitiveWorktreePath, type WorktreeRecord } from './autonomy.mts';
+import { appendWorkspacePathHints } from './workspace-index.mts';
+
+// 自主开发下发前瞬态追加隔离工作区安全路径提示（仅内存传给当前开发会话，不落盘、不改写原任务/设计/修订正文）。
+function attachWorkspacePathHintsToDevPrompt(prompt: string, worktree: WorktreeRecord): string {
+  return appendWorkspacePathHints(prompt, worktree.workspacePaths, isSensitiveWorktreePath, MAX_PROMPT_BYTES);
 }
