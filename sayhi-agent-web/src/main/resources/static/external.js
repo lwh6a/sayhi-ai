@@ -56,6 +56,10 @@
     preflight: null,
     preflightBusy: false,
     preflightReportOpen: true,
+    release: null,
+    releaseBusy: false,
+    releaseReportOpen: false,
+    releaseAutoLoadedKey: '',
     sortOrder: 'asc',
     pendingHash: '',
     typeFilter: 'all',
@@ -2539,6 +2543,10 @@
     state.preflight = null;
     state.preflightBusy = false;
     state.preflightReportOpen = true;
+    state.release = null;
+    state.releaseBusy = false;
+    state.releaseReportOpen = false;
+    state.releaseAutoLoadedKey = '';
     state.loading = false;
     state.queued = false;
     state.queuedForceFullLegacy = false;
@@ -2570,7 +2578,7 @@
   }
 
   function showLoading() {
-    var ids = ['summary', 'stages', 'approval', 'preflight', 'review', 'files'];
+    var ids = ['summary', 'stages', 'approval', 'preflight', 'release', 'review', 'files'];
     for (var i = 0; i < ids.length; i += 1) {
       var sec = qs(ids[i]);
       if (!sec) continue;
@@ -2586,7 +2594,7 @@
     clear(flow);
     flow.appendChild(el('li', 'empty', '正在整理执行经过…'));
     qs('eventCount').textContent = '';
-    var metas = ['approvalMeta', 'preflightMeta', 'diffMeta', 'reviewMeta', 'stagesMeta', 'filesMeta'];
+    var metas = ['approvalMeta', 'preflightMeta', 'releaseMeta', 'diffMeta', 'reviewMeta', 'stagesMeta', 'filesMeta'];
     for (var m = 0; m < metas.length; m += 1) {
       var mn = qs(metas[m]);
       if (mn) {
@@ -2924,6 +2932,10 @@
       render(d, aggregate);
       checkFrozen(d);
       checkRecoveryFrozen(d);
+      if (state.releaseAutoLoadedKey !== key && !state.releaseBusy) {
+        state.releaseAutoLoadedKey = key;
+        loadReleaseRecord(false);
+      }
       if (state.pendingHash) {
         var h = state.pendingHash;
         state.pendingHash = '';
@@ -3252,6 +3264,7 @@
     renderStages(d);
     renderApproval(d);
     renderPreflight(d);
+    renderRelease(d);
     appendEvents(evList);
     qs('timelineMode').textContent = (hasAggregate(aggregate) ? '主/子工单合并 · ' : '') +
       (state.sortOrder === 'asc' ? '从早到晚' : '最新在前');
@@ -5452,6 +5465,8 @@
       state.budgetFormOpen, state.budgetBusy, state.budgetHistoryOpen,
       state.budgetFeedback && state.budgetFeedback.runKey === state.runKey ? state.budgetFeedback : null,
       state.preflightBusy,
+      state.releaseBusy,
+      releaseSummarySig(d),
       d.stages, d.gate, d.review, d.decisions,
       ledgerSig(d.usage && d.usage.ledger),
       ledgerSig(aggregate && aggregate.usage && aggregate.usage.ledger),
@@ -5583,6 +5598,11 @@
       node.appendChild(bar);
 
       node.appendChild(buildHeroDigest(d, aggregate, sit, statusBadge));
+
+      var releaseStrip = renderReleaseSummaryStrip(d);
+      if (releaseStrip) {
+        node.appendChild(releaseStrip);
+      }
 
       if (targetInfo.hasPatch) {
         var idStrip = el('div', 'target-identity-strip');
@@ -8789,6 +8809,583 @@
       node.appendChild(repDet);
     });
   }
+
+  // ---------- SH-09 同源只读发布记录（直推主线 / PR · 审批与发布解耦 · 双轨证据） ----------
+
+  function isSafeGithubUrl(url) {
+    return typeof url === 'string' &&
+      /^https:\/\/github\.com\/[A-Za-z0-9][\w-]*\/[A-Za-z0-9][\w.-]*\/(?:pull\/[1-9]\d*|commit\/[a-f0-9]{40})$/.test(url);
+  }
+
+  function releaseApprovalTone(status) {
+    if (status === 'APPROVED') return 'done';
+    if (status === 'PENDING') return 'approval';
+    if (status === 'STALE') return 'quota';
+    if (status === 'REJECTED' || status === 'INVALID') return 'fail';
+    return 'archived';
+  }
+
+  function releaseLocalTone(status) {
+    if (status === 'MERGED_LOCALLY') return 'handoff';
+    if (status === 'UNKNOWN') return 'quota';
+    return 'archived';
+  }
+
+  function releaseRemoteTone(status, remoteSuccess) {
+    if (status === 'MERGED' && remoteSuccess === true) return 'done';
+    if (status === 'PUSHED' || status === 'PR_OPEN') return 'handoff';
+    if (status === 'UNAUTHORIZED' || status === 'MISMATCH' || status === 'CLOSED_UNMERGED') return 'fail';
+    if (status === 'UNVERIFIED' || status === 'STALE') return 'quota';
+    return 'archived';
+  }
+
+  function releaseAssocTone(status) {
+    if (status === 'LINKED') return 'done';
+    if (status === 'STALE') return 'quota';
+    if (status === 'REJECTED') return 'fail';
+    return 'archived';
+  }
+
+  function releaseCheckTone(status) {
+    if (status === 'VERIFIED') return 'done';
+    if (status === 'UNAUTHORIZED') return 'fail';
+    return 'quota';
+  }
+
+  function releaseSnapshotFor(d) {
+    var rel = (state.release && state.release.runKey === state.runKey) ? state.release : null;
+    var data = rel && rel.data ? rel.data : null;
+    var curPatch = (d && d.gate && d.gate.patchSha256) || '';
+    var curReview = (d && d.gate && d.gate.reviewSha256) || '';
+    var curDecCount = (d && d.decisions ? d.decisions.length : 0);
+    var isStale = !!(rel && data && (
+      rel.patchShaAtCheck !== curPatch ||
+      rel.reviewShaAtCheck !== curReview ||
+      rel.decisionCountAtCheck !== curDecCount
+    ));
+    return { rel: rel, data: data, isStale: isStale };
+  }
+
+  function releaseSummarySig(d) {
+    var snap = releaseSnapshotFor(d);
+    if (!snap.rel) return null;
+    var data = snap.data;
+    return [
+      snap.isStale,
+      snap.rel.error || '',
+      data ? [
+        data.checkedAt, data.lastVerifiedAt, data.route, data.targetRepo, data.targetBranch,
+        data.localCommitShort, data.remoteProgress, data.remoteSuccess,
+        data.approval && data.approval.status,
+        data.localMerge && data.localMerge.status,
+        data.pullRequest && [data.pullRequest.present, data.pullRequest.number, data.pullRequest.state, data.pullRequest.url],
+        data.association && data.association.status,
+        data.evidence && data.evidence.remote && data.evidence.remote.status,
+        data.evidence && data.evidence.differences ? data.evidence.differences.length : 0
+      ] : null
+    ];
+  }
+
+  function copyReleaseReportText(text) {
+    if (!text) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(
+        function () { setStatus('已复制同源中文发布记录报告', false); },
+        function () { setStatus('复制失败，请在下方报告区手动选择复制', true); }
+      );
+    } else {
+      setStatus('当前环境不支持剪贴板写入，请在下方报告区手动复制', true);
+    }
+  }
+
+  function downloadReleaseReportText(data) {
+    if (!data || !data.reportText) return;
+    try {
+      var blob = new Blob([data.reportText], { type: 'text/markdown;charset=utf-8' });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = 'release-record-' + String(data.shortRunId || 'report').replace(/[^A-Za-z0-9_-]+/g, '-') + '.md';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 30000);
+    } catch (e) {
+      setStatus('导出发布报告失败，可直接复制下方中文报告', true);
+    }
+  }
+
+  async function loadReleaseRecord(manual) {
+    var d = state.detail;
+    if (!d || !detailFresh(d) || state.releaseBusy) return;
+    var capturedGen = state.gen;
+    var capturedViewKey = state.activeViewKey;
+    var capturedRunKey = state.runKey;
+    var pid = state.projectId;
+    var rid = state.runId;
+    var patchAtCheck = (d.gate && d.gate.patchSha256) || '';
+    var reviewAtCheck = (d.gate && d.gate.reviewSha256) || '';
+    var decCountAtCheck = (d.decisions || []).length;
+
+    state.releaseBusy = true;
+    state.sigs.release = '';
+    state.sigs.summary = '';
+    renderRelease(d);
+    if (manual) {
+      setStatus('正在执行只读发布状态核查（不创建分支或 PR，不改原记录）…', false);
+    }
+    try {
+      var endpoint = '/api/external/projects/' + encodeURIComponent(pid) +
+        '/runs/' + encodeURIComponent(rid) + '/release';
+      var data = await api(endpoint);
+      if (capturedGen !== state.gen || capturedViewKey !== state.activeViewKey || capturedRunKey !== state.runKey) {
+        return;
+      }
+      state.release = {
+        runKey: capturedRunKey,
+        data: data,
+        error: '',
+        patchShaAtCheck: patchAtCheck,
+        reviewShaAtCheck: reviewAtCheck,
+        decisionCountAtCheck: decCountAtCheck
+      };
+      if (manual) {
+        setStatus('只读发布核查完成：远端进度「' + (data.remoteProgressLabel || data.remoteProgress) + '」· ' + clock(), false);
+      }
+    } catch (e) {
+      if (capturedGen !== state.gen || capturedViewKey !== state.activeViewKey || capturedRunKey !== state.runKey) {
+        return;
+      }
+      var msg = (e && (e.detail || e.message)) || '只读发布记录查询失败';
+      state.release = {
+        runKey: capturedRunKey,
+        data: null,
+        error: msg,
+        patchShaAtCheck: patchAtCheck,
+        reviewShaAtCheck: reviewAtCheck,
+        decisionCountAtCheck: decCountAtCheck
+      };
+      if (manual) {
+        setStatus('只读发布核查失败：' + msg, true);
+      }
+    } finally {
+      if (capturedGen === state.gen && capturedViewKey === state.activeViewKey) {
+        state.releaseBusy = false;
+        state.sigs.release = '';
+        state.sigs.summary = '';
+        if (state.detail) {
+          renderRelease(state.detail);
+          renderSummary(state.detail, state.aggregate, aggregateEventList(state.detail, state.aggregate));
+        }
+      }
+    }
+  }
+
+  function renderReleaseSummaryStrip(d) {
+    if (!detailFresh(d)) return null;
+    var snap = releaseSnapshotFor(d);
+    var data = snap.data;
+
+    var box = el('section', 'release-strip');
+    box.id = 'releaseSummaryStrip';
+    box.setAttribute('aria-label', '发布与远端状态速览（只读）');
+
+    var head = el('div', 'release-strip-head');
+    var titleWrap = el('div', 'release-strip-title-wrap');
+    titleWrap.appendChild(el('strong', 'release-strip-title', '发布状态一览（只读）'));
+    if (data) {
+      titleWrap.appendChild(el('span', 'chip', data.routeLabel || data.route));
+      if (data.targetRepo || data.targetBranch) {
+        titleWrap.appendChild(el('span', 'pill is-mono',
+          (data.targetRepo || '未登记仓库') + ' @ ' + (data.targetBranch || '未解析')));
+      }
+      if (snap.isStale) {
+        titleWrap.appendChild(el('span', 'pill tone-quota', '工单已变化，请重新核对'));
+      }
+    }
+    head.appendChild(titleWrap);
+
+    var acts = el('div', 'release-strip-actions');
+    var refreshBtn = el('button', 'btn-ghost is-xs', state.releaseBusy ? '核查中…' : '只读核对');
+    refreshBtn.type = 'button';
+    refreshBtn.disabled = !!state.releaseBusy;
+    refreshBtn.addEventListener('click', function () { loadReleaseRecord(true); });
+    acts.appendChild(refreshBtn);
+
+    var detailBtn = el('a', 'jump', '查看证据与明细 ↓');
+    detailBtn.href = '#release';
+    acts.appendChild(detailBtn);
+    head.appendChild(acts);
+    box.appendChild(head);
+
+    if (state.releaseBusy && !data) {
+      box.appendChild(el('div', 'release-strip-note', '正在从本机 Hub 只读核对审批、本地合入、远端目标分支与 PR 状态…'));
+      return box;
+    }
+    if (snap.rel && snap.rel.error && !data) {
+      box.appendChild(el('div', 'release-strip-note is-error', '只读发布记录暂不可用：' + snap.rel.error));
+      return box;
+    }
+    if (!data) {
+      box.appendChild(el('div', 'release-strip-note', '点击「只读核对」查看审批、本地合入、远端进度、PR 状态及双轨证据来源。'));
+      return box;
+    }
+
+    var pills = el('div', 'release-strip-pills');
+
+    // 1. 是否已审批
+    var ap = data.approval || {};
+    var p1 = el('div', 'release-mini-cell');
+    p1.appendChild(el('span', 'release-mini-k', '是否已审批'));
+    p1.appendChild(el('span', 'pill tone-' + releaseApprovalTone(ap.status), ap.statusLabel || ap.status || '未知'));
+    pills.appendChild(p1);
+
+    // 2. 是否已本地合入
+    var lm = data.localMerge || {};
+    var p2 = el('div', 'release-mini-cell');
+    p2.appendChild(el('span', 'release-mini-k', '是否已本地合入'));
+    p2.appendChild(el('span', 'pill tone-' + releaseLocalTone(lm.status),
+      (lm.statusLabel || lm.status || '未知') + (data.localCommitShort ? (' · ' + data.localCommitShort) : '')));
+    pills.appendChild(p2);
+
+    // 3. 远端目标分支进度
+    var p3 = el('div', 'release-mini-cell');
+    p3.appendChild(el('span', 'release-mini-k', '远端实际进度'));
+    p3.appendChild(el('span', 'pill tone-' + releaseRemoteTone(data.remoteProgress, data.remoteSuccess),
+      data.remoteProgressLabel || data.remoteProgress || '未核实'));
+    pills.appendChild(p3);
+
+    // 4. PR 进展
+    var pr = data.pullRequest || {};
+    var p4 = el('div', 'release-mini-cell');
+    p4.appendChild(el('span', 'release-mini-k', 'PR 进度'));
+    if (pr.present && pr.number) {
+      var prTone = pr.state === 'MERGED' && data.remoteSuccess ? 'done'
+        : ((pr.state === 'OPEN' || pr.state === 'DRAFT') ? 'handoff'
+          : (pr.state === 'CLOSED_UNMERGED' ? 'fail' : 'quota'));
+      var prRow = el('span', 'release-mini-inline');
+      prRow.appendChild(el('span', 'pill tone-' + prTone, '#' + num(pr.number) + ' · ' + (pr.stateLabel || pr.state)));
+      if (isSafeGithubUrl(pr.url)) {
+        var prLink = el('a', 'jump', 'GitHub ↗');
+        prLink.href = pr.url;
+        prLink.target = '_blank';
+        prLink.rel = 'noopener noreferrer';
+        prRow.appendChild(prLink);
+      }
+      p4.appendChild(prRow);
+    } else {
+      p4.appendChild(el('span', 'pill tone-archived', pr.stateLabel || '直推主线（无 PR）'));
+    }
+    pills.appendChild(p4);
+    box.appendChild(pills);
+
+    // 证据来源、核对时间与差异速览
+    var ev = data.evidence || {};
+    var locEv = ev.local || {};
+    var remEv = ev.remote || {};
+    var diffs = Array.isArray(ev.differences) ? ev.differences : [];
+    var footBits = [
+      '本地证据：' + (locEv.source || '本地 Git / 预检'),
+      '远端核查：' + (remEv.statusLabel || remEv.status || '未核实') + (remEv.source ? ('（' + remEv.source + '）') : ''),
+      '最后核对：' + (data.lastVerifiedAt ? shortTime(data.lastVerifiedAt) : '—')
+    ];
+    box.appendChild(el('div', 'release-strip-foot', footBits.join(' · ')));
+
+    if (diffs.length > 0) {
+      box.appendChild(el('div', 'release-strip-diff',
+        '证据差异（' + num(diffs.length) + ' 项）：' + diffs[0]));
+    }
+    return box;
+  }
+
+  function renderRelease(d) {
+    var card = qs('release');
+    if (!card) return;
+    var body = card.querySelector('.body');
+    var meta = qs('releaseMeta');
+    if (!detailFresh(d)) {
+      if (meta) { meta.textContent = '读取中…'; meta.className = 'drawer-meta'; }
+      renderIfChanged('release', 'stale', body, function (node) {
+        node.appendChild(el('p', 'empty', '正在读取工单状态…'));
+      });
+      return;
+    }
+
+    var snap = releaseSnapshotFor(d);
+    var rel = snap.rel;
+    var data = snap.data;
+    var isStale = snap.isStale;
+
+    if (meta) {
+      meta.className = 'drawer-meta';
+      if (state.releaseBusy) {
+        meta.textContent = '正在执行只读核查（本地证据 + 远端状态）…';
+        meta.className = 'drawer-meta tone-handoff';
+      } else if (rel && rel.error) {
+        meta.textContent = '核查失败 · 点击重试';
+        meta.className = 'drawer-meta tone-fail';
+      } else if (data) {
+        var rTone = releaseRemoteTone(data.remoteProgress, data.remoteSuccess);
+        meta.textContent = (isStale ? '旧快照已失效 · ' : '') +
+          '远端：' + (data.remoteProgressLabel || data.remoteProgress) +
+          ' · 本地：' + ((data.localMerge && data.localMerge.statusLabel) || '未知') +
+          (data.lastVerifiedAt ? (' · 核对于 ' + shortTime(data.lastVerifiedAt)) : '');
+        meta.className = 'drawer-meta tone-' + (isStale ? 'quota' : rTone);
+      } else {
+        meta.textContent = '待核对 · 直推主线 / PR 同源只读视图';
+      }
+    }
+
+    var sig = JSON.stringify([
+      state.releaseBusy,
+      state.releaseReportOpen,
+      isStale,
+      rel ? [rel.error, data && data.checkedAt, data && data.lastVerifiedAt, data && data.remoteProgress, data && data.localCommit] : null,
+      d.gate && d.gate.patchSha256,
+      d.gate && d.gate.reviewSha256,
+      (d.decisions || []).length
+    ]);
+    renderIfChanged('release', sig, body, function (node) {
+      var bar = el('div', 'preflight-toolbar');
+      var triggerBtn = el('button', 'btn-primary',
+        state.releaseBusy ? '只读核查中…' : (data ? '重新核对发布状态（只读）' : '查询只读发布记录'));
+      triggerBtn.type = 'button';
+      triggerBtn.disabled = !!state.releaseBusy;
+      triggerBtn.addEventListener('click', function () { loadReleaseRecord(true); });
+      bar.appendChild(triggerBtn);
+
+      if (data && data.reportText) {
+        var copyBtn = el('button', 'btn-ghost', '复制同一份中文报告');
+        copyBtn.type = 'button';
+        copyBtn.addEventListener('click', function () { copyReleaseReportText(data.reportText); });
+        bar.appendChild(copyBtn);
+
+        var dlBtn = el('button', 'btn-ghost', '导出中文报告 (.md)');
+        dlBtn.type = 'button';
+        dlBtn.addEventListener('click', function () { downloadReleaseReportText(data); });
+        bar.appendChild(dlBtn);
+      }
+      bar.appendChild(el('span', 'preflight-readonly-tag', '仅只读查询与核查 · 不建分支 / 不建 PR / 不推送 / 不发布 / 不改原记录'));
+      node.appendChild(bar);
+
+      if (rel && rel.error) {
+        node.appendChild(el('p', 'warn', '只读发布记录查询未完成：' + rel.error));
+      }
+
+      if (!data) {
+        node.appendChild(el('p', 'empty',
+          '点击「查询只读发布记录」将从本机 Hub 获取与工作台同源的只读发布记录：分别核对外部审批、本地主线合入、登记目标范围内的远端进度、PR 状态与显式关联的内部发布回执。'));
+        return;
+      }
+
+      if (isStale) {
+        node.appendChild(el('div', 'preflight-stale-banner',
+          '检测到工单补丁、复核或审批决定已发生变化，下方旧发布记录快照已失效，请点击「重新核对发布状态（只读）」刷新。'));
+      }
+
+      // 四维第一眼卡片：审批 | 本地合入 | 远端实际进度 | PR 进度
+      var ap = data.approval || {};
+      var lm = data.localMerge || {};
+      var pr = data.pullRequest || {};
+      var ev = data.evidence || {};
+      var locEv = ev.local || {};
+      var remEv = ev.remote || {};
+      var assoc = data.association || {};
+      var diffs = Array.isArray(ev.differences) ? ev.differences : [];
+
+      var kpiGrid = el('div', 'release-kpi-grid');
+
+      var kAp = el('div', 'release-kpi tone-' + releaseApprovalTone(ap.status));
+      kAp.appendChild(el('div', 'release-kpi-k', '1. 是否已审批'));
+      kAp.appendChild(el('div', 'release-kpi-v', ap.statusLabel || ap.status || '未知'));
+      kAp.appendChild(el('div', 'release-kpi-sub', ap.detail || ''));
+      kAp.appendChild(el('div', 'release-kpi-notice', ap.independenceNotice || '审批通过并不代表发布完成。'));
+      kpiGrid.appendChild(kAp);
+
+      var kLoc = el('div', 'release-kpi tone-' + releaseLocalTone(lm.status));
+      kLoc.appendChild(el('div', 'release-kpi-k', '2. 是否已本地合入'));
+      kLoc.appendChild(el('div', 'release-kpi-v', lm.statusLabel || lm.status || '未知'));
+      kLoc.appendChild(el('div', 'release-kpi-sub',
+        (data.localCommitShort ? ('本地提交：' + data.localCommitShort + ' · ') : '') + (lm.detail || '')));
+      kpiGrid.appendChild(kLoc);
+
+      var kRem = el('div', 'release-kpi tone-' + releaseRemoteTone(data.remoteProgress, data.remoteSuccess));
+      kRem.appendChild(el('div', 'release-kpi-k', '3. 远端目标分支进度'));
+      kRem.appendChild(el('div', 'release-kpi-v', data.remoteProgressLabel || data.remoteProgress || '未核实'));
+      kRem.appendChild(el('div', 'release-kpi-sub', remEv.summary || ''));
+      kpiGrid.appendChild(kRem);
+
+      var prTone = pr.present
+        ? (pr.state === 'MERGED' && data.remoteSuccess ? 'done'
+          : ((pr.state === 'OPEN' || pr.state === 'DRAFT') ? 'handoff'
+            : (pr.state === 'CLOSED_UNMERGED' ? 'fail' : 'quota')))
+        : 'archived';
+      var kPr = el('div', 'release-kpi tone-' + prTone);
+      kPr.appendChild(el('div', 'release-kpi-k', '4. PR 进展'));
+      kPr.appendChild(el('div', 'release-kpi-v',
+        pr.present && pr.number ? ('#' + num(pr.number) + ' · ' + (pr.stateLabel || pr.state)) : (pr.stateLabel || '直推主线（无 PR）')));
+      kPr.appendChild(el('div', 'release-kpi-sub', pr.detail || ''));
+      if (pr.present && isSafeGithubUrl(pr.url)) {
+        var prA = el('a', 'jump', '打开可核实 PR 链接 ↗');
+        prA.href = pr.url;
+        prA.target = '_blank';
+        prA.rel = 'noopener noreferrer';
+        kPr.appendChild(prA);
+      }
+      kpiGrid.appendChild(kPr);
+      node.appendChild(kpiGrid);
+
+      // 路线与目标详情
+      var targetPairs = [
+        ['发布路线', (data.routeLabel || data.route) + '（' + (data.route || 'UNKNOWN') + '）'],
+        ['目标仓库', data.targetRepo || '未登记单一 GitHub 仓库'],
+        ['目标分支', data.targetBranch || '未解析'],
+        ['本地提交', data.localCommit ? (data.localCommitShort + '（' + data.localCommit + '）') : '无'],
+        ['远端目标 HEAD', remEv.remoteTargetHeadSha ? (short(remEv.remoteTargetHeadSha) + '（' + remEv.remoteTargetHeadSha + '）') : '未获取'],
+        ['最后核对时间', data.lastVerifiedAt ? (timeOf(data.lastVerifiedAt) + ' 北京时间') : '—']
+      ];
+      if (pr.present && pr.mergeCommit) {
+        targetPairs.push(['PR 合入提交', short(pr.mergeCommit) + '（' + pr.mergeCommit + '）']);
+      }
+      node.appendChild(dl(targetPairs));
+
+      // 差异醒目提示
+      if (diffs.length > 0) {
+        var diffBox = el('div', 'release-diff-box');
+        diffBox.appendChild(el('strong', null, '本地证据与远端证据差异（共 ' + num(diffs.length) + ' 项 · 绝不以本地推断远端）'));
+        var diffUl = el('ul', 'problems');
+        for (var di = 0; di < diffs.length; di += 1) {
+          diffUl.appendChild(el('li', null, diffs[di]));
+        }
+        diffBox.appendChild(diffUl);
+        node.appendChild(diffBox);
+      }
+
+      if (Array.isArray(data.warnings) && data.warnings.length > 0) {
+        for (var wi = 0; wi < data.warnings.length; wi += 1) {
+          node.appendChild(el('p', 'warn', data.warnings[wi]));
+        }
+      }
+
+      // 四元组显式关联面板
+      node.appendChild(el('h3', null, '内部开发发布回执显式关联（四元组校验）'));
+      var assocCard = el('div', 'release-assoc-card');
+      var assocTop = el('div', 'release-assoc-top');
+      assocTop.appendChild(el('span', 'pill tone-' + releaseAssocTone(assoc.status), assoc.statusLabel || assoc.status || '未关联'));
+      assocTop.appendChild(el('span', 'chip', '项目：' + (assoc.projectMatched ? '匹配' : '未匹配')));
+      assocTop.appendChild(el('span', 'chip', '工单：' + (assoc.ticketMatched ? '匹配' : '未匹配')));
+      assocTop.appendChild(el('span', 'chip', '精确版本：' + (assoc.versionMatched ? '匹配' : '未匹配')));
+      assocTop.appendChild(el('span', 'chip', '目标校验来源：' + (assoc.targetSourceMatched ? '匹配' : '未匹配')));
+      if (assoc.receiptRef) {
+        assocTop.appendChild(el('span', 'pill is-mono', assoc.receiptRef));
+      }
+      assocCard.appendChild(assocTop);
+      assocCard.appendChild(el('p', 'release-assoc-reason', assoc.reason || ''));
+      node.appendChild(assocCard);
+
+      // 双轨证据面板：本地证据 vs 远端只读核查证据
+      node.appendChild(el('h3', null, '证据来源（本地证据与远端核查分离展示）'));
+      var evGrid = el('div', 'release-evidence-grid');
+
+      var locCard = el('div', 'release-ev-card');
+      var locHead = el('div', 'release-ev-head');
+      locHead.appendChild(el('strong', null, '本地证据'));
+      locHead.appendChild(el('span', 'chip', locEv.observedAt ? ('观测于 ' + shortTime(locEv.observedAt)) : '本地只读'));
+      locCard.appendChild(locHead);
+      locCard.appendChild(el('div', 'release-ev-source', '来源：' + (locEv.source || '—')));
+      locCard.appendChild(el('p', 'release-ev-summary', locEv.summary || ''));
+      if (Array.isArray(locEv.facts) && locEv.facts.length > 0) {
+        var locUl = el('ul', 'release-ev-facts');
+        for (var lf = 0; lf < locEv.facts.length; lf += 1) {
+          locUl.appendChild(el('li', null, locEv.facts[lf]));
+        }
+        locCard.appendChild(locUl);
+      }
+      evGrid.appendChild(locCard);
+
+      var remCard = el('div', 'release-ev-card');
+      var remHead = el('div', 'release-ev-head');
+      remHead.appendChild(el('strong', null, '远端只读核查证据'));
+      remHead.appendChild(el('span', 'pill tone-' + releaseCheckTone(remEv.status), remEv.statusLabel || remEv.status || '未核实'));
+      remCard.appendChild(remHead);
+      remCard.appendChild(el('div', 'release-ev-source',
+        '来源：' + (remEv.source || '—') + (remEv.lastVerifiedAt ? (' · 核对于 ' + timeOf(remEv.lastVerifiedAt)) : '')));
+      remCard.appendChild(el('p', 'release-ev-summary', remEv.summary || ''));
+      if (remEv.failureReason) {
+        remCard.appendChild(el('p', 'warn', '无法核查/受限原因：' + remEv.failureReason));
+      }
+      if (Array.isArray(remEv.facts) && remEv.facts.length > 0) {
+        var remUl = el('ul', 'release-ev-facts');
+        for (var rf = 0; rf < remEv.facts.length; rf += 1) {
+          remUl.appendChild(el('li', null, remEv.facts[rf]));
+        }
+        remCard.appendChild(remUl);
+      }
+      evGrid.appendChild(remCard);
+      node.appendChild(evGrid);
+
+      // 逐提交远端核实表（支持历史提交 c198faf / 3815109 / 3bf0b8c 等逐笔区分本地与远端证据）
+      var checks = Array.isArray(remEv.commitChecks) ? remEv.commitChecks : [];
+      if (checks.length > 0) {
+        node.appendChild(el('h3', null, '本地合入提交的远端核实明细（共 ' + num(checks.length) + ' 笔）'));
+        var cWrap = el('div', 'table-wrap');
+        var cTable = el('table');
+        var cHead = el('thead');
+        var cHr = el('tr');
+        ['本地提交', '提交说明', '远端核实结论', '可核实链接', '核查说明'].forEach(function (h) {
+          var th = el('th', null, h);
+          th.scope = 'col';
+          cHr.appendChild(th);
+        });
+        cHead.appendChild(cHr);
+        cTable.appendChild(cHead);
+        var cBody = el('tbody');
+        for (var ci = 0; ci < checks.length; ci += 1) {
+          var ck = checks[ci];
+          var ctr = el('tr');
+          var td0 = el('td', 'mono-cell', ck.shortSha || short(ck.sha));
+          td0.setAttribute('data-label', '本地提交');
+          var td1 = el('td', null, ck.subject || '—');
+          td1.setAttribute('data-label', '提交说明');
+          var td2 = el('td');
+          td2.setAttribute('data-label', '远端核实结论');
+          td2.appendChild(el('span', 'pill tone-' + releaseRemoteTone(ck.status, ck.verifiedOnRemoteTarget),
+            ck.statusLabel || ck.status));
+          var td3 = el('td');
+          td3.setAttribute('data-label', '可核实链接');
+          if (isSafeGithubUrl(ck.commitUrl)) {
+            var ca = el('a', 'jump', 'GitHub Commit ↗');
+            ca.href = ck.commitUrl;
+            ca.target = '_blank';
+            ca.rel = 'noopener noreferrer';
+            td3.appendChild(ca);
+          } else {
+            td3.textContent = '—';
+          }
+          var td4 = el('td', null, ck.detail || '');
+          td4.setAttribute('data-label', '核查说明');
+          ctr.appendChild(td0);
+          ctr.appendChild(td1);
+          ctr.appendChild(td2);
+          ctr.appendChild(td3);
+          ctr.appendChild(td4);
+          cBody.appendChild(ctr);
+        }
+        cTable.appendChild(cBody);
+        cWrap.appendChild(cTable);
+        node.appendChild(cWrap);
+      }
+
+      node.appendChild(el('p', 'preflight-readonly-note', data.readOnlyStatement || ''));
+
+      var relRepDet = el('details', 'fold preflight-report-fold');
+      relRepDet.open = !!state.releaseReportOpen;
+      relRepDet.appendChild(el('summary', null, '完整中文发布报告（与本机 Hub 单一事实源完全一致）'));
+      relRepDet.addEventListener('toggle', function () { state.releaseReportOpen = relRepDet.open; });
+      relRepDet.appendChild(el('pre', 'text preflight-report', data.reportText || ''));
+      node.appendChild(relRepDet);
+    });
+  }
   // ---------- 审批 ----------
 
   function showDialog() {
@@ -9152,7 +9749,10 @@
     });
     qs('refresh').addEventListener('click', function () {
       if (state.viewMode === 'inbox') loadInbox(true);
-      else if (state.viewMode === 'detail') loadDetail(false);
+      else if (state.viewMode === 'detail') {
+        loadDetail(false);
+        loadReleaseRecord(true);
+      }
     });
     qs('sortToggle').addEventListener('click', function () {
       state.sortOrder = state.sortOrder === 'asc' ? 'desc' : 'asc';

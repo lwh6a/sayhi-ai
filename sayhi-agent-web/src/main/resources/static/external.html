@@ -31,6 +31,7 @@
     <a href="#timeline">执行经过</a>
     <a href="#approval">人工审批</a>
     <a href="#preflight">交付预检</a>
+    <a href="#release">发布记录</a>
     <a href="#diff">代码改动</a>
     <a href="#review">独立复核</a>
     <a href="#stages">用量明细</a>
@@ -116,6 +117,16 @@
       <summary>
         <span class="drawer-title">交付预检（只读）</span>
         <span class="drawer-meta" id="preflightMeta">未执行 · 按当前实时主线核对</span>
+      </summary>
+      <div class="body drawer-body"></div>
+    </details>
+  </section>
+
+  <section class="card drawer-card" id="release">
+    <details class="section-details" data-section="release">
+      <summary>
+        <span class="drawer-title">发布记录与远端状态（只读）</span>
+        <span class="drawer-meta" id="releaseMeta">待核对 · 直推主线 / PR 同源只读视图</span>
       </summary>
       <div class="body drawer-body"></div>
     </details>

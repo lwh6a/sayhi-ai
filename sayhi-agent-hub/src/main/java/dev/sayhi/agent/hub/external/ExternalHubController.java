@@ -32,20 +32,29 @@ public class ExternalHubController {
   private final ExternalQueueService queueService;
   private final ExternalAutonomyService autonomyService;
   private final ExternalDeliveryPreflightService preflightService;
+  private final ExternalReleaseRecordService releaseRecordService;
 
   public ExternalHubController(ExternalHubService service) {
-    this(service, null, null, null);
+    this(service, null, null, null, null);
   }
 
   public ExternalHubController(ExternalHubService service, ExternalQueueService queueService) {
-    this(service, queueService, null, null);
+    this(service, queueService, null, null, null);
   }
 
   public ExternalHubController(
       ExternalHubService service,
       ExternalQueueService queueService,
       ExternalAutonomyService autonomyService) {
-    this(service, queueService, autonomyService, null);
+    this(service, queueService, autonomyService, null, null);
+  }
+
+  public ExternalHubController(
+      ExternalHubService service,
+      ExternalQueueService queueService,
+      ExternalAutonomyService autonomyService,
+      ExternalDeliveryPreflightService preflightService) {
+    this(service, queueService, autonomyService, preflightService, null);
   }
 
   @Autowired
@@ -53,11 +62,13 @@ public class ExternalHubController {
       ExternalHubService service,
       @Autowired(required = false) ExternalQueueService queueService,
       @Autowired(required = false) ExternalAutonomyService autonomyService,
-      @Autowired(required = false) ExternalDeliveryPreflightService preflightService) {
+      @Autowired(required = false) ExternalDeliveryPreflightService preflightService,
+      @Autowired(required = false) ExternalReleaseRecordService releaseRecordService) {
     this.service = service;
     this.queueService = queueService;
     this.autonomyService = autonomyService;
     this.preflightService = preflightService;
+    this.releaseRecordService = releaseRecordService;
   }
 
   /** 仅允许本机回环 Host 与实际来源，且带 Origin 时必须同源。 */
@@ -240,6 +251,34 @@ public class ExternalHubController {
       throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "交付预检服务不可用");
     }
     return preflightService.preflight(projectId, runId).reportText();
+  }
+
+  /** SH-09 只读发布记录（本机 Hub 与工作台同源；严格只读，不建分支、不建 PR、不推送、不修改原记录）。 */
+  @GetMapping("/api/external/projects/{projectId}/runs/{runId}/release")
+  public ExternalReleaseRecordModels.ReleaseRecord releaseRecord(
+      HttpServletRequest request,
+      @PathVariable String projectId,
+      @PathVariable String runId) {
+    guard(request);
+    if (releaseRecordService == null) {
+      throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "只读发布记录服务不可用");
+    }
+    return releaseRecordService.releaseRecord(projectId, runId);
+  }
+
+  /** SH-09 只读发布记录同源中文报告（纯文本输出）。 */
+  @GetMapping(
+      value = "/api/external/projects/{projectId}/runs/{runId}/release/report",
+      produces = "text/plain;charset=UTF-8")
+  public String releaseRecordReport(
+      HttpServletRequest request,
+      @PathVariable String projectId,
+      @PathVariable String runId) {
+    guard(request);
+    if (releaseRecordService == null) {
+      throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "只读发布记录服务不可用");
+    }
+    return releaseRecordService.releaseRecord(projectId, runId).reportText();
   }
 
   @PostMapping("/api/external/projects/{projectId}/runs/{runId}/decisions")
