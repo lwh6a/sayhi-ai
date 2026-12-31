@@ -50,6 +50,7 @@ public class FeishuBridge {
     private final HubAuthority authority;
     private final FeishuChannel channel;
     private final FeishuDevelopment development;
+    private final FeishuTicketProgress ticketProgress;
     private final TransactionTemplate transactions;
     private final boolean collabNotices;
     private final String web;
@@ -58,6 +59,7 @@ public class FeishuBridge {
 
     public FeishuBridge(ProjectProperties project, ObjectMapper json, JdbcTemplate db, AgentBot bot,
                          RunRepository runs, RunManager manager, HubAuthority authority, FeishuDevelopment development,
+                         FeishuTicketProgress ticketProgress,
                          TransactionTemplate transactions,
                          @Value("${sayhi.hub.feishu.app-id}") String appId,
                          @Value("${sayhi.hub.feishu.app-secret}") String secret,
@@ -79,6 +81,7 @@ public class FeishuBridge {
         this.manager = manager;
         this.authority = authority;
         this.development = development;
+        this.ticketProgress = ticketProgress;
         this.transactions = transactions;
         this.channel = appId.isBlank() || secret.isBlank() ? null : new FeishuChannel(appId, secret, json, this::receive);
     }
@@ -175,6 +178,12 @@ public class FeishuBridge {
             return;
         }
         try {
+            // SH-10 只读工单进度查询：群与成员授权沿用上面的原有判定；不属于本命令形态的消息完全按原行为处理。
+            String progress = ticketProgress.reply(item.message().text());
+            if (progress != null) {
+                notice(item, progress);
+                return;
+            }
             if (item.message().text() != null) submit(item);
             else if ("DEVELOP".equals(item.delivery()) || "DEV_REPLY".equals(item.delivery())) deliverDevelopment(item);
             else deliver(item);
