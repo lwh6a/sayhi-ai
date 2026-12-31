@@ -220,6 +220,17 @@ public class ExternalHubController {
     return autonomyService.executeRecovery(projectId, runId, body);
   }
 
+  /** SH-21 派单前只读就绪查询：以运行中服务的实际配置与派发选择为准，不派发、不触发模型、不创建工单。 */
+  @GetMapping("/api/external/autonomy/readiness")
+  public ExternalAutonomyReadinessModels.AutonomyReadiness autonomyReadiness(HttpServletRequest request) {
+    guard(request);
+    rejectOverrideQueryParams(request);
+    if (autonomyService == null) {
+      throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "自主调度就绪查询服务不可用");
+    }
+    return autonomyService.readiness();
+  }
+
   /** SH-05 单工单软预算只读快照：不改写额度、不触发调用。 */
   @GetMapping("/api/external/projects/{projectId}/runs/{runId}/budget")
   public ExternalHubModels.BudgetSnapshot budget(

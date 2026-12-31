@@ -126,6 +126,7 @@ public class ExternalAutonomyService {
   private final boolean neonOnly;
   private ExternalAutonomyRouteMatrix routeMatrix = ExternalAutonomyRouteMatrix.disabled();
   private String mcodeBin = "";
+  private String revisionRouteSource = ExternalAutonomyReadinessModels.SOURCE_DEVELOP;
   private final Map<String, Context> contexts = new HashMap<>();
   private final Set<String> evaluatedHistoricalRechecks = new HashSet<>();
   @Value("${sayhi.hub.autonomy.recheck-design-run-id:}")
@@ -224,6 +225,18 @@ public class ExternalAutonomyService {
     if (routeMatrix.usesMcode()) {
       mcodeBin = clean(environment.getProperty("sayhi.hub.autonomy.mcode-bin"));
     }
+    revisionRouteSource = readRevisionRouteSource(environment);
+  }
+
+  /** 只记录修订阶段配置项是否成对出现，供只读就绪查询说明继承来源；不保留也不回显任何配置原文。 */
+  private static String readRevisionRouteSource(Environment environment) {
+    String client = clean(environment.getProperty("sayhi.hub.autonomy.stage-revision-client"));
+    String model = clean(environment.getProperty("sayhi.hub.autonomy.stage-revision-model"));
+    if (client.isEmpty() && model.isEmpty()) return ExternalAutonomyReadinessModels.SOURCE_DEVELOP;
+    if (client.isEmpty() || model.isEmpty()) {
+      return ExternalAutonomyReadinessModels.SOURCE_STAGE_REVISION_INCOMPLETE;
+    }
+    return ExternalAutonomyReadinessModels.SOURCE_STAGE_REVISION;
   }
 
   private static String clean(String value) {
@@ -231,37 +244,154 @@ public class ExternalAutonomyService {
   }
 
   private String configurationProblem() {
-    if (!enabled || !hubService.isEnabled()) return "自主调度未明确启用或 standalone 数据目录不可用";
-    if (!ID.matcher(allowedProject).matches()) return "未配置唯一的 sayhi.hub.autonomy.project-id";
+    ConfigIssue issue = configIssue();
+    return issue == null ? "" : issue.reason();
+  }
+
+  /**
+   * 派发前的静态配置与依赖校验（纯只读）。reason 与原有文案、判定顺序逐字一致，
+   * category 与 nextStep 仅供 SH-21 只读就绪查询展示，不参与任何派发判定。
+   */
+  private ConfigIssue configIssue() {
+    if (!enabled || !hubService.isEnabled()) {
+      return new ConfigIssue(
+          ExternalAutonomyReadinessModels.ISSUE_SERVICE_DISABLED,
+          "自主调度未明确启用或 standalone 数据目录不可用",
+          "确认本机以 standalone 模式启动、外部数据目录可用并显式开启自主调度开关，然后重启 Hub");
+    }
+    if (!ID.matcher(allowedProject).matches()) {
+      return new ConfigIssue(
+          ExternalAutonomyReadinessModels.ISSUE_PROJECT_NOT_CONFIGURED,
+          "未配置唯一的 sayhi.hub.autonomy.project-id",
+          "配置唯一的自主调度项目标识后重启 Hub；本查询不会回显该标识");
+    }
     if (routeMatrix.enabled()) {
-      if (!routeMatrix.problem().isEmpty()) return routeMatrix.problem();
-      if (!executable(nodeBin) || !program(cliBin) || !executable(gitBin)) {
-        return "混合执行需要可执行的 node、git 与可读的 CLI 脚本，请使用绝对路径";
+      if (!routeMatrix.problem().isEmpty()) {
+        return new ConfigIssue(
+            ExternalAutonomyReadinessModels.ISSUE_ROUTE_CONFIG_INVALID,
+            routeMatrix.problem(),
+            "核对各阶段客户端与模型是否成对且属于允许组合，修正后重启 Hub");
       }
-      if (!executable(agyBin)) return "混合执行需要可执行的 agy-bin";
-      if (routeMatrix.usesMcode() && !executable(mcodeBin)) return "选用 M4 时需要可执行的 mcode-bin";
+      if (!executable(nodeBin) || !program(cliBin) || !executable(gitBin)) {
+        return new ConfigIssue(
+            ExternalAutonomyReadinessModels.ISSUE_DEPENDENCY_UNAVAILABLE,
+            "混合执行需要可执行的 node、git 与可读的 CLI 脚本，请使用绝对路径",
+            "补齐所需本机依赖的绝对路径后重启 Hub；本查询不会回显任何路径");
+      }
+      if (!executable(agyBin)) {
+        return new ConfigIssue(
+            ExternalAutonomyReadinessModels.ISSUE_DEPENDENCY_UNAVAILABLE,
+            "混合执行需要可执行的 agy-bin",
+            "补齐所需本机依赖的绝对路径后重启 Hub；本查询不会回显任何路径");
+      }
+      if (routeMatrix.usesMcode() && !executable(mcodeBin)) {
+        return new ConfigIssue(
+            ExternalAutonomyReadinessModels.ISSUE_DEPENDENCY_UNAVAILABLE,
+            "选用 M4 时需要可执行的 mcode-bin",
+            "补齐所需本机依赖的绝对路径后重启 Hub；本查询不会回显任何路径");
+      }
     } else if (neonOnly) {
       if (!program(nodeBin) || !program(cliBin) || !program(gitBin) || !program(agyBin)) {
-        return "全 Neon 模式需要 node、CLI、git、agy 都配置为可读的绝对普通文件";
+        return new ConfigIssue(
+            ExternalAutonomyReadinessModels.ISSUE_DEPENDENCY_UNAVAILABLE,
+            "全 Neon 模式需要 node、CLI、git、agy 都配置为可读的绝对普通文件",
+            "补齐所需本机依赖的绝对路径后重启 Hub；本查询不会回显任何路径");
       }
       boolean validDevelop = NEON_MODEL.equals(developModel) || "kimi-k3-1-pro-261024".equals(developModel);
       boolean validReview = NEON_MODEL.equals(reviewModel) || "glm-5-4-261123".equals(reviewModel);
       if (!NEON_MODEL.equals(designModel) || !validDevelop || !validReview) {
-        return "自主调度模型与固定渠道不一致";
+        return new ConfigIssue(
+            ExternalAutonomyReadinessModels.ISSUE_MODEL_CONFIG_INVALID,
+            "自主调度模型与固定渠道不一致",
+            "按当前模式核对设计、开发、复核的模型配置后重启 Hub");
       }
     } else {
       if (!program(nodeBin) || !program(cliBin) || !program(gitBin) || !program(claudeBin) || !program(agyBin)) {
-        return "node、CLI、git、claude、agy 都必须配置为可读的绝对普通文件";
+        return new ConfigIssue(
+            ExternalAutonomyReadinessModels.ISSUE_DEPENDENCY_UNAVAILABLE,
+            "node、CLI、git、claude、agy 都必须配置为可读的绝对普通文件",
+            "补齐所需本机依赖的绝对路径后重启 Hub；本查询不会回显任何路径");
       }
       if (!NEON_MODEL.equals(designModel)
           || !"kimi-k3-1-pro-261024".equals(developModel)
           || !"glm-5-4-261123".equals(reviewModel)) {
-        return "自主调度模型与固定渠道不一致";
+        return new ConfigIssue(
+            ExternalAutonomyReadinessModels.ISSUE_MODEL_CONFIG_INVALID,
+            "自主调度模型与固定渠道不一致",
+            "按当前模式核对设计、开发、复核的模型配置后重启 Hub");
       }
     }
-    if (timeoutMs < 0) return "timeout-ms 不能为负数";
-    return "";
+    if (timeoutMs < 0) {
+      return new ConfigIssue(
+          ExternalAutonomyReadinessModels.ISSUE_TIMEOUT_INVALID,
+          "timeout-ms 不能为负数",
+          "把超时配置调整为非负值后重启 Hub");
+    }
+    return null;
   }
+
+  /**
+   * SH-21 派单前只读就绪查询：复用派发前的静态校验与同一套路由选择，不派发、不触发模型、
+   * 不写任何状态、不探测外部服务，也不回显路径、项目标识或配置原文。
+   */
+  ExternalAutonomyReadinessModels.AutonomyReadiness readiness() {
+    ConfigIssue issue = configIssue();
+    ExternalAutonomyReadinessModels.RouteSelection design = null;
+    ExternalAutonomyReadinessModels.RouteSelection develop = null;
+    ExternalAutonomyReadinessModels.RouteSelection revision = null;
+    ExternalAutonomyReadinessModels.RouteSelection review = null;
+    boolean selectionFailed = false;
+    if (issue == null) {
+      try {
+        design = selection(effectiveDesignClient(), effectiveDesignModel());
+        Action developAction = developmentAction(mapper.createObjectNode(), 0);
+        develop = selection(developAction.client(), developAction.model());
+        Action revisionAction = developmentAction(mapper.createObjectNode(), 2);
+        revision = selection(revisionAction.client(), revisionAction.model());
+        ReviewTarget reviewTarget = staticReviewTarget();
+        review = reviewTarget == null ? null : selection(reviewTarget.client(), reviewTarget.model());
+      } catch (RuntimeException e) {
+        // 选择失败一律按不可派发处理，且不把异常原文暴露给查询方。
+        selectionFailed = true;
+      }
+    }
+    return ExternalAutonomyReadiness.assemble(
+        new ExternalAutonomyReadinessModels.Input(
+            hubService.isEnabled(),
+            enabled,
+            routeMatrix.enabled(),
+            neonOnly,
+            issue == null ? "" : issue.category(),
+            issue == null ? "" : issue.reason(),
+            issue == null ? "" : issue.nextStep(),
+            design,
+            develop,
+            revision,
+            review,
+            routeMatrix.enabled()
+                ? revisionRouteSource
+                : ExternalAutonomyReadinessModels.SOURCE_DEVELOP,
+            selectionFailed));
+  }
+
+  private static ExternalAutonomyReadinessModels.RouteSelection selection(String client, String model) {
+    return new ExternalAutonomyReadinessModels.RouteSelection(client, agentDisplayName(client), model);
+  }
+
+  /**
+   * 独立复核的静态主路线，沿用派发时使用的同一批常量与路由矩阵选择；
+   * 默认模式按工单运行态切换的备用路线仍只在派发前由 resolveReviewTarget 决定。
+   */
+  private ReviewTarget staticReviewTarget() {
+    if (routeMatrix.enabled()) {
+      var target = routeMatrix.review();
+      return target == null ? null : new ReviewTarget(target.client(), target.cliModel());
+    }
+    if (neonOnly) return new ReviewTarget("agy", NEON_MODEL);
+    return new ReviewTarget("claude", reviewModel);
+  }
+
+  private record ConfigIssue(String category, String reason, String nextStep) {}
 
   private static boolean executable(String file) {
     return program(file) && Files.isExecutable(Paths.get(file));
