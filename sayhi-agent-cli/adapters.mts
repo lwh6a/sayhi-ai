@@ -1,6 +1,6 @@
 // 三类客户端协议适配：只抽取公开文本、工具名、终态与用量。
 // 固定 argv、禁止 shell、任务简报经 stdin 传入；不落盘原始参数、环境与模型原始流。
-import { clearTimer, path, proc, setTimer, spawn, type Child } from './node.mts';
+import { clearTimer, path, proc, setTimer, spawn, spawnSync, type Child } from './node.mts';
 import {
   digest,
   knownTokens,
@@ -126,12 +126,14 @@ const KIMI_DEVELOP_MODEL = 'kimi-k3-1-pro-261024';
 const KIMI_DEVELOP_ASSISTANT_ALIAS = 'kimi-k3.1-pro';
 const GLM_REVIEW_MODEL = 'glm-5-4-261123';
 const OPUS_REVIEW_MODEL = 'claude-opus-5-5-high';
+export const MCODE_M4_CLI_MODEL = 'minimax/MiniMax-M4';
+const MCODE_M4_RECEIPT_MODEL = 'MiniMax-M4';
 const CLAUDE_QUOTA_5H_RESULT_RE =
   /^API Error: Request rejected \(429\) \u00b7 You have exceeded the 5-hour usage quota\. It will reset at (\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?)(?: ?(Z|[+-]\d{2}:?\d{2}))(?: [A-Za-z0-9_+.-]{1,16})?\.(?: [^\r\n]*)?$/;
 const AGY_QUOTA_5H_TEXT_RE =
   /\b5[- ]hour\s+third[- ]party\s+usage\s+limit\s+(?:reached|exceeded)\b|\b(?:reached|exceeded)\s+(?:your\s+|the\s+)?5[- ]hour\s+third[- ]party\s+usage\s+limit\b/i;
 const QUOTA_EXHAUSTED_TEXT_RE =
-  /\b(?:quota[_\s-]?exceeded|insufficient[_\s-]?quota|usage[_\s-]?limit[_\s-]?(?:reached|exceeded)|rate[_\s-]?limit[_\s-]?exceeded|exceeded\s+(?:your\s+|the\s+)?(?:\d+[- ]?hour\s+)?(?:usage\s+)?(?:quota|limit)|(?:5[- ]?hour|daily|monthly|weekly)\s+(?:third[- ]?party\s+)?(?:usage\s+)?(?:quota|limit)\s+(?:reached|exceeded))\b/i;
+  /\b(?:quota[_\s-]?exceeded|insufficient[_\s-]?quota|usage[_\s-]?limit[_\s-]?(?:reached|exceeded)|rate[_\s-]?limit[_\s-]?exceeded|exceeded\s+(?:your\s+|the\s+)?(?:\d+[- ]?hour\s+)?(?:usage\s+)?(?:quota|limit)|(?:5[- ]?hour|daily|monthly|weekly|individual)\s+(?:third[- ]?party\s+)?(?:usage\s+)?(?:quota|limit)\s+(?:reached|exceeded))\b/i;
 const AUTH_ERROR_TEXT_RE =
   /\b(?:authentication[_\s-]?error|unauthenticated|unauthorized|invalid[_\s-]?api[_\s-]?key|not\s+logged\s+in|login\s+required|please\s+log\s*in|session\s+expired|token\s+expired|oauth\s+token\s+(?:expired|invalid)|credentials?\s+(?:expired|invalid|missing)|auth\s+failed)\b/i;
 const REJECTED_ERROR_TEXT_RE =
@@ -771,6 +773,34 @@ function toolPath(src: Json, cwd: string): string {
   return '';
 }
 
+// 只读取本机帮助，不传任务或提示，也不把不支持无工具模式的旧客户端改为普通会话。
+function supportsMcodeDesign(l: Launch): boolean {
+  const help = spawnSync(l.bin, ['exec', '--help'], {
+    encoding: 'utf8',
+    shell: false,
+    timeout: 10_000,
+    maxBuffer: 128 * 1024,
+    env: clientSpawnEnv(l),
+  });
+  if (help.status !== 0 || !help.stdout) return false;
+  // 只看同一层级的选项。缩进更深的说明即使带有连字符或命令示例，仍属于当前选项。
+  const lines = help.stdout.split(/\r?\n/);
+  const start = lines.findIndex((line) => /^(?:-\w,\s*)?--mode\s+<mode>(?:\s|$)/.test(line.trimStart()));
+  if (start < 0) return false;
+  const column = lines[start].search(/\S/);
+  const hasStepLimit = lines.some((line) =>
+    line.search(/\S/) === column && /^(?:-\w,\s*)?--max-steps\s+<count>(?:\s|$)/.test(line.trimStart()),
+  );
+  if (!hasStepLimit) return false;
+  for (let i = start; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.trim()) continue;
+    if (i > start && line.search(/\S/) <= column) break;
+    if (/\blightweight\b/.test(line)) return true;
+  }
+  return false;
+}
+
 // 只返回参数数组；可执行文件由 runClient 的 spawn(l.bin, ...) 提供，绝不重复塞入。
 export function buildArgv(l: Launch): string[] {
   if (l.client === 'claude') {
@@ -828,11 +858,12 @@ export function buildArgv(l: Launch): string[] {
       '--output-format',
       'stream-json',
       '--model',
-      'minimax/MiniMax-M4',
+      MCODE_M4_CLI_MODEL,
       '--advisor',
       'off',
-      '--permission',
-      'smart',
+      ...(l.autonomous === true && l.stage === 'design'
+        ? ['--mode', 'lightweight', '--max-steps', '1']
+        : ['--permission', 'smart']),
       '--no-ptc',
     ];
   }
@@ -861,6 +892,19 @@ export function buildStdin(l: Launch): string {
     return JSON.stringify({ event: 'user', message: { content: l.prompt } }) + '\n';
   }
   return l.prompt;
+}
+
+function mcodeModelMatches(requested: string, actual: string): boolean {
+  if (!actual) return false;
+  if (!requested) return true;
+  if (actual === requested) return true;
+  return requested === MCODE_M4_CLI_MODEL && actual === MCODE_M4_RECEIPT_MODEL;
+}
+
+function mcodeModelsConsistent(a: string, b: string): boolean {
+  if (!a || !b || a === b) return true;
+  const isM4 = (v: string): boolean => v === MCODE_M4_CLI_MODEL || v === MCODE_M4_RECEIPT_MODEL;
+  return isM4(a) && isM4(b);
 }
 
 // 仅对自主 Kimi 开发精确放行已知的 assistant 模型别名；任何复核与其他模型矛盾一律不放宽。
@@ -1248,9 +1292,20 @@ function onClaude(o: Json, st: State, emit: Emit, l: Launch): void {
 
 function onMcode(o: Json, st: State, emit: Emit, l: Launch): void {
   const type = str(o.type);
+  if (type === 'model.replaced') {
+    st.modelConflict = true;
+    return;
+  }
   if (type === 'exec.started') {
+    st.inits += 1;
+    const sessionId = str(o.sessionId);
+    if (sessionId) st.initSessionId = sessionId;
     const model = str(obj(o.model).modelId);
-    if (model) st.model = model;
+    if (model) {
+      if (st.initModel && !mcodeModelsConsistent(st.initModel, model)) st.modelConflict = true;
+      if (!st.initModel) st.initModel = model;
+      st.model = model;
+    }
     return;
   }
   if (type === 'item.started' || type === 'item.updated' || type === 'item.completed') {
@@ -1292,18 +1347,41 @@ function onMcode(o: Json, st: State, emit: Emit, l: Launch): void {
   st.statusOk = st.statusText === 'succeeded';
   st.finalText = str(r.output);
   if (!st.statusOk) {
-    const errSources = [obj(r.error), obj(o.error)].filter((x) => Object.keys(x).length > 0);
+    const errSources: Json[] = [];
+    for (const raw of [r.error, o.error]) {
+      if (typeof raw === 'string' && raw.trim()) errSources.push({ error_message: raw.trim() });
+      else if (raw && typeof raw === 'object' && !Array.isArray(raw)) errSources.push(raw as Json);
+    }
+    if (errSources.length === 0) {
+      const msg = str(r.errorMessage) || str(r.message) || str(o.message);
+      if (msg.trim()) errSources.push({ error_message: msg.trim() });
+    }
     if (errSources.length > 0) {
       const mMeta = inspectAgyErrorMetadata(errSources, true);
-      if (mMeta.quotaExhausted) st.quotaExhaustedSignal = true;
+      // 仅认失败终态的供应商错误字段。模型回复、工具内容及不完整的断流不推断为额度耗尽。
+      const planExhausted = errSources.some((error) =>
+        [error.code, error.error_code, error.status_code].some((code) => String(code) === '42212') ||
+        [error.message, error.error_message].some((value) =>
+          typeof value === 'string' && (/\b42212\b/.test(value) || /Token Plan.{0,20}(用量上限|额度已用完)/i.test(value)),
+        ),
+      );
+      if (mMeta.quotaExhausted || planExhausted) st.quotaExhaustedSignal = true;
       if (mMeta.quotaResetAt && !st.quotaResetAt) st.quotaResetAt = mMeta.quotaResetAt;
       if (mMeta.authError) st.authErrorSignal = true;
       if (mMeta.rejected) st.rejectedSignal = true;
     }
   }
+  if (r.modelReplacement || o.modelReplacement) st.modelConflict = true;
   const modelId = str(obj(r.model).modelId);
-  if (modelId) st.model = modelId;
+  if (modelId) {
+    st.resultModel = modelId;
+    if (st.initModel && !mcodeModelsConsistent(st.initModel, modelId)) st.modelConflict = true;
+    st.model = modelId;
+  }
   st.sessionId = str(r.sessionId);
+  const envelopeSession = str(o.sessionId);
+  if (envelopeSession && st.sessionId && envelopeSession !== st.sessionId) st.sessionConflict = true;
+  if (st.initSessionId && st.sessionId && st.sessionId !== st.initSessionId) st.sessionConflict = true;
   const usage = obj(r.usage);
   const total = num(usage.totalTokens);
   // 只有明确 usageIncomplete=false 且 usageTotalIncludesCacheRead=true 才认总量；否则一律未知。
@@ -1716,6 +1794,17 @@ function agyAutonomousEditOk(st: State, l: Launch): boolean {
   return st.sessionId !== '' && st.denied === 0 && st.stepDenied === 0 && st.deniedActionsOk;
 }
 
+// 使用真实终态绑定 M4。开始事件可省略模型名，但不能用开始事件替代终态模型。
+function mcodeAutonomousOk(st: State, l: Launch): boolean {
+  if (l.stage !== 'design' && l.stage !== 'develop') return false;
+  if (l.model !== MCODE_M4_CLI_MODEL || !mcodeModelMatches(l.model, st.resultModel)) return false;
+  if (st.terminal !== 'exec.completed' || st.inits !== 1 || st.modelConflict || st.sessionConflict) return false;
+  if (!st.initSessionId || st.sessionId !== st.initSessionId) return false;
+  if (st.initModel && !mcodeModelMatches(l.model, st.initModel)) return false;
+  if (l.stage === 'design' && st.tools !== 0) return false;
+  return st.finalText.trim() !== '';
+}
+
 type AgyToolExecutionAudit = {
   executedTools: number;
   hasSideEffects: boolean;
@@ -1878,6 +1967,7 @@ function clientProtocolOk(st: State, l: Launch): boolean {
   if (st.dupTerminal) return false;
   if (st.terminals !== 1) return false;
   if (st.sessionId === '' || st.model === '') return false;
+  if (l.autonomous === true && l.client === 'mcode') return mcodeAutonomousOk(st, l);
   if (l.autonomous === true && l.stage === 'develop') {
     if (l.client === 'claude') return claudeAutonomousEditOk(st, l);
     if (l.client === 'agy') return agyAutonomousEditOk(st, l);
@@ -1902,11 +1992,47 @@ function clientSpawnEnv(l: Launch): Record<string, string | undefined> | undefin
   return env;
 }
 
+function notSent(reason: string): Outcome {
+  return {
+    status: 'unknown',
+    exitCode: null,
+    sessionId: '',
+    model: '',
+    tokens: unknownTokens('未能启动客户端'),
+    usage: {},
+    terminal: '',
+    reason,
+    finalText: '',
+    tools: 0,
+    executedTools: 0,
+    hasSideEffects: false,
+    denied: 0,
+    deniedTools: [],
+    turns: 0,
+    strict: false,
+    quota5h: false,
+    quotaExhausted: false,
+    quotaResetAt: '',
+    authError: false,
+    rejected: false,
+    notSentConfirmed: true,
+    failureCategory: 'NOT_SENT_CONFIRMED',
+    readOnlyToolDenied: false,
+  };
+}
+
 export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
   return new Promise((resolve) => {
     const st = newState();
     let child: Child;
     try {
+      // 此时 attempt 已留档。能力缺失时向工作台解释原因，沿用已确认未发送的恢复流程。
+      if (l.autonomous && l.client === 'mcode' && l.stage === 'design' && !supportsMcodeDesign(l)) {
+        const reason = '无法确认 mcode 支持 lightweight 单步无工具设计。未发送需求，请检查 mcode exec --help。';
+        emit({ type: 'meta', title: 'M4 设计已暂停', body: reason });
+        resolve(notSent(reason));
+        return;
+      }
       const spawnEnv = clientSpawnEnv(l);
       child = spawn(l.bin, buildArgv(l), {
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -1915,32 +2041,7 @@ export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
         ...(spawnEnv ? { env: spawnEnv } : {}),
       });
     } catch {
-      resolve({
-        status: 'unknown',
-        exitCode: null,
-        sessionId: '',
-        model: '',
-        tokens: unknownTokens('未能启动客户端'),
-        usage: {},
-        terminal: '',
-        reason: 'spawn_failed',
-        finalText: '',
-        tools: 0,
-        executedTools: 0,
-        hasSideEffects: false,
-        denied: 0,
-        deniedTools: [],
-        turns: 0,
-        strict: false,
-        quota5h: false,
-        quotaExhausted: false,
-        quotaResetAt: '',
-        authError: false,
-        rejected: false,
-        notSentConfirmed: true,
-        failureCategory: 'NOT_SENT_CONFIRMED',
-        readOnlyToolDenied: false,
-      });
+      resolve(notSent('spawn_failed'));
       return;
     }
 
@@ -1995,10 +2096,14 @@ export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
       }
       else if (exitCode !== 0) reason = `退出码 ${String(exitCode)}`;
       else if (!protocolOk) {
+        const modelMatchesExpected = (expected: string, actual: string): boolean => {
+          if (!expected || !actual) return true;
+          return l.client === 'mcode' ? mcodeModelMatches(expected, actual) : actual === expected;
+        };
         const modelMismatch =
           st.modelConflict ||
-          (Boolean(l.model) && Boolean(st.initModel) && st.initModel !== l.model) ||
-          (Boolean(l.model) && Boolean(st.model) && st.model !== l.model);
+          !modelMatchesExpected(l.model, st.initModel) ||
+          !modelMatchesExpected(l.model, st.model);
         const sessionMismatch =
           st.sessionConflict ||
           (Boolean(st.initSessionId) && Boolean(st.sessionId) && st.initSessionId !== st.sessionId);

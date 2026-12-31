@@ -54,6 +54,11 @@ export type Child = {
   kill(): boolean;
 };
 export type SpawnApi = {
+  spawnSync(
+    cmd: string,
+    args: string[],
+    options: { encoding: 'utf8'; shell: false; timeout: number; maxBuffer: number; env?: Proc['env'] },
+  ): { status: number | null; stdout: string | null };
   spawn(
     cmd: string,
     args: string[],
@@ -101,7 +106,9 @@ export const fs: FsApi = (await load('node:fs')) as FsApi;
 export const path: PathApi = (await load('node:path')) as PathApi;
 export const crypto: CryptoApi = (await load('node:crypto')) as CryptoApi;
 export const os: OsApi = (await load('node:os')) as OsApi;
-export const spawn: SpawnApi['spawn'] = ((await load('node:child_process')) as SpawnApi).spawn;
+const childProcess = (await load('node:child_process')) as SpawnApi;
+export const spawn = childProcess.spawn;
+export const spawnSync = childProcess.spawnSync;
 export const proc: Proc = (globalThis as unknown as { process: Proc }).process;
 
 let sqlitePromise: Promise<SqliteApi | undefined> | undefined;

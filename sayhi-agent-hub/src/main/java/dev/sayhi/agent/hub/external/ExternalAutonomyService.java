@@ -47,6 +47,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.env.Environment;
 import org.springframework.http.HttpStatus;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -123,6 +124,8 @@ public class ExternalAutonomyService {
   private final long timeoutMs;
   private final boolean splitReview;
   private final boolean neonOnly;
+  private ExternalAutonomyRouteMatrix routeMatrix = ExternalAutonomyRouteMatrix.disabled();
+  private String mcodeBin = "";
   private final Map<String, Context> contexts = new HashMap<>();
   private final Set<String> evaluatedHistoricalRechecks = new HashSet<>();
   @Value("${sayhi.hub.autonomy.recheck-design-run-id:}")
@@ -214,6 +217,15 @@ public class ExternalAutonomyService {
     this.enabled = enabled && resolved != null;
   }
 
+  // 配置只在容器初始化时读取；保留已有的构造器和未启用时的运行路径。
+  @Autowired
+  void configureStageRoutes(Environment environment) {
+    routeMatrix = ExternalAutonomyRouteMatrix.read(environment, neonOnly);
+    if (routeMatrix.usesMcode()) {
+      mcodeBin = clean(environment.getProperty("sayhi.hub.autonomy.mcode-bin"));
+    }
+  }
+
   private static String clean(String value) {
     return value == null ? "" : value.trim();
   }
@@ -221,7 +233,14 @@ public class ExternalAutonomyService {
   private String configurationProblem() {
     if (!enabled || !hubService.isEnabled()) return "自主调度未明确启用或 standalone 数据目录不可用";
     if (!ID.matcher(allowedProject).matches()) return "未配置唯一的 sayhi.hub.autonomy.project-id";
-    if (neonOnly) {
+    if (routeMatrix.enabled()) {
+      if (!routeMatrix.problem().isEmpty()) return routeMatrix.problem();
+      if (!executable(nodeBin) || !program(cliBin) || !executable(gitBin)) {
+        return "混合执行需要可执行的 node、git 与可读的 CLI 脚本，请使用绝对路径";
+      }
+      if (!executable(agyBin)) return "混合执行需要可执行的 agy-bin";
+      if (routeMatrix.usesMcode() && !executable(mcodeBin)) return "选用 M4 时需要可执行的 mcode-bin";
+    } else if (neonOnly) {
       if (!program(nodeBin) || !program(cliBin) || !program(gitBin) || !program(agyBin)) {
         return "全 Neon 模式需要 node、CLI、git、agy 都配置为可读的绝对普通文件";
       }
@@ -244,10 +263,43 @@ public class ExternalAutonomyService {
     return "";
   }
 
+  private static boolean executable(String file) {
+    return program(file) && Files.isExecutable(Paths.get(file));
+  }
+
+  private String effectiveDesignClient() {
+    return routeMatrix.enabled() && routeMatrix.problem().isEmpty() ? routeMatrix.design().client() : "agy";
+  }
+
+  private String effectiveDesignModel() {
+    return routeMatrix.enabled() && routeMatrix.problem().isEmpty() ? routeMatrix.design().cliModel() : designModel;
+  }
+
+  private String clientBin(String client) {
+    return switch (client == null ? "" : client) {
+      case "claude" -> claudeBin;
+      case "agy" -> agyBin;
+      case "mcode" -> mcodeBin;
+      default -> "";
+    };
+  }
+
+  private static String agentDisplayName(String client) {
+    return switch (client == null ? "" : client) {
+      case "agy" -> "Antigravity";
+      case "mcode" -> "MiniMax Code";
+      case "claude" -> "Claude Code";
+      default -> client == null ? "" : client;
+    };
+  }
+
   private static boolean program(String value) {
-    if (value.isEmpty() || !Paths.get(value).isAbsolute()) return false;
-    Path p = Paths.get(value);
-    return Files.isRegularFile(p) && Files.isReadable(p);
+    try {
+      Path p = Paths.get(value);
+      return p.isAbsolute() && Files.isRegularFile(p) && Files.isReadable(p);
+    } catch (java.nio.file.InvalidPathException e) {
+      return false;
+    }
   }
 
   private Path requestRoot() {
@@ -866,10 +918,14 @@ public class ExternalAutonomyService {
       state = initialState(projectId, runId);
       context.state = state;
       state.put("lastRequestCreatedAt", requestCreatedAt);
+      // 首次接单前先核实混合配置，异常时直接保存暂停及其依据，不发布接单成功事件。
+      if (routeMatrix.enabled() && pauseIfInvalidConfiguration(context, "design")) return;
       saveState(context);
       event(projectId, runId, "design", "meta", "本机自主调度已接单",
           "等待 Hub 核实已完成阶段并交接"
-              + (neonOnly ? "（全 Neon 路线：agy / " + NEON_MODEL + "）" : "")
+              + (routeMatrix.enabled()
+                  ? "（混合执行路线：" + routeSummary(state) + "）"
+                  : neonOnly ? "（全 Neon 路线：agy / " + NEON_MODEL + "）" : "")
               + "；不会由页面或普通 run create 触发。", "");
     }
 
@@ -938,8 +994,14 @@ public class ExternalAutonomyService {
             return;
           }
         }
-        String confirmedPauseId = state.path("pauseId").asText("");
+        // 配置有误时不能消耗原调用、改绑路线，或将这次确认留给未来的配置。
         state.put("lastRequestCreatedAt", requestCreatedAt);
+        if ((routeMatrix.enabled() || ExternalRecoveryEvaluator.isMixedStageRoute(state.path("route").asText("")))
+            && pauseIfInvalidConfiguration(context, currentPausedStage)) {
+          release(key, context);
+          return;
+        }
+        String confirmedPauseId = state.path("pauseId").asText("");
         if (!reqIdemKey.isEmpty()) {
           state.put("lastConsumedRecoveryKey", reqIdemKey);
         }
@@ -974,6 +1036,8 @@ public class ExternalAutonomyService {
         state.put("status", "queued");
         state.put("waitingOn", "hub");
         state.put("reasonCode", "");
+        // 仅当前 pauseId 的显式确认能重新绑定路线，不能把确认沿用到下次重启后的新配置。
+        state.put("route", routeSummary(state));
         state.put("confirmRetry", true);
         state.put("retryStage", state.path("currentStage").asText("design"));
         state.remove("pauseReason");
@@ -995,12 +1059,21 @@ public class ExternalAutonomyService {
       saveState(context);
     }
 
-    String problem = configurationProblem();
-    if (!problem.isEmpty()) {
-      pause(context, state.path("currentStage").asText("design"), problem, "CONFIGURATION");
-      return;
-    }
     advance(context);
+  }
+
+  private boolean pauseIfInvalidConfiguration(Context context, String stage) throws IOException {
+    String problem = configurationProblem();
+    if (problem.isEmpty()) return false;
+    if ("paused".equals(context.state.path("status").asText(""))) {
+      // 只记下此次无效请求，不覆盖已存在的 pauseId、暂停原因、路线和原调用记录。
+      saveState(context);
+      event(context.projectId, context.runId, stage, "meta", "本机配置未通过，原工单继续暂停",
+          problem + "。修正配置后须重新确认，本次没有发起调用。", "CONFIGURATION");
+      return true;
+    }
+    pause(context, stage, problem, "CONFIGURATION");
+    return true;
   }
 
   private ObjectNode initialState(String projectId, String runId) {
@@ -1074,10 +1147,22 @@ public class ExternalAutonomyService {
     }
   }
 
+  private boolean mixedRouteChanged(JsonNode state) {
+    String previous = state.path("route").asText("");
+    return (routeMatrix.enabled() || ExternalRecoveryEvaluator.isMixedStageRoute(previous))
+        && !previous.equals(routeSummary(state));
+  }
+
   private void advance(Context context) throws IOException {
     ObjectNode state = context.state;
+    if (pauseIfInvalidConfiguration(context, state.path("currentStage").asText("design"))) return;
     if (!state.path("launch").path("action").asText("").isEmpty()) {
       reconcileLaunch(context);
+      return;
+    }
+    if (mixedRouteChanged(state)) {
+      pause(context, state.path("currentStage").asText("design"),
+          "阶段配置已变更，请核对新路线后显式确认接续。未发起新调用。", "CONFIGURATION");
       return;
     }
     JsonNode manifest;
@@ -1144,13 +1229,7 @@ public class ExternalAutonomyService {
         }
         JsonNode devNode = manifest.path("stages").path("develop");
         if (!retryAllowed(context, devNode)) return;
-        if (neonOnly) {
-          start(context, new Action("develop", "develop", "agy", NEON_MODEL, UUID.randomUUID().toString(), false, nextRound), manifest);
-        } else {
-          boolean devFallback = ROUTE_FALLBACK.equals(state.path("routes").path("develop").asText(""));
-          start(context, new Action("develop", "develop", devFallback ? "agy" : "claude",
-              devFallback ? DEVELOP_FALLBACK_MODEL : developModel, UUID.randomUUID().toString(), false, nextRound), manifest);
-        }
+        start(context, developmentAction(state, nextRound), manifest);
         return;
       }
       if ("collect".equals(revisionPhase)) {
@@ -1268,7 +1347,8 @@ public class ExternalAutonomyService {
       if (!designDone) {
         context.state.put("currentStage", "design");
         if (!retryAllowed(context, design)) return;
-        start(context, new Action("design", "design", "agy", designModel, UUID.randomUUID().toString()), manifest);
+        start(context, new Action("design", "design", effectiveDesignClient(), effectiveDesignModel(),
+            UUID.randomUUID().toString()), manifest);
         return;
       }
       if (!hasArtifact(manifest, "design") && !developDone) {
@@ -1283,12 +1363,8 @@ public class ExternalAutonomyService {
             return;
           }
           start(context, new Action("prepare", "develop", "hub", "", ""), manifest);
-        } else if (neonOnly) {
-          start(context, new Action("develop", "develop", "agy", NEON_MODEL, UUID.randomUUID().toString()), manifest);
         } else {
-          boolean devFallback = ROUTE_FALLBACK.equals(state.path("routes").path("develop").asText(""));
-          start(context, new Action("develop", "develop", devFallback ? "agy" : "claude",
-              devFallback ? DEVELOP_FALLBACK_MODEL : developModel, UUID.randomUUID().toString()), manifest);
+          start(context, developmentAction(state, 0), manifest);
         }
         return;
       }
@@ -1340,6 +1416,12 @@ public class ExternalAutonomyService {
       return;
     }
     if (!retryAllowed(context, review)) return;
+    if (routeMatrix.enabled()) {
+      var reviewTarget = routeMatrix.review();
+      start(context, new Action("review", "review", reviewTarget.client(), reviewTarget.cliModel(),
+          UUID.randomUUID().toString()), manifest);
+      return;
+    }
     if (neonOnly) {
       start(context, new Action("review", "review", "agy", NEON_MODEL, UUID.randomUUID().toString()), manifest);
       return;
@@ -1430,6 +1512,12 @@ public class ExternalAutonomyService {
   }
 
   private String routeSummary(JsonNode state) {
+    if (routeMatrix.enabled()) {
+      // 如果配置异常，保留工单上一次的有效路线，供重启后核对原发起记录。
+      if (routeMatrix.problem().isEmpty()) return routeMatrix.routeSummary();
+      String previous = state.path("route").asText("");
+      return previous.isBlank() ? ExternalAutonomyRouteMatrix.WAITING_CONFIGURATION : previous;
+    }
     if (neonOnly) {
       return "design=agy/" + NEON_MODEL
           + ";develop=agy/" + NEON_MODEL
@@ -2192,23 +2280,26 @@ public class ExternalAutonomyService {
     state.remove("retryStage");
     state.put("reasonCode", DESIGN_READ_DENIED);
     saveState(context);
+    String activeDesignModel = effectiveDesignModel();
     event(context.projectId, context.runId, "design", "meta",
         "原生补核确认设计读取被拒，自动接续一次",
         "原生补核确认设计读取被拒，自动接续一次 · Agent=Antigravity · 调用方式=CLI 全新纯文本只读续跑（1/1） · 模型="
-            + designModel
+            + activeDesignModel
             + " · 说明=只读离线补核已核实首次设计（attempt " + shortSha(latestCandidate.attemptId())
             + "，会话 " + shortSha(latestCandidate.sessionId())
             + "，模型 " + latestCandidate.model()
             + "）仅因只读工具权限被拒（" + deniedTool
             + "）；已保留原失败尝试与真实用量，自动发起唯一一次全新纯文本设计会话。",
         DESIGN_READ_DENIED);
-    start(context, new Action("design", "design", "agy", designModel, UUID.randomUUID().toString(), true),
+    start(context, new Action("design", "design", "agy", activeDesignModel, UUID.randomUUID().toString(), true),
         latestManifest, true);
     return true;
   }
 
   private DesignRecheckCandidate findDesignRecheckCandidate(
       Context context, JsonNode manifest, String expectedAttemptId) {
+    if (!"agy".equals(effectiveDesignClient())) return null;
+    String activeDesignModel = effectiveDesignModel();
     if (manifest == null || !manifest.isObject()) return null;
     if (!context.projectId.equals(manifest.path("projectId").asText(""))
         || !context.runId.equals(manifest.path("runId").asText(""))) {
@@ -2238,7 +2329,7 @@ public class ExternalAutonomyService {
     String stageReason = stage.path("reasonCode").asText("");
     if (!"failed".equals(stage.path("status").asText(""))
         || !"agy".equals(stage.path("client").asText(""))
-        || !designModel.equals(stage.path("model").asText(""))
+        || !activeDesignModel.equals(stage.path("model").asText(""))
         || !"result".equals(stage.path("terminal").asText(""))
         || (!stageReason.isEmpty() && !REJECTED.equals(stageReason))) {
       return null;
@@ -2300,7 +2391,7 @@ public class ExternalAutonomyService {
         String evReason = ev.path("reasonCode").asText("");
         if (!attemptId.equals(ev.path("attemptId").asText(""))
             || !sessionId.equals(ev.path("sessionId").asText(""))
-            || !designModel.equals(ev.path("model").asText(""))
+            || !activeDesignModel.equals(ev.path("model").asText(""))
             || !expectedDedup.equals(ev.path("dedupKey").asText(""))
             || (!evReason.isEmpty() && !REJECTED.equals(evReason))) {
           return null;
@@ -2310,7 +2401,7 @@ public class ExternalAutonomyService {
       return null;
     }
     if (terminalCount != 1) return null;
-    return new DesignRecheckCandidate(attemptId, sessionId, designModel, exitCode);
+    return new DesignRecheckCandidate(attemptId, sessionId, activeDesignModel, exitCode);
   }
 
   private JsonNode runDesignInspectCommand(String projectId, String runId) {
@@ -2815,6 +2906,16 @@ public class ExternalAutonomyService {
       return;
     }
     if ("done".equals(stageStatus)) {
+      String realModel = stage.path("model").asText("");
+      String expectedLaunchModel = launch.path("model").asText("");
+      // 重启后仍按发起记录核对真实模型，不用当前配置改写已完成阶段的归属。
+      if (ExternalRecoveryEvaluator.isMixedStageRoute(context.state.path("route").asText(""))
+          && !ExternalAutonomyRouteMatrix.matchesReceipt(launchClient, expectedLaunchModel, realModel)) {
+        context.state.putObject("launch");
+        clearRevisionLoopState(context.state);
+        pause(context, stageName, "回执模型与本轮发起记录不一致，已停止推进，请人工核对", HANDOFF_MISMATCH);
+        return;
+      }
       int revRound = launch.path("revisionRound").asInt(0);
       context.state.putObject("launch");
       context.state.put("status", "queued");
@@ -2827,7 +2928,6 @@ public class ExternalAutonomyService {
         context.state.put("revisionPhase", "collect");
       }
       saveState(context);
-      String realModel = stage.path("model").asText("");
       event(context.projectId, context.runId, stageName, "meta", "阶段真实完成：" + stageName,
           "已核实本次 attempt 与 CLI 清单终态"
               + (realModel.isEmpty() ? "" : "（模型=" + realModel + "）")
@@ -2836,10 +2936,17 @@ public class ExternalAutonomyService {
       return;
     }
 
+    // 已发起的失败先保留，不因重启后的新配置进入旧渠道的自动重试逻辑。
+    if (mixedRouteChanged(context.state)) {
+      context.state.putObject("launch");
+      pause(context, stageName, "原调用未通过且阶段配置已变更，请核对后显式接续。", "CONFIGURATION");
+      return;
+    }
     boolean quota = "failed".equals(stageStatus) && QUOTA_5H.equals(stage.path("reasonCode").asText());
     String launchModel = launch.path("model").asText("");
     String stageRoute = context.state.path("routes").path(stageName).asText("");
     boolean canFallback = !neonOnly
+        && !routeMatrix.enabled()
         && ("develop".equals(action) || "review".equals(action))
         && "claude".equals(launchClient)
         && context.state.path("fallbacks").path(stageName).asInt(0) == 0
@@ -2875,6 +2982,7 @@ public class ExternalAutonomyService {
     JsonNode latestPatch = latestArtifact(manifest, "patch");
     String latestPatchSha = latestPatch == null ? "" : latestPatch.path("sha256").asText("");
     boolean canOpusReviewFallback = !neonOnly
+        && !routeMatrix.enabled()
         && "review".equals(action)
         && "review".equals(stageName)
         && "agy".equals(launchClient)
@@ -2906,10 +3014,12 @@ public class ExternalAutonomyService {
       return;
     }
 
+    String activeDesignModel = effectiveDesignModel();
     boolean isDesignAgy = "design".equals(action)
         && "design".equals(stageName)
+        && "agy".equals(effectiveDesignClient())
         && "agy".equals(launchClient)
-        && designModel.equals(launchModel);
+        && activeDesignModel.equals(launchModel);
     int priorDesignReadDeniedRetries = context.state.path("designReadDeniedRetries").asInt(0);
     ReadDeniedEvidence readDeniedEvidence = isDesignAgy && priorDesignReadDeniedRetries == 0
         ? findTrustedDesignReadDeniedEvidence(context, expectedAttemptId, launchModel, stage)
@@ -2926,7 +3036,7 @@ public class ExternalAutonomyService {
       context.state.put("reasonCode", DESIGN_READ_DENIED);
       saveState(context);
       event(context.projectId, context.runId, stageName, "meta", "交接：设计只读拒权自动纯文本续跑（1/1）",
-          "Agent=Antigravity · 调用方式=CLI 全新纯文本只读续跑（1/1） · 模型=" + designModel
+          "Agent=Antigravity · 调用方式=CLI 全新纯文本只读续跑（1/1） · 模型=" + activeDesignModel
               + " · 任务=仅基于公开需求直接输出完整设计（禁止工具）"
               + " · 说明=已核实首次设计（attempt " + shortSha(expectedAttemptId)
               + "，会话 " + shortSha(readDeniedEvidence.sessionId())
@@ -2935,7 +3045,7 @@ public class ExternalAutonomyService {
               + "）仅因只读工具权限被拒（" + deniedToolsText
               + "），零已执行工具、零副作用；已保留原失败尝试、原因与真实用量，自动发起唯一一次全新纯文本设计会话。",
           DESIGN_READ_DENIED);
-      start(context, new Action("design", "design", "agy", designModel, UUID.randomUUID().toString(), true),
+      start(context, new Action("design", "design", "agy", activeDesignModel, UUID.randomUUID().toString(), true),
           manifest, true);
       return;
     }
@@ -3007,6 +3117,11 @@ public class ExternalAutonomyService {
       pauseMessage = stageQuotaReset.isEmpty()
           ? "全 Neon 路线遇额度受限已暂停，不会自动更换模型；请等待额度恢复后再由本人确认继续本阶段"
           : "全 Neon 路线遇额度受限已暂停，不会自动更换模型；已知恢复时间：" + stageQuotaReset + "，请在恢复后再由本人确认继续";
+    } else if (quotaExhausted && routeMatrix.enabled()) {
+      pauseCode = quota ? QUOTA_5H : QUOTA_EXHAUSTED;
+      pauseMessage = stageQuotaReset.isEmpty()
+          ? "混合执行路线遇额度受限已暂停，不会自动更换模型或连发；请等待额度恢复后再由本人显式确认恢复本阶段"
+          : "混合执行路线遇额度受限已暂停，不会自动更换模型或连发；已知恢复时间：" + stageQuotaReset + "，请在恢复后再由本人显式确认恢复";
     } else if (quotaExhausted) {
       pauseCode = quota ? QUOTA_5H : QUOTA_EXHAUSTED;
       pauseMessage = stageQuotaReset.isEmpty()
@@ -3054,6 +3169,19 @@ public class ExternalAutonomyService {
 
   private void start(Context context, Action action, JsonNode manifest, boolean forceConfirmRetry) throws IOException {
     boolean hubAction = "prepare".equals(action.action) || "collect".equals(action.action);
+    if (routeMatrix.enabled() && pauseIfInvalidConfiguration(context, action.stage)) return;
+    if (mixedRouteChanged(context.state)) {
+      pause(context, action.stage, "阶段配置已变更，请核对新路线后显式确认接续。未发起新调用。", "CONFIGURATION");
+      return;
+    }
+    if (!hubAction && routeMatrix.enabled()) {
+      var expected = routeMatrix.target(action.stage, action.revisionRound() >= 2);
+      if (!expected.matches(action.client, action.model)) {
+        pause(context, action.stage, "阶段与客户端或模型不匹配，未发起调用", "CONFIGURATION");
+        return;
+      }
+    }
+    String resolvedClientBin = hubAction ? "" : clientBin(action.client);
     if (!hubAction && !checkBudgetBeforeDispatch(context, action, manifest)) {
       return;
     }
@@ -3115,15 +3243,15 @@ public class ExternalAutonomyService {
     event(context.projectId, context.runId, action.stage, "step", "调度交接：" + action.action,
         switch (action.action) {
           case "design" -> action.designPlainRetry()
-              ? "Agent=Antigravity · 调用方式=CLI 全新纯文本只读续跑（1/1） · 模型=" + action.model
+              ? "Agent=" + agentDisplayName(action.client) + " · 调用方式=CLI 全新纯文本只读续跑（1/1） · 模型=" + action.model
                   + " · 任务=仅基于公开需求直接输出完整设计（禁止工具）"
-              : "Agent=Antigravity · 调用方式=CLI 新会话只读 · 模型=" + action.model + " · 任务=形成完整设计交接";
-          case "develop" -> "Agent=" + ("agy".equals(action.client) ? "Antigravity" : "Claude Code")
+              : "Agent=" + agentDisplayName(action.client) + " · 调用方式=CLI 新会话只读 · 模型=" + action.model + " · 任务=形成完整设计交接";
+          case "develop" -> "Agent=" + agentDisplayName(action.client)
               + " · 调用方式=CLI 新会话 · 模型=" + action.model
               + (action.revisionRound() >= 2
                   ? " · 任务=受控修订第 " + action.revisionRound() + " 轮（仅针对复核确切阻断与受影响文件），禁止提交"
                   : " · 任务=仅在隔离副本开发，禁止提交");
-          case "review" -> "Agent=" + ("agy".equals(action.client) ? "Antigravity" : "Claude Code")
+          case "review" -> "Agent=" + agentDisplayName(action.client)
               + " · 调用方式=" + (useSplitReview ? "CLI 全新只读单会话（超限时严格分片独立会话）" : "CLI 全新只读单会话")
               + " · 模型=" + action.model + " · 任务=完整补丁独立复核";
           case "prepare" -> "Hub · 调用方式=固定 CLI prepare · 任务=创建并核实独立 worktree";
@@ -3138,7 +3266,7 @@ public class ExternalAutonomyService {
           "--git-bin", gitBin));
     } else {
       command.addAll(List.of("run", "start", "--project", context.projectId, "--run", context.runId,
-          "--stage", action.stage, "--client", action.client, "--bin", "claude".equals(action.client) ? claudeBin : agyBin,
+          "--stage", action.stage, "--client", action.client, "--bin", resolvedClientBin,
           "--model", action.model, "--autonomy", "--attempt-id", action.attemptId,
           "--timeout-ms", Long.toString(timeoutMs)));
       if (useSplitReview) command.add("--split-review");
@@ -3287,7 +3415,7 @@ public class ExternalAutonomyService {
     context.state.put("status", "paused");
     context.state.put("waitingOn", "human-check");
     context.state.put("currentStage", stage);
-    context.state.put("route", routeSummary(context.state));
+    if (!"CONFIGURATION".equals(code)) context.state.put("route", routeSummary(context.state));
     context.state.put("pauseReason", reason);
     context.state.put("reasonCode", code);
     context.state.put("pauseId", UUID.randomUUID().toString());
@@ -3786,13 +3914,20 @@ public class ExternalAutonomyService {
             + " 轮；交接摘要 " + shortSha(handoffDigest) + "）。",
         "");
 
-    if (neonOnly) {
-      start(context, new Action("develop", "develop", "agy", NEON_MODEL, UUID.randomUUID().toString(), false, nextRound), manifest);
-    } else {
-      boolean devFallback = ROUTE_FALLBACK.equals(state.path("routes").path("develop").asText(""));
-      start(context, new Action("develop", "develop", devFallback ? "agy" : "claude",
-          devFallback ? DEVELOP_FALLBACK_MODEL : developModel, UUID.randomUUID().toString(), false, nextRound), manifest);
+    start(context, developmentAction(state, nextRound), manifest);
+  }
+
+  // 首次开发、退回修订、重启后的接续从同一处选择客户端。
+  private Action developmentAction(JsonNode state, int round) {
+    String id = UUID.randomUUID().toString();
+    if (routeMatrix.enabled()) {
+      var target = routeMatrix.target("develop", round >= 2);
+      return new Action("develop", "develop", target.client(), target.cliModel(), id, false, round);
     }
+    if (neonOnly) return new Action("develop", "develop", "agy", NEON_MODEL, id, false, round);
+    boolean fallback = ROUTE_FALLBACK.equals(state.path("routes").path("develop").asText(""));
+    return new Action("develop", "develop", fallback ? "agy" : "claude",
+        fallback ? DEVELOP_FALLBACK_MODEL : developModel, id, false, round);
   }
 
   private record Action(

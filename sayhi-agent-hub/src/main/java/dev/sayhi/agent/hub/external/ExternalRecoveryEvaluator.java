@@ -95,6 +95,7 @@ final class ExternalRecoveryEvaluator {
   }
 
   static boolean isAllNeonRoute(boolean configNeonOnly, String routeSummary) {
+    if (isMixedStageRoute(routeSummary)) return false;
     if (configNeonOnly) {
       return true;
     }
@@ -102,6 +103,11 @@ final class ExternalRecoveryEvaluator {
     return r.contains("design=agy/gemini-4-neon-high")
         && r.contains("develop=agy/gemini-4-neon-high")
         && r.contains("review=agy/gemini-4-neon-high");
+  }
+
+  static boolean isMixedStageRoute(String routeSummary) {
+    String route = safe(routeSummary);
+    return ExternalAutonomyRouteMatrix.WAITING_CONFIGURATION.equals(route) || route.contains(";revision=");
   }
 
   static boolean isProcessAlive(long pid, String expectedStartedAt) {
@@ -825,6 +831,16 @@ final class ExternalRecoveryEvaluator {
                         ? "（尚未到达重置时刻，请等待额度恢复后再手动确认继续；全 Neon 路线绝不擅自换模型）。"
                         : "（已过记录重置时刻；全 Neon 路线将继续沿用原模型，确认后可单阶段重试）。")
                 : "全 Neon 路线遇限额将保持暂停，不会自动更换其他模型；请等待额度恢复后再手动确认重试本阶段。";
+      } else if (isMixedStageRoute(autonomy == null ? "" : autonomy.route())) {
+        shortReason = stageLabel + "阶段（混合执行路线）遇到额度受限已暂停，不会自动更换模型或连发";
+        recoveryHint =
+            !quotaResetAt.isEmpty()
+                ? "已知恢复时间："
+                    + quotaResetAt
+                    + (waitingResetWindow
+                        ? "（尚未到达重置时刻，请等待额度恢复后再由本人显式确认继续；混合执行路线绝不擅自换模型或连发）。"
+                        : "（已过记录重置时刻；确认后可沿当前阶段配置单阶段重试）。")
+                : "混合执行路线遇限额将保持暂停，不会自动更换其他模型或连发；请等待额度恢复后再由本人显式确认重试本阶段。";
       } else {
         shortReason = stageLabel + "阶段遇到额度受限已暂停（不满足自动切换条件或切换已用尽）";
         recoveryHint =

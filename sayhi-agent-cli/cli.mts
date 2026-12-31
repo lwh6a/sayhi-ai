@@ -58,7 +58,10 @@ import {
   type RecoveryCategory,
   type Tokens,
 } from './store.mts';
-import { CLIENT_NAMES, REVIEW_SETTINGS, runClient, type ClientName, type Launch, type Outcome } from './adapters.mts';
+import {
+  CLIENT_NAMES, MCODE_M4_CLI_MODEL, REVIEW_SETTINGS, runClient,
+  type ClientName, type Launch, type Outcome,
+} from './adapters.mts';
 import {
   autonomyPrompt,
   collectWorktreePatch,
@@ -933,6 +936,9 @@ function registerNativeReceipt(
   if (client === 'claude' && (!requestedModel || requestedModel !== o.model)) {
     return { ok: false, reasonCode: 'HANDOFF_MISMATCH', reason: '复核真实模型与显式请求模型不一致' };
   }
+  if (client === 'agy' && requestedModel && requestedModel !== o.model) {
+    return { ok: false, reasonCode: 'HANDOFF_MISMATCH', reason: 'Antigravity 复核真实模型与显式请求模型不一致' };
+  }
   const reviewAttempt = manifest.stages.review?.attemptId ?? '';
   if (!UUID_RE.test(reviewAttempt)) {
     return { ok: false, reasonCode: 'HANDOFF_MISMATCH', reason: '复核阶段 attemptId 缺失或非法' };
@@ -1070,6 +1076,21 @@ async function cmdRunStart(args: Args): Promise<void> {
     }
     const requestedModel = opt(args, 'model');
     if (autonomous && !requestedModel) fail('自主调度必须显式使用本机配置模型');
+    if (autonomous) {
+      if (designPlainRetry && client !== 'agy') fail('只读拒权后的纯文本接续仅适用于 agy');
+      if (client === 'mcode') {
+        if (requestedModel !== MCODE_M4_CLI_MODEL) fail('自主调度的 mcode 模型参数必须为 minimax/MiniMax-M4');
+        if (stage === 'review') fail('正式独立复核不允许使用 mcode');
+      } else if (requestedModel === MCODE_M4_CLI_MODEL || requestedModel === 'MiniMax-M4') {
+        fail('MiniMax-M4 只允许使用 mcode');
+      }
+      if (requestedModel === 'gemini-4-carbon-low' && (client !== 'agy' || stage !== 'review')) {
+        fail('Carbon Low 只允许使用 agy 正式独立复核');
+      }
+      if (requestedModel === 'gemini-4-neon-high' && client !== 'agy') {
+        fail('Neon 只允许使用 agy');
+      }
+    }
     const worktree = autonomous && stage === 'develop' ? loadWorktree(projectId, runId) : undefined;
     if (autonomous && stage === 'develop' && !worktree) fail('自主开发缺少已核实的隔离 worktree');
     if (worktree) {
@@ -3807,6 +3828,7 @@ function nativeReviewResult(
   if (o.turns !== 1 || o.tools !== 0 || o.denied !== 0 || o.exitCode !== 0) return undefined;
   if (client === 'agy' && !o.tokens.known) return undefined;
   if (client === 'claude' && (!requestedModel || requestedModel !== o.model)) return undefined;
+  if (client === 'agy' && requestedModel && requestedModel !== o.model) return undefined;
   return parseReviewResult(o.finalText, patchSha, part, isFinal);
 }
 
@@ -3930,6 +3952,7 @@ function diagnoseSplitResultFailure(
   if (o.quota5h) return '';
   if (o.mismatchCode === 'HANDOFF_MISMATCH') return 'HANDOFF_MISMATCH';
   if (client === 'claude' && requestedModel && o.model && requestedModel !== o.model) return 'HANDOFF_MISMATCH';
+  if (client === 'agy' && requestedModel && o.model && requestedModel !== o.model) return 'HANDOFF_MISMATCH';
   if (o.status === 'succeeded' && o.strict && o.terminal === 'result') {
     const lines = o.finalText.split('\n');
     const verdict = (lines[0] ?? '').trim();
