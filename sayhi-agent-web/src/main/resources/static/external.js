@@ -2345,15 +2345,32 @@
   }
 
   function navigateToDetail(projectId, runId, hash, replace) {
+    var h = hash || '';
     var url = '/external.html?project=' + encodeURIComponent(projectId) +
-      '&run=' + encodeURIComponent(runId) + (hash || '');
+      '&run=' + encodeURIComponent(runId) + h;
+    if (state.viewMode === 'detail' && state.projectId === projectId && state.runId === runId &&
+        state.activeViewKey === 'detail:' + projectId + '/' + runId) {
+      try {
+        if (location.pathname + location.search + location.hash !== url) {
+          history.replaceState(null, '', url);
+        }
+      } catch (e) {
+        /* 忽略 */
+      }
+      state.pendingHash = h;
+      if (h && !(qs('confirm') && qs('confirm').open)) {
+        if (h === '#approval') focusApprovalSection(true);
+        else revealSection(h, true);
+      }
+      return;
+    }
     try {
       if (replace) history.replaceState(null, '', url);
       else history.pushState(null, '', url);
     } catch (e) {
       /* 忽略 */
     }
-    enterDetailMode(projectId, runId, hash || '');
+    enterDetailMode(projectId, runId, h);
   }
 
   async function resolveLegacyRunLink(runId, hash) {
@@ -2431,7 +2448,10 @@
     if (state.viewMode === 'detail' && state.projectId === p && state.runId === r &&
         state.activeViewKey === 'detail:' + p + '/' + r) {
       state.pendingHash = h;
-      if (h) revealSection(h, true);
+      if (h && !(qs('confirm') && qs('confirm').open)) {
+        if (h === '#approval') focusApprovalSection(true);
+        else revealSection(h, true);
+      }
       return;
     }
     enterDetailMode(p, r, h);

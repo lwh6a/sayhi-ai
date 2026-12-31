@@ -36,6 +36,8 @@
   var MAX_ARCHIVE_REASON = 300;
   var MAX_TREE_INDENT = 4;
   var MAX_INLINE_ATTENTION = 3;
+  var MAX_BATCH_PATCH_LEN = 60;
+  var BATCH_PREFS_KEY = 'sayhi.external.inbox.batch';
 
   function normalizeReason(raw) {
     return String(raw === null || raw === undefined ? '' : raw)
@@ -192,7 +194,12 @@
       data: null,
       error: '',
       loading: false,
-      lastRenderSig: ''
+      lastRenderSig: '',
+      batchExpanded: true,
+      batchCursorKey: '',
+      batchCursorIndex: 0,
+      batchRenderSig: '',
+      pendingBatchFocusSync: false
     };
 
     var manualExpand = Object.create(null);
@@ -202,6 +209,8 @@
     var submitting = false;
     var built = false;
     var treeSeq = 0;
+
+    loadBatchPrefs();
 
     function notifyFilterChange() {
       if (onFilterStateChange) {
@@ -680,6 +689,11 @@
       headCard.appendChild(refs.banner);
 
       root.appendChild(headCard);
+
+      refs.batch = el('section', 'card inbox-batch');
+      refs.batch.setAttribute('aria-label', '本批待审批清单');
+      refs.batch.hidden = true;
+      root.appendChild(refs.batch);
 
       refs.actionGuard = el('div', 'inbox-action-guard');
       refs.actionGuard.hidden = true;
@@ -2211,6 +2225,454 @@
       refs.actionGuard.appendChild(card);
     }
 
+    // ---------- 本批待审批清单（只读集中核对 · 逐项跳转 · 跨组导航；不含任何写操作） ----------
+    var BATCH_USAGE_MISSING = '收件箱接口未提供（本清单不额外拉取工单产物）';
+    var batchRowsCache = [];
+    var batchModelCache = null;
+
+    function isFiniteNum(v) {
+      return typeof v === 'number' && isFinite(v);
+    }
+
+    function loadBatchPrefs() {
+      try {
+        var raw = global.sessionStorage.getItem(BATCH_PREFS_KEY);
+        if (!raw) return;
+        var parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return;
+        if (typeof parsed.expanded === 'boolean') ui.batchExpanded = parsed.expanded;
+        if (typeof parsed.cursorKey === 'string') ui.batchCursorKey = parsed.cursorKey;
+        if (isFiniteNum(parsed.cursorIndex) && parsed.cursorIndex >= 0) {
+          ui.batchCursorIndex = Math.floor(parsed.cursorIndex);
+        }
+      } catch (e) { /* 忽略：存储不可用时仅保留本次页面内记忆 */ }
+    }
+
+    function saveBatchPrefs() {
+      try {
+        global.sessionStorage.setItem(BATCH_PREFS_KEY, JSON.stringify({
+          expanded: !!ui.batchExpanded,
+          cursorKey: ui.batchCursorKey || '',
+          cursorIndex: isFiniteNum(ui.batchCursorIndex) && ui.batchCursorIndex >= 0 ? Math.floor(ui.batchCursorIndex) : 0
+        }));
+      } catch (e) { /* 忽略 */ }
+    }
+
+    // 仅采纳接口明确判定的版本：可审批、仍待决定、未归档；判定字段缺失一律不纳入，绝不猜测。
+    function batchJudgement(item) {
+      if (!item || !item.projectId || !item.runId) return { included: false, unknown: false };
+      if (item.canApprove !== true) {
+        return { included: false, unknown: item.canApprove === undefined || item.canApprove === null };
+      }
+      if (item.archived === true) return { included: false, unknown: false };
+      var ap = String(item.approvalState || '').trim().toLowerCase();
+      var st = String(item.state || '').trim().toLowerCase();
+      if (ap === 'approved' || ap === 'rejected' || st === 'approved' || st === 'rejected') {
+        return { included: false, unknown: false };
+      }
+      if (typeof item.archived !== 'boolean') return { included: false, unknown: true };
+      return { included: true, unknown: false };
+    }
+
+    function batchChangeInfo(item) {
+      var stat = item && item.changeStat ? String(item.changeStat).trim() : '';
+      if (stat) return { text: stat, missing: [] };
+      var hasFiles = isFiniteNum(item && item.changedFileCount);
+      var hasAdded = isFiniteNum(item && item.linesAdded);
+      var hasDeleted = isFiniteNum(item && item.linesDeleted);
+      if (!hasFiles && !hasAdded && !hasDeleted) {
+        return { text: '', missing: ['文件变化'] };
+      }
+      var parts = [];
+      var missing = [];
+      if (hasFiles) parts.push(helpers.num(item.changedFileCount) + ' 个文件');
+      else missing.push('变更文件数');
+      if (hasAdded && hasDeleted) {
+        parts.push('+' + helpers.num(item.linesAdded) + ' / −' + helpers.num(item.linesDeleted));
+      } else if (hasAdded) {
+        parts.push('+' + helpers.num(item.linesAdded) + '（删行未提供）');
+        missing.push('删行数');
+      } else if (hasDeleted) {
+        parts.push('−' + helpers.num(item.linesDeleted) + '（增行未提供）');
+        missing.push('增行数');
+      } else {
+        missing.push('增删行数');
+      }
+      return { text: parts.join(' · '), missing: missing };
+    }
+
+    function batchPatchText(item) {
+      if (item.patchSummary) return clipText(item.patchSummary, MAX_BATCH_PATCH_LEN);
+      if (item.shortPatchSha) return '补丁 ' + item.shortPatchSha + '（接口未提供摘要）';
+      if (item.patchSha256) return '补丁 ' + helpers.short(item.patchSha256) + '（接口未提供摘要）';
+      return '';
+    }
+
+    // 按「项目 + 原始工单」归组；同组每份真正待批的版本各占一行，不合并、不去重丢失。
+    function collectBatch(model) {
+      var out = { rows: [], groups: [], groupCount: 0, unknownSkipped: 0 };
+      if (!ui.data || !model || !Array.isArray(model.scoped)) return out;
+      var byKey = (model.forest && model.forest.byKey) || Object.create(null);
+      var groupMap = Object.create(null);
+      var groupOrder = [];
+      for (var i = 0; i < model.scoped.length; i += 1) {
+        var it = model.scoped[i];
+        var judge = batchJudgement(it);
+        if (!judge.included) {
+          if (judge.unknown) out.unknownSkipped += 1;
+          continue;
+        }
+        var key = nodeKeyOf(it.projectId, it.runId);
+        var node = byKey[key];
+        var rootNode = node && node.rootKey ? byKey[node.rootKey] : null;
+        var rootItem = rootNode && rootNode.item ? rootNode.item : it;
+        var rootRel = rootNode ? (rootNode.relation || '') : '';
+        var rootRawParent = String(rootItem.parentRunId || '').trim();
+        var groupDetached = !!rootRawParent;
+        var groupSortId = (groupDetached && rootRel === 'missing_parent') ? rootRawParent : String(rootItem.runId || '');
+        var gKey = nodeKeyOf(it.projectId, groupSortId);
+        var group = groupMap[gKey];
+        if (!group) {
+          group = {
+            key: gKey,
+            projectId: it.projectId,
+            sortRootId: groupSortId,
+            rootItem: rootItem,
+            parentRunId: rootRawParent,
+            detachedParent: groupDetached,
+            relation: rootRel,
+            relationNote: rootNode ? (rootNode.relationNote || '') : '',
+            rows: []
+          };
+          groupMap[gKey] = group;
+          groupOrder.push(group);
+        }
+        var itemRawParent = String(it.parentRunId || '').trim();
+        var itemRel = node ? (node.relation || '') : '';
+        var rowDetached = !!itemRawParent && itemRel !== 'child';
+        var row = {
+          key: key,
+          item: it,
+          rootItem: rootItem,
+          groupKey: gKey,
+          parentRunId: itemRawParent,
+          detachedParent: rowDetached,
+          relation: itemRel,
+          relationNote: node ? (node.relationNote || '') : '',
+          index: 0
+        };
+        group.rows.push(row);
+      }
+
+      // 稳定排序：组按项目与原始工单号，组内按时间先后，保证刷新后顺序不跳动。
+      groupOrder.sort(function (a, b) {
+        if (a.projectId !== b.projectId) return a.projectId < b.projectId ? -1 : 1;
+        var ra = String(a.sortRootId || '');
+        var rb = String(b.sortRootId || '');
+        return ra === rb ? 0 : (ra < rb ? -1 : 1);
+      });
+      var ordered = [];
+      for (var g = 0; g < groupOrder.length; g += 1) {
+        groupOrder[g].rows.sort(function (a, b) { return compareTimeAsc(a.item, b.item); });
+        for (var r = 0; r < groupOrder[g].rows.length; r += 1) ordered.push(groupOrder[g].rows[r]);
+      }
+      for (var o = 0; o < ordered.length; o += 1) ordered[o].index = o;
+
+      out.rows = ordered;
+      out.groups = groupOrder;
+      out.groupCount = groupOrder.length;
+      return out;
+    }
+
+    // 当前项仍待批则保持指向；已被处理移出清单时按原位置指向紧随其后的下一张。
+    function resolveBatchCursor(rows) {
+      var prevKey = ui.batchCursorKey;
+      var prevIdx = ui.batchCursorIndex;
+      if (!rows.length) {
+        ui.batchCursorKey = '';
+        ui.batchCursorIndex = 0;
+        if (prevKey !== ui.batchCursorKey || prevIdx !== ui.batchCursorIndex) saveBatchPrefs();
+        return -1;
+      }
+      var idx = -1;
+      if (ui.batchCursorKey) {
+        for (var i = 0; i < rows.length; i += 1) {
+          if (rows[i].key === ui.batchCursorKey) { idx = i; break; }
+        }
+      }
+      if (idx < 0) {
+        idx = Math.min(Math.max(ui.batchCursorIndex, 0), rows.length - 1);
+        ui.batchCursorKey = rows[idx].key;
+      }
+      ui.batchCursorIndex = idx;
+      if (prevKey !== ui.batchCursorKey || prevIdx !== ui.batchCursorIndex) saveBatchPrefs();
+      return idx;
+    }
+
+    function setBatchCursor(rowKey, rowIndex, skipPaint) {
+      ui.batchCursorKey = rowKey || '';
+      ui.batchCursorIndex = isFiniteNum(rowIndex) && rowIndex >= 0 ? Math.floor(rowIndex) : 0;
+      saveBatchPrefs();
+      ui.batchRenderSig = '';
+      if (!skipPaint && batchModelCache) {
+        paintBatch(batchModelCache);
+      }
+    }
+
+    function goBatchOffset(offset) {
+      var rows = batchRowsCache;
+      if (!rows.length) return;
+      var cur = resolveBatchCursor(rows);
+      var next = cur + offset;
+      if (next < 0 || next >= rows.length) return;
+      var target = rows[next];
+      setBatchCursor(target.key, next);
+      if (onOpenRun) onOpenRun(target.item, '#approval');
+    }
+
+    // 在下方既有清单中展开并滚动到该工单（沿用现有聚焦机制，仅在点击时触发，不自动滚动）。
+    function focusBatchItemInList(item, rowKey, rowIndex) {
+      if (!item) return;
+      if (rowKey) setBatchCursor(rowKey, rowIndex, true);
+      ui.archiveScope = 'active';
+      if (ui.bucket !== 'all' && ui.bucket !== item.bucket) ui.bucket = 'all';
+      ui.query = '';
+      if (refs.searchInput) refs.searchInput.value = '';
+      ui.focusRunKey = nodeKeyOf(item.projectId, item.runId);
+      ui.pendingFocusScroll = true;
+      ui.lastRenderSig = '';
+      renderAll();
+      notifyFilterChange();
+    }
+
+    function batchUnknownNote(count) {
+      return el('p', 'inbox-batch-unknown',
+        '另有 ' + helpers.num(count) + ' 条工单缺少可审批或归档判定字段，未纳入本清单（不做猜测）。');
+    }
+
+    function renderBatchRow(row, cursor) {
+      var item = row.item;
+      var isCurrent = row.index === cursor;
+      var wrap = el('div', 'inbox-batch-row' + (isCurrent ? ' is-current' : ''));
+
+      var main = el('div', 'inbox-batch-row-main');
+      var titleLink = makeRunLink(item, '#approval', 'inbox-batch-row-title', item.title ? String(item.title) : '未命名任务');
+      (function (rowKey, rowIndex) {
+        titleLink.addEventListener('click', function () { setBatchCursor(rowKey, rowIndex); });
+      })(row.key, row.index);
+      main.appendChild(titleLink);
+
+      var isAssociated = !!row.parentRunId || String(row.rootItem.runId || '') !== String(item.runId || '');
+      var idPill = el('span', 'pill is-mono',
+        (isAssociated ? '关联修订单 ' : '主单 ') + (item.shortRunId || helpers.short(item.runId)));
+      idPill.title = '完整工单号：' + item.runId;
+      main.appendChild(idPill);
+      if (row.detachedParent) {
+        var relLabel = row.relation === 'cross_project'
+          ? ('父单 ' + helpers.short(row.parentRunId) + ' 属其他项目')
+          : ((row.relation === 'cycle' || row.relation === 'self_cycle')
+            ? '父单关联异常已断开'
+            : ('父单 ' + helpers.short(row.parentRunId) + ' 未在当前列表'));
+        var relPill = el('span', 'pill tone-quota', relLabel);
+        if (row.relationNote) relPill.title = row.relationNote;
+        main.appendChild(relPill);
+      }
+      if (isCurrent) main.appendChild(el('span', 'chip', '当前项'));
+      wrap.appendChild(main);
+
+      var changeInfo = batchChangeInfo(item);
+      var patchText = batchPatchText(item);
+      var unknown = [];
+      var facts = el('dl', 'inbox-batch-facts');
+      facts.appendChild(el('dt', null, '文件变化'));
+      facts.appendChild(el('dd', null, changeInfo.text || '未提供'));
+      for (var mi = 0; mi < changeInfo.missing.length; mi += 1) {
+        unknown.push(changeInfo.missing[mi]);
+      }
+      facts.appendChild(el('dt', null, '补丁摘要'));
+      facts.appendChild(el('dd', null, patchText || '未提供'));
+      if (!patchText) unknown.push('补丁摘要');
+      facts.appendChild(el('dt', null, '已上报执行量'));
+      facts.appendChild(el('dd', null, BATCH_USAGE_MISSING));
+      unknown.push('已上报执行量');
+      if (!item.title) unknown.push('标题');
+      wrap.appendChild(facts);
+
+      wrap.appendChild(el('div', 'inbox-batch-unknown',
+        '未提供字段：' + unknown.join('、') + '（收件箱接口未返回，本清单不额外拉取完整对话或工单产物）'));
+
+      var actions = el('div', 'inbox-batch-row-actions');
+      var approveLink = makeRunLink(item, '#approval', 'btn-approval inbox-action-link is-xs', '进入核对与审批 →');
+      (function (rowKey, rowIndex) {
+        approveLink.addEventListener('click', function () { setBatchCursor(rowKey, rowIndex); });
+      })(row.key, row.index);
+      actions.appendChild(approveLink);
+      var locateBtn = el('button', 'btn-ghost is-xs', '在收件箱中定位');
+      locateBtn.type = 'button';
+      (function (targetItem, rowKey, rowIndex) {
+        locateBtn.addEventListener('click', function () { focusBatchItemInList(targetItem, rowKey, rowIndex); });
+      })(item, row.key, row.index);
+      actions.appendChild(locateBtn);
+      wrap.appendChild(actions);
+
+      return wrap;
+    }
+
+    function paintBatch(model) {
+      if (!refs.batch) return;
+      if (model) batchModelCache = model;
+      if (!ui.data) {
+        refs.batch.hidden = true;
+        clear(refs.batch);
+        ui.batchRenderSig = '';
+        batchRowsCache = [];
+        return;
+      }
+
+      var batch = collectBatch(batchModelCache);
+      if (ui.pendingBatchFocusSync) {
+        ui.pendingBatchFocusSync = false;
+        if (ui.focusRunKey) {
+          for (var fi = 0; fi < batch.rows.length; fi += 1) {
+            if (batch.rows[fi].key === ui.focusRunKey) {
+              ui.batchCursorKey = batch.rows[fi].key;
+              ui.batchCursorIndex = fi;
+              saveBatchPrefs();
+              break;
+            }
+          }
+        }
+      }
+      var cursor = resolveBatchCursor(batch.rows);
+      batchRowsCache = batch.rows;
+
+      var sig = JSON.stringify([
+        ui.batchExpanded,
+        ui.batchCursorKey,
+        cursor,
+        ui.project,
+        batch.unknownSkipped,
+        batch.groupCount,
+        batch.groups.map(function (grp) {
+          var rt = grp.rootItem;
+          return [
+            grp.key, grp.projectId, grp.detachedParent, grp.relation, grp.parentRunId,
+            rt.runId, rt.shortRunId, rt.title, rt.projectName
+          ];
+        }),
+        batch.rows.map(function (row) {
+          var it = row.item;
+          return [
+            row.key, row.groupKey, row.detachedParent, row.relation, row.parentRunId,
+            it.stateVersion, it.state, it.approvalState, it.shortRunId, it.title, it.updatedAt,
+            it.changeStat, it.changedFileCount, it.linesAdded, it.linesDeleted,
+            it.patchSummary, it.shortPatchSha, it.patchSha256
+          ];
+        })
+      ]);
+      if (ui.batchRenderSig === sig && refs.batch.firstChild) return;
+      ui.batchRenderSig = sig;
+
+      refs.batch.hidden = false;
+      clear(refs.batch);
+
+      var head = el('div', 'inbox-batch-head');
+      var toggle = el('button', 'inbox-batch-toggle');
+      toggle.type = 'button';
+      toggle.setAttribute('aria-expanded', ui.batchExpanded ? 'true' : 'false');
+      toggle.setAttribute('aria-controls', 'inboxBatchBody');
+      var caret = el('span', 'inbox-batch-caret', ui.batchExpanded ? '▾' : '▸');
+      caret.setAttribute('aria-hidden', 'true');
+      toggle.appendChild(caret);
+      toggle.appendChild(el('span', 'inbox-batch-title', '本批待审批'));
+      toggle.appendChild(el('span', 'pill tone-approval',
+        helpers.num(batch.rows.length) + ' 项 · ' + helpers.num(batch.groupCount) + ' 组'));
+      toggle.appendChild(el('span', 'inbox-batch-toggle-state', ui.batchExpanded ? '收起' : '展开'));
+      toggle.addEventListener('click', function () {
+        ui.batchExpanded = !ui.batchExpanded;
+        saveBatchPrefs();
+        ui.batchRenderSig = '';
+        paintBatch(null);
+      });
+      head.appendChild(toggle);
+
+      var nav = el('div', 'inbox-batch-nav');
+      nav.appendChild(el('span', 'inbox-batch-counter',
+        batch.rows.length
+          ? ('第 ' + helpers.num(cursor + 1) + ' / 共 ' + helpers.num(batch.rows.length) + ' 项')
+          : '共 0 项'));
+      if (batch.rows.length) {
+        var prevBtn = el('button', 'btn-ghost is-xs', '上一张');
+        prevBtn.type = 'button';
+        prevBtn.disabled = cursor <= 0;
+        prevBtn.addEventListener('click', function () { goBatchOffset(-1); });
+        var nextBtn = el('button', 'btn-ghost is-xs', '下一张');
+        nextBtn.type = 'button';
+        nextBtn.disabled = cursor >= batch.rows.length - 1;
+        nextBtn.addEventListener('click', function () { goBatchOffset(1); });
+        nav.appendChild(prevBtn);
+        nav.appendChild(nextBtn);
+      }
+      head.appendChild(nav);
+      refs.batch.appendChild(head);
+
+      refs.batch.appendChild(el('p', 'inbox-batch-note',
+        '只列出接口明确判定为可审批、仍待决定且未归档的版本，按项目与原始工单归组，同组每份待批版本各占一行。' +
+        '范围：' + (ui.project ? ('项目 ' + ui.project) : '全部已授权项目') +
+        '，不受下方状态分桶与搜索影响。逐项跳转仅打开对应工单的人工审批区，审批仍需逐项人工确认。'));
+
+      var body = el('div', 'inbox-batch-body');
+      body.id = 'inboxBatchBody';
+      if (!ui.batchExpanded) {
+        body.hidden = true;
+        refs.batch.appendChild(body);
+        return;
+      }
+
+      if (!batch.rows.length) {
+        body.appendChild(el('p', 'empty', '当前没有待审批的版本'));
+        if (batch.unknownSkipped > 0) body.appendChild(batchUnknownNote(batch.unknownSkipped));
+        refs.batch.appendChild(body);
+        return;
+      }
+
+      for (var g = 0; g < batch.groups.length; g += 1) {
+        var group = batch.groups[g];
+        var rootItem = group.rootItem;
+        var gWrap = el('div', 'inbox-batch-group');
+        var gHead = el('div', 'inbox-batch-group-head');
+        var projLabel = rootItem.projectName && rootItem.projectName !== rootItem.projectId
+          ? rootItem.projectName + ' (' + rootItem.projectId + ')'
+          : rootItem.projectId;
+        gHead.appendChild(el('span', 'pill', '项目 ' + projLabel));
+        if (group.detachedParent && group.relation === 'missing_parent') {
+          var missPill = el('span', 'pill is-mono', '父单 ' + helpers.short(group.parentRunId));
+          missPill.title = '完整父工单号：' + group.parentRunId + '（未在当前收件箱列表中）';
+          gHead.appendChild(missPill);
+          gHead.appendChild(el('span', 'inbox-batch-group-title', '父单未在当前列表'));
+        } else if (group.detachedParent) {
+          var detPill = el('span', 'pill is-mono', '关联修订单 ' + (rootItem.shortRunId || helpers.short(rootItem.runId)));
+          detPill.title = '完整工单号：' + rootItem.runId;
+          gHead.appendChild(detPill);
+          gHead.appendChild(el('span', 'inbox-batch-group-title', rootItem.title || '未命名任务'));
+        } else {
+          var rootPill = el('span', 'pill is-mono',
+            '原始工单 ' + (rootItem.shortRunId || helpers.short(rootItem.runId)));
+          rootPill.title = '完整原始工单号：' + rootItem.runId;
+          gHead.appendChild(rootPill);
+          gHead.appendChild(el('span', 'inbox-batch-group-title', rootItem.title || '未命名原始工单'));
+        }
+        gHead.appendChild(el('span', 'chip', '本组 ' + helpers.num(group.rows.length) + ' 份待批'));
+        gWrap.appendChild(gHead);
+        for (var r = 0; r < group.rows.length; r += 1) {
+          gWrap.appendChild(renderBatchRow(group.rows[r], cursor));
+        }
+        body.appendChild(gWrap);
+      }
+      if (batch.unknownSkipped > 0) body.appendChild(batchUnknownNote(batch.unknownSkipped));
+      refs.batch.appendChild(body);
+    }
+
     function syncModeControls(unarchivedCount, archivedCount, visibleGroupsCount, visibleRunsCount, zoneTotalRuns, pendingCount) {
       var isGrouped = ui.viewMode === 'grouped';
       var isArchived = ui.archiveScope === 'archived';
@@ -2592,6 +3054,7 @@
       );
       updateBanner();
       paintBuckets(model.unarchived);
+      paintBatch(model);
       paintList(model);
     }
 
@@ -2612,6 +3075,7 @@
             ui.pendingFocusScroll = true;
           }
           ui.focusRunKey = nextFocus;
+          if (nextFocus) ui.pendingBatchFocusSync = true;
         }
         if (patch.query !== undefined) {
           ui.query = patch.query || '';
