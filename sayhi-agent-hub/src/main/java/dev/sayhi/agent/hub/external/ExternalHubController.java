@@ -27,6 +27,30 @@ public class ExternalHubController {
 
   private static final Pattern LOOPBACK_HOST =
       Pattern.compile("^(127\\.0\\.0\\.1|localhost|\\[::1\\])(:\\d{1,5})?$");
+  private static final java.util.Set<String> FORBIDDEN_OVERRIDE_PARAMS =
+      java.util.Set.of(
+          "path",
+          "root",
+          "repo",
+          "repository",
+          "branch",
+          "targetbranch",
+          "ref",
+          "targetref",
+          "remote",
+          "url",
+          "source",
+          "sourcesfile",
+          "snapshot",
+          "snapshotfile",
+          "mirror",
+          "mirrorpath",
+          "locationref",
+          "token",
+          "credential",
+          "credentials",
+          "auth",
+          "config");
 
   private final ExternalHubService service;
   private final ExternalQueueService queueService;
@@ -106,6 +130,21 @@ public class ExternalHubController {
     String ct = request.getContentType();
     if (ct == null || !ct.toLowerCase().startsWith("application/json")) {
       throw new ResponseStatusException(HttpStatus.UNSUPPORTED_MEDIA_TYPE, "仅接受 application/json");
+    }
+  }
+
+  /** 严禁从请求参数指定或覆盖本机路径、仓库、分支、核验来源地址或凭据。 */
+  private void rejectOverrideQueryParams(HttpServletRequest request) {
+    if (request == null) return;
+    java.util.Map<String, String[]> params = request.getParameterMap();
+    if (params == null || params.isEmpty()) return;
+    for (String key : params.keySet()) {
+      if (key == null) continue;
+      String normalized = key.trim().toLowerCase(java.util.Locale.ROOT).replace("_", "").replace("-", "");
+      if (FORBIDDEN_OVERRIDE_PARAMS.contains(normalized)) {
+        throw new ResponseStatusException(
+            HttpStatus.BAD_REQUEST, "不允许通过请求参数指定或覆盖路径、仓库、分支、核验来源地址或凭据");
+      }
     }
   }
 
@@ -232,6 +271,7 @@ public class ExternalHubController {
       @PathVariable String projectId,
       @PathVariable String runId) {
     guard(request);
+    rejectOverrideQueryParams(request);
     if (preflightService == null) {
       throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "交付预检服务不可用");
     }
@@ -247,6 +287,7 @@ public class ExternalHubController {
       @PathVariable String projectId,
       @PathVariable String runId) {
     guard(request);
+    rejectOverrideQueryParams(request);
     if (preflightService == null) {
       throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "交付预检服务不可用");
     }
@@ -260,6 +301,7 @@ public class ExternalHubController {
       @PathVariable String projectId,
       @PathVariable String runId) {
     guard(request);
+    rejectOverrideQueryParams(request);
     if (releaseRecordService == null) {
       throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "只读发布记录服务不可用");
     }
@@ -275,6 +317,7 @@ public class ExternalHubController {
       @PathVariable String projectId,
       @PathVariable String runId) {
     guard(request);
+    rejectOverrideQueryParams(request);
     if (releaseRecordService == null) {
       throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "只读发布记录服务不可用");
     }

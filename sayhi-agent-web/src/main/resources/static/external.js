@@ -8827,7 +8827,35 @@
 
   function releaseLocalTone(status) {
     if (status === 'MERGED_LOCALLY') return 'handoff';
+    if (status === 'REVERTED') return 'fail';
     if (status === 'UNKNOWN') return 'quota';
+    return 'archived';
+  }
+
+  function releaseHistoricalTone(status) {
+    if (status === 'VERIFIED_EXACT' || status === 'VERIFIED_COMBINED') return 'done';
+    if (status === 'UNVERIFIED') return 'quota';
+    return 'archived';
+  }
+
+  function releaseContainmentTone(status) {
+    if (status === 'FULLY_CONTAINED') return 'done';
+    if (status === 'PARTIALLY_DIVERGED' || status === 'ABSENT_IN_OLDER_SNAPSHOT') return 'handoff';
+    if (status === 'UNVERIFIED') return 'quota';
+    return 'archived';
+  }
+
+  function releaseDeliveryTone(status, allowRedelivery) {
+    if (allowRedelivery === true || status === 'ALLOWED') return 'done';
+    if (status === 'BLOCKED_ALREADY_INTEGRATED') return 'handoff';
+    if (status === 'BLOCKED_CONFLICT') return 'fail';
+    return 'quota';
+  }
+
+  function releaseSourceTone(status, stale) {
+    if (stale === true || status === 'STALE' || status === 'UNVERIFIED' || status === 'INCOMPLETE') return 'quota';
+    if (status === 'VERIFIED' || status === 'READY') return 'done';
+    if (status === 'CONFLICT' || status === 'PERMISSION_DENIED') return 'fail';
     return 'archived';
   }
 
@@ -8881,7 +8909,36 @@
         data.pullRequest && [data.pullRequest.present, data.pullRequest.number, data.pullRequest.state, data.pullRequest.url],
         data.association && data.association.status,
         data.evidence && data.evidence.remote && data.evidence.remote.status,
-        data.evidence && data.evidence.differences ? data.evidence.differences.length : 0
+        data.evidence && data.evidence.differences ? data.evidence.differences.length : 0,
+        data.verification && [
+          data.verification.historicalIntegration && [
+            data.verification.historicalIntegration.status,
+            data.verification.historicalIntegration.commitShortSha,
+            data.verification.historicalIntegration.reasonCode
+          ],
+          data.verification.subsequentChange && data.verification.subsequentChange.status,
+          data.verification.currentContainment && [
+            data.verification.currentContainment.authoritativeStatus,
+            data.verification.currentContainment.workbenchStatus
+          ],
+          data.verification.deliveryEligibility && [
+            data.verification.deliveryEligibility.status,
+            data.verification.deliveryEligibility.allowRedelivery
+          ],
+          data.verification.sources && [
+            data.verification.sources.isolatedWorkbench && data.verification.sources.isolatedWorkbench.headShortSha,
+            data.verification.sources.authoritativeMainline && [
+              data.verification.sources.authoritativeMainline.status,
+              data.verification.sources.authoritativeMainline.headShortSha,
+              data.verification.sources.authoritativeMainline.stale
+            ],
+            data.verification.sources.remoteReleaseTarget && [
+              data.verification.sources.remoteReleaseTarget.status,
+              data.verification.sources.remoteReleaseTarget.headShortSha,
+              data.verification.sources.remoteReleaseTarget.stale
+            ]
+          ]
+        ]
       ] : null
     ];
   }
@@ -9032,34 +9089,56 @@
     }
 
     var pills = el('div', 'release-strip-pills');
+    var v = data.verification || null;
+    var hist = v && v.historicalIntegration ? v.historicalIntegration : null;
+    var cont = v && v.currentContainment ? v.currentContainment : null;
+    var deliv = v && v.deliveryEligibility ? v.deliveryEligibility : null;
+    var srcs = v && v.sources ? v.sources : null;
 
-    // 1. 是否已审批
+    // 1. 是否已审批（独立）
     var ap = data.approval || {};
     var p1 = el('div', 'release-mini-cell');
-    p1.appendChild(el('span', 'release-mini-k', '是否已审批'));
+    p1.appendChild(el('span', 'release-mini-k', '外部审批（独立）'));
     p1.appendChild(el('span', 'pill tone-' + releaseApprovalTone(ap.status), ap.statusLabel || ap.status || '未知'));
     pills.appendChild(p1);
 
-    // 2. 是否已本地合入
+    // 2. 历史合入事实（权威主线内容证据）
     var lm = data.localMerge || {};
     var p2 = el('div', 'release-mini-cell');
-    p2.appendChild(el('span', 'release-mini-k', '是否已本地合入'));
-    p2.appendChild(el('span', 'pill tone-' + releaseLocalTone(lm.status),
-      (lm.statusLabel || lm.status || '未知') + (data.localCommitShort ? (' · ' + data.localCommitShort) : '')));
+    p2.appendChild(el('span', 'release-mini-k', hist ? '历史合入事实' : '是否已本地合入'));
+    if (hist) {
+      p2.appendChild(el('span', 'pill tone-' + releaseHistoricalTone(hist.status),
+        (hist.statusLabel || hist.status || '未核实') + (hist.commitShortSha ? (' · ' + hist.commitShortSha) : '')));
+    } else {
+      p2.appendChild(el('span', 'pill tone-' + releaseLocalTone(lm.status),
+        (lm.statusLabel || lm.status || '未知') + (data.localCommitShort ? (' · ' + data.localCommitShort) : '')));
+    }
     pills.appendChild(p2);
 
-    // 3. 远端目标分支进度
+    // 3. 当前包含与后续变化（权威主线 / 隔离副本）
+    if (cont) {
+      var p2b = el('div', 'release-mini-cell');
+      p2b.appendChild(el('span', 'release-mini-k', '当前包含（主线 / 副本）'));
+      var contText = (cont.authoritativeStatusLabel || cont.authoritativeStatus || '未核实') +
+        (cont.workbenchStatus && cont.workbenchStatus !== cont.authoritativeStatus
+          ? (' / 副本：' + (cont.workbenchStatusLabel || cont.workbenchStatus))
+          : '');
+      p2b.appendChild(el('span', 'pill tone-' + releaseContainmentTone(cont.authoritativeStatus), contText));
+      pills.appendChild(p2b);
+    }
+
+    // 4. 远端目标分支进度
     var p3 = el('div', 'release-mini-cell');
-    p3.appendChild(el('span', 'release-mini-k', '远端实际进度'));
+    p3.appendChild(el('span', 'release-mini-k', '远端实际发布'));
     p3.appendChild(el('span', 'pill tone-' + releaseRemoteTone(data.remoteProgress, data.remoteSuccess),
       data.remoteProgressLabel || data.remoteProgress || '未核实'));
     pills.appendChild(p3);
 
-    // 4. PR 进展
+    // 5. 交付预检门槛 / PR 进展
     var pr = data.pullRequest || {};
     var p4 = el('div', 'release-mini-cell');
-    p4.appendChild(el('span', 'release-mini-k', 'PR 进度'));
     if (pr.present && pr.number) {
+      p4.appendChild(el('span', 'release-mini-k', 'PR 进度'));
       var prTone = pr.state === 'MERGED' && data.remoteSuccess ? 'done'
         : ((pr.state === 'OPEN' || pr.state === 'DRAFT') ? 'handoff'
           : (pr.state === 'CLOSED_UNMERGED' ? 'fail' : 'quota'));
@@ -9073,7 +9152,12 @@
         prRow.appendChild(prLink);
       }
       p4.appendChild(prRow);
+    } else if (deliv) {
+      p4.appendChild(el('span', 'release-mini-k', '再次交付预检门槛'));
+      p4.appendChild(el('span', 'pill tone-' + releaseDeliveryTone(deliv.status, deliv.allowRedelivery),
+        deliv.statusLabel || deliv.status || '未放行'));
     } else {
+      p4.appendChild(el('span', 'release-mini-k', 'PR 进度'));
       p4.appendChild(el('span', 'pill tone-archived', pr.stateLabel || '直推主线（无 PR）'));
     }
     pills.appendChild(p4);
@@ -9084,11 +9168,32 @@
     var locEv = ev.local || {};
     var remEv = ev.remote || {};
     var diffs = Array.isArray(ev.differences) ? ev.differences : [];
-    var footBits = [
-      '本地证据：' + (locEv.source || '本地 Git / 预检'),
-      '远端核查：' + (remEv.statusLabel || remEv.status || '未核实') + (remEv.source ? ('（' + remEv.source + '）') : ''),
-      '最后核对：' + (data.lastVerifiedAt ? shortTime(data.lastVerifiedAt) : '—')
-    ];
+    var footBits = [];
+    if (srcs) {
+      var wbS = srcs.isolatedWorkbench;
+      var auS = srcs.authoritativeMainline;
+      var rmS = srcs.remoteReleaseTarget;
+      if (wbS) {
+        footBits.push('隔离副本：' + (wbS.branch || '—') + (wbS.headShortSha ? ('@' + wbS.headShortSha) : ''));
+      }
+      if (auS) {
+        footBits.push('权威主线：' + (auS.configured
+          ? ((auS.displayName || '权威主线') + (auS.branch ? (' ' + auS.branch) : '') + (auS.headShortSha ? ('@' + auS.headShortSha) : '') + ' · ' + (auS.statusLabel || auS.status))
+          : '未配置独立来源'));
+      }
+      if (rmS) {
+        footBits.push('远端目标：' + (rmS.configured
+          ? ((rmS.repository || rmS.displayName || '远端') + (rmS.branch ? (':' + rmS.branch) : '') + ' · ' + (rmS.statusLabel || rmS.status))
+          : '未配置'));
+      }
+      footBits.push('核对于 ' + (data.lastVerifiedAt ? shortTime(data.lastVerifiedAt) : '—'));
+    } else {
+      footBits = [
+        '本地证据：' + (locEv.source || '本地 Git / 预检'),
+        '远端核查：' + (remEv.statusLabel || remEv.status || '未核实') + (remEv.source ? ('（' + remEv.source + '）') : ''),
+        '最后核对：' + (data.lastVerifiedAt ? shortTime(data.lastVerifiedAt) : '—')
+      ];
+    }
     box.appendChild(el('div', 'release-strip-foot', footBits.join(' · ')));
 
     if (diffs.length > 0) {
@@ -9140,7 +9245,7 @@
       state.releaseBusy,
       state.releaseReportOpen,
       isStale,
-      rel ? [rel.error, data && data.checkedAt, data && data.lastVerifiedAt, data && data.remoteProgress, data && data.localCommit] : null,
+      rel ? [rel.error, data && data.checkedAt, data && data.lastVerifiedAt, data && data.remoteProgress, data && data.localCommit, releaseSummarySig(d)] : null,
       d.gate && d.gate.patchSha256,
       d.gate && d.gate.reviewSha256,
       (d.decisions || []).length
@@ -9183,7 +9288,7 @@
           '检测到工单补丁、复核或审批决定已发生变化，下方旧发布记录快照已失效，请点击「重新核对发布状态（只读）」刷新。'));
       }
 
-      // 四维第一眼卡片：审批 | 本地合入 | 远端实际进度 | PR 进度
+      // 多维解耦状态卡片：审批 | 历史合入事实 | 后续变化与当前包含 | 远端实际发布 | 再次交付预检门槛 | PR 进展
       var ap = data.approval || {};
       var lm = data.localMerge || {};
       var pr = data.pullRequest || {};
@@ -9192,28 +9297,66 @@
       var remEv = ev.remote || {};
       var assoc = data.association || {};
       var diffs = Array.isArray(ev.differences) ? ev.differences : [];
+      var ver = data.verification || null;
+      var hist = ver && ver.historicalIntegration ? ver.historicalIntegration : null;
+      var sub = ver && ver.subsequentChange ? ver.subsequentChange : null;
+      var cont = ver && ver.currentContainment ? ver.currentContainment : null;
+      var deliv = ver && ver.deliveryEligibility ? ver.deliveryEligibility : null;
+      var srcs = ver && ver.sources ? ver.sources : null;
 
-      var kpiGrid = el('div', 'release-kpi-grid');
+      var kpiGrid = el('div', 'release-kpi-grid' + (ver ? ' is-six' : ''));
 
       var kAp = el('div', 'release-kpi tone-' + releaseApprovalTone(ap.status));
-      kAp.appendChild(el('div', 'release-kpi-k', '1. 是否已审批'));
+      kAp.appendChild(el('div', 'release-kpi-k', '外部审批（独立）'));
       kAp.appendChild(el('div', 'release-kpi-v', ap.statusLabel || ap.status || '未知'));
       kAp.appendChild(el('div', 'release-kpi-sub', ap.detail || ''));
       kAp.appendChild(el('div', 'release-kpi-notice', ap.independenceNotice || '审批通过并不代表发布完成。'));
       kpiGrid.appendChild(kAp);
 
-      var kLoc = el('div', 'release-kpi tone-' + releaseLocalTone(lm.status));
-      kLoc.appendChild(el('div', 'release-kpi-k', '2. 是否已本地合入'));
-      kLoc.appendChild(el('div', 'release-kpi-v', lm.statusLabel || lm.status || '未知'));
-      kLoc.appendChild(el('div', 'release-kpi-sub',
-        (data.localCommitShort ? ('本地提交：' + data.localCommitShort + ' · ') : '') + (lm.detail || '')));
-      kpiGrid.appendChild(kLoc);
+      if (hist) {
+        var kHist = el('div', 'release-kpi tone-' + releaseHistoricalTone(hist.status));
+        kHist.appendChild(el('div', 'release-kpi-k', '1. 历史合入事实（内容证据）'));
+        kHist.appendChild(el('div', 'release-kpi-v', hist.statusLabel || hist.status || '未核实'));
+        var histMeta = [];
+        if (hist.commitShortSha) histMeta.push('合入提交 ' + hist.commitShortSha + (hist.parentShortSha ? ('（父 ' + hist.parentShortSha + '）') : ''));
+        if (hist.totalFilesCount > 0) histMeta.push('文件 ' + num(hist.matchedFilesCount || 0) + '/' + num(hist.totalFilesCount));
+        if (hist.reasonCode && hist.reasonCode !== 'OK') histMeta.push('原因码 ' + hist.reasonCode);
+        kHist.appendChild(el('div', 'release-kpi-sub',
+          (histMeta.length ? (histMeta.join(' · ') + ' — ') : '') + (hist.detail || '')));
+        kpiGrid.appendChild(kHist);
+
+        var kCont = el('div', 'release-kpi tone-' + releaseContainmentTone(cont ? cont.authoritativeStatus : 'UNVERIFIED'));
+        kCont.appendChild(el('div', 'release-kpi-k', '2. 后续变化与当前包含'));
+        kCont.appendChild(el('div', 'release-kpi-v',
+          (sub ? (sub.statusLabel || sub.status) : '未核实') + ' · 主线' + (cont ? (cont.authoritativeStatusLabel || cont.authoritativeStatus) : '未核实')));
+        var contLines = [];
+        if (cont && cont.authoritativeDetail) contLines.push('权威主线：' + cont.authoritativeDetail);
+        if (cont && cont.workbenchDetail) contLines.push('隔离副本：' + (cont.workbenchStatusLabel || '') + ' — ' + cont.workbenchDetail);
+        kCont.appendChild(el('div', 'release-kpi-sub', contLines.join('；')));
+        kpiGrid.appendChild(kCont);
+      } else {
+        var kLoc = el('div', 'release-kpi tone-' + releaseLocalTone(lm.status));
+        kLoc.appendChild(el('div', 'release-kpi-k', '2. 是否已本地合入'));
+        kLoc.appendChild(el('div', 'release-kpi-v', lm.statusLabel || lm.status || '未知'));
+        kLoc.appendChild(el('div', 'release-kpi-sub',
+          (data.localCommitShort ? ('本地提交：' + data.localCommitShort + ' · ') : '') + (lm.detail || '')));
+        kpiGrid.appendChild(kLoc);
+      }
 
       var kRem = el('div', 'release-kpi tone-' + releaseRemoteTone(data.remoteProgress, data.remoteSuccess));
-      kRem.appendChild(el('div', 'release-kpi-k', '3. 远端目标分支进度'));
+      kRem.appendChild(el('div', 'release-kpi-k', hist ? '3. 远端目标分支实际发布' : '3. 远端目标分支进度'));
       kRem.appendChild(el('div', 'release-kpi-v', data.remoteProgressLabel || data.remoteProgress || '未核实'));
       kRem.appendChild(el('div', 'release-kpi-sub', remEv.summary || ''));
       kpiGrid.appendChild(kRem);
+
+      if (deliv) {
+        var kDeliv = el('div', 'release-kpi tone-' + releaseDeliveryTone(deliv.status, deliv.allowRedelivery));
+        kDeliv.appendChild(el('div', 'release-kpi-k', '4. 再次交付预检许可（严格门槛）'));
+        kDeliv.appendChild(el('div', 'release-kpi-v', deliv.statusLabel || deliv.status || '未放行'));
+        kDeliv.appendChild(el('div', 'release-kpi-sub', deliv.detail || ''));
+        kDeliv.appendChild(el('div', 'release-kpi-notice', '历史合入结果绝不解锁旧补丁或降低交付门槛。'));
+        kpiGrid.appendChild(kDeliv);
+      }
 
       var prTone = pr.present
         ? (pr.state === 'MERGED' && data.remoteSuccess ? 'done'
@@ -9221,7 +9364,7 @@
             : (pr.state === 'CLOSED_UNMERGED' ? 'fail' : 'quota')))
         : 'archived';
       var kPr = el('div', 'release-kpi tone-' + prTone);
-      kPr.appendChild(el('div', 'release-kpi-k', '4. PR 进展'));
+      kPr.appendChild(el('div', 'release-kpi-k', hist ? '5. PR 进展' : '4. PR 进展'));
       kPr.appendChild(el('div', 'release-kpi-v',
         pr.present && pr.number ? ('#' + num(pr.number) + ' · ' + (pr.stateLabel || pr.state)) : (pr.stateLabel || '直推主线（无 PR）')));
       kPr.appendChild(el('div', 'release-kpi-sub', pr.detail || ''));
@@ -9234,6 +9377,77 @@
       }
       kpiGrid.appendChild(kPr);
       node.appendChild(kpiGrid);
+
+      // 三源只读核验来源与观测时间表（脱敏逻辑标识，不含本机路径或凭据）
+      if (srcs) {
+        node.appendChild(el('h3', null, '三源只读核验来源与观测时间（隔离副本 / 权威主线 / 远端目标）'));
+        var sWrap = el('div', 'table-wrap');
+        var sTable = el('table');
+        var sHead = el('thead');
+        var sHr = el('tr');
+        ['核验通道', '逻辑来源名', '仓库 / 分支', '观测 HEAD', '观测时间', '状态 / 原因码'].forEach(function (h) {
+          var th = el('th', null, h);
+          th.scope = 'col';
+          sHr.appendChild(th);
+        });
+        sHead.appendChild(sHr);
+        sTable.appendChild(sHead);
+        var sBody = el('tbody');
+        var sourceRows = [
+          ['隔离工作副本', srcs.isolatedWorkbench],
+          ['权威只读主线', srcs.authoritativeMainline],
+          ['远端发布目标', srcs.remoteReleaseTarget]
+        ];
+        for (var si = 0; si < sourceRows.length; si += 1) {
+          var sLabel = sourceRows[si][0];
+          var sm = sourceRows[si][1];
+          if (!sm) continue;
+          var str = el('tr');
+          var std0 = el('td', null, sLabel);
+          std0.setAttribute('data-label', '核验通道');
+          var std1 = el('td', null, (sm.displayName || '—') + (sm.sourceType ? ('（' + sm.sourceType + '）') : ''));
+          std1.setAttribute('data-label', '逻辑来源名');
+          var std2 = el('td', 'mono-cell', (sm.repository ? (sm.repository + ' @ ') : '') + (sm.branch || '—'));
+          std2.setAttribute('data-label', '仓库 / 分支');
+          var std3 = el('td', 'mono-cell', sm.headShortSha || '—');
+          std3.setAttribute('data-label', '观测 HEAD');
+          var std4 = el('td', null, sm.observedAt ? timeOf(sm.observedAt) : '—');
+          std4.setAttribute('data-label', '观测时间');
+          var std5 = el('td');
+          std5.setAttribute('data-label', '状态 / 原因码');
+          std5.appendChild(el('span', 'pill tone-' + releaseSourceTone(sm.status, sm.stale),
+            (sm.statusLabel || sm.status || '未知') + (sm.reasonCode && sm.reasonCode !== 'OK' ? (' · ' + sm.reasonCode) : '')));
+          if (sm.detail) {
+            std5.appendChild(el('div', 'release-src-detail', sm.detail));
+          }
+          str.appendChild(std0);
+          str.appendChild(std1);
+          str.appendChild(std2);
+          str.appendChild(std3);
+          str.appendChild(std4);
+          str.appendChild(std5);
+          sBody.appendChild(str);
+        }
+        sTable.appendChild(sBody);
+        sWrap.appendChild(sTable);
+        node.appendChild(sWrap);
+      }
+
+      // 若存在后续触及共享文件的提交，只读列出作为事实参考
+      if (sub && Array.isArray(sub.laterCommits) && sub.laterCommits.length > 0) {
+        node.appendChild(el('h3', null, '合入后触及共享文件的后续提交（只读事实参考 · 共 ' + num(sub.laterCommits.length) + ' 笔）'));
+        node.appendChild(table(
+          ['后续提交', '提交时间', '提交说明', '触及共享文件'],
+          sub.laterCommits.map(function (lc) {
+            return [
+              lc.shortSha || short(lc.sha),
+              lc.committedAt ? shortTime(lc.committedAt) : '—',
+              lc.subject || '—',
+              (lc.files && lc.files.length) ? lc.files.join('、') : '—'
+            ];
+          })
+        ));
+      }
 
       // 路线与目标详情
       var targetPairs = [
@@ -9290,7 +9504,7 @@
       var locCard = el('div', 'release-ev-card');
       var locHead = el('div', 'release-ev-head');
       locHead.appendChild(el('strong', null, '本地证据'));
-      locHead.appendChild(el('span', 'chip', locEv.observedAt ? ('观测于 ' + shortTime(locEv.observedAt)) : '本地只读'));
+      locHead.appendChild(el('span', 'chip', locEv.observedAt ? ('观测于 ' + shortTime(locEv.observedAt)) : '未观测'));
       locCard.appendChild(locHead);
       locCard.appendChild(el('div', 'release-ev-source', '来源：' + (locEv.source || '—')));
       locCard.appendChild(el('p', 'release-ev-summary', locEv.summary || ''));
@@ -9324,10 +9538,10 @@
       evGrid.appendChild(remCard);
       node.appendChild(evGrid);
 
-      // 逐提交远端核实表（支持历史提交 c198faf / 3815109 / 3bf0b8c 等逐笔区分本地与远端证据）
+      // 逐提交远端核实表（区分已核实历史合入提交的远端实际状态）
       var checks = Array.isArray(remEv.commitChecks) ? remEv.commitChecks : [];
       if (checks.length > 0) {
-        node.appendChild(el('h3', null, '本地合入提交的远端核实明细（共 ' + num(checks.length) + ' 笔）'));
+        node.appendChild(el('h3', null, '已核实合入提交的远端核实明细（共 ' + num(checks.length) + ' 笔）'));
         var cWrap = el('div', 'table-wrap');
         var cTable = el('table');
         var cHead = el('thead');

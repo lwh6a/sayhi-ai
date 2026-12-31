@@ -1801,14 +1801,14 @@ public class ExternalDeliveryPreflightService {
 
   // ---------- Layer C：hunk 级语义包含核对（专治 c198faf 多补丁整合共享文档） ----------
 
-  private record HunkMatchSummary(
+  record HunkMatchSummary(
       int hunksTotal,
       int hunksMatched,
       int nonTrivialAddedLines,
       int nonTrivialAddedChars,
       List<CommitMeta> matchedCommits) {}
 
-  private HunkMatchSummary evaluateHunksContained(
+  static HunkMatchSummary evaluateHunksContained(
       String mainText,
       String baseText,
       List<ParsedHunk> hunks,
@@ -2145,7 +2145,7 @@ public class ExternalDeliveryPreflightService {
 
   // ---------- 统一 Diff 解析与基线还原 ----------
 
-  private record ParsedHunk(
+  record ParsedHunk(
       int oldStart,
       int oldCount,
       int newStart,
@@ -2155,7 +2155,7 @@ public class ExternalDeliveryPreflightService {
       List<String> delLines,
       List<String> addLines) {}
 
-  private record ParsedFilePatch(
+  record ParsedFilePatch(
       String oldPath,
       String newPath,
       String changeType,
@@ -2167,9 +2167,9 @@ public class ExternalDeliveryPreflightService {
     }
   }
 
-  private record ApplyResult(boolean ok, String content, String error) {}
+  record ApplyResult(boolean ok, String content, String error) {}
 
-  private static List<ParsedFilePatch> parseUnifiedPatch(String patchText) {
+  static List<ParsedFilePatch> parseUnifiedPatch(String patchText) {
     List<ParsedFilePatch> result = new ArrayList<>();
     if (patchText == null || patchText.isEmpty()) {
       return result;
@@ -2296,7 +2296,7 @@ public class ExternalDeliveryPreflightService {
     return result;
   }
 
-  private static ApplyResult applyHunksToText(
+  static ApplyResult applyHunksToText(
       String baseText, List<ParsedHunk> hunks, boolean isNewFile) {
     if (isNewFile) {
       StringBuilder sb = new StringBuilder();
@@ -2421,9 +2421,9 @@ public class ExternalDeliveryPreflightService {
 
   // ---------- 只读 Git 查询与本地工作区保护 ----------
 
-  private record CommitMeta(String sha, String shortSha, String committedAt, String subject) {}
+  record CommitMeta(String sha, String shortSha, String committedAt, String subject) {}
 
-  private record CommitDiffInfo(
+  record CommitDiffInfo(
       CommitMeta meta, Set<String> addedTrimmed, Set<String> removedTrimmed) {}
 
   private static final class CommitAgg {
@@ -2487,7 +2487,16 @@ public class ExternalDeliveryPreflightService {
         List.of(
             "log",
             "-p",
-            "-m",
+            // 合并提交只取相对第一父的净差异：-m 会额外输出“主线相对第二父”的反向差异，
+            // 把主线本就存在的旧行标成 '+'，进而被误当作主线新增证据。
+            "--diff-merges=first-parent",
+            // --diff-merges=first-parent 并不限制提交遍历范围：合并点丢弃旁支改动时，路径简化仍可能
+            // 展开第二父并输出被丢弃的旁支普通提交 '+' 行，被误当作主线新增佐证。--first-parent 才把
+            // 遍历实际限制在主线第一父链上（被采纳的旁支净变更已体现在合并提交相对第一父的 diff 中）。
+            "--first-parent",
+            // 路径限定下默认历史简化会把“相对第一父有改动、但与后续父提交 TREESAME”的干净合入合并提交裁剪掉，
+            // --show-pulls 让这类合并提交仍输出相对第一父的净差异，避免把主线合入误判为缺少历史提交佐证。
+            "--show-pulls",
             "--no-color",
             "-U0",
             "-n",
@@ -3174,7 +3183,7 @@ public class ExternalDeliveryPreflightService {
         && !branch.contains("@{");
   }
 
-  private static boolean isSafeRepoRelativePath(String path) {
+  static boolean isSafeRepoRelativePath(String path) {
     if (blank(path)
         || path.startsWith("/")
         || path.endsWith("/")
@@ -3348,12 +3357,12 @@ public class ExternalDeliveryPreflightService {
     return safe(s).replace("|", "\\|").replace("\r", " ").replace("\n", " ").trim();
   }
 
-  private static String normEol(String text) {
+  static String normEol(String text) {
     if (text == null) return "";
     return text.replace("\r\n", "\n").replace("\r", "\n");
   }
 
-  private static List<String> splitLines(String norm) {
+  static List<String> splitLines(String norm) {
     if (norm == null || norm.isEmpty()) {
       return List.of();
     }

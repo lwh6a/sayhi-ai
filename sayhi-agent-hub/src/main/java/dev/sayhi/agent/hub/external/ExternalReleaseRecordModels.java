@@ -5,7 +5,8 @@ import java.util.List;
 /**
  * SH-09 本机 Hub 与工作台共用的只读发布记录数据模型（单一事实源）。
  *
- * <p>严格只读：仅用于查询、关联核验、远端只读核查与展示，不触发创建分支、建 PR、推送、合并、部署或修改原记录。
+ * <p>严格只读：仅用于查询、关联核验、权威主线历史内容证据核验、远端只读核查与展示，
+ * 不触发创建分支、建 PR、推送、合并、部署或修改原记录。
  */
 public final class ExternalReleaseRecordModels {
 
@@ -30,8 +31,9 @@ public final class ExternalReleaseRecordModels {
   public static final String APPROVAL_INVALID = "INVALID";
   public static final String APPROVAL_NONE = "NONE";
 
-  // 本地合入状态
+  // 主线/本地合入汇总状态（向后兼容旧字段，不再因后续改写误报未合入）
   public static final String LOCAL_MERGED = "MERGED_LOCALLY";
+  public static final String LOCAL_REVERTED = "REVERTED";
   public static final String LOCAL_NOT_MERGED = "NOT_MERGED";
   public static final String LOCAL_UNKNOWN = "UNKNOWN";
 
@@ -58,6 +60,48 @@ public final class ExternalReleaseRecordModels {
   public static final String PR_MERGED = "MERGED";
   public static final String PR_CLOSED_UNMERGED = "CLOSED_UNMERGED";
   public static final String PR_UNKNOWN = "UNKNOWN";
+
+  // 维度 1：历史合入事实（权威主线祖先链内容级证据）
+  public static final String HISTORICAL_VERIFIED_EXACT = "VERIFIED_EXACT";
+  public static final String HISTORICAL_VERIFIED_COMBINED = "VERIFIED_COMBINED";
+  public static final String HISTORICAL_NOT_FOUND = "NOT_FOUND";
+  public static final String HISTORICAL_UNVERIFIED = "UNVERIFIED";
+
+  // 维度 2：合入后的后续演化与回退
+  public static final String SUBSEQUENT_UNCHANGED = "UNCHANGED";
+  public static final String SUBSEQUENT_MODIFIED = "MODIFIED_BY_LATER_COMMITS";
+  public static final String SUBSEQUENT_REVERTED = "REVERTED";
+  public static final String SUBSEQUENT_NOT_APPLICABLE = "NOT_APPLICABLE";
+  public static final String SUBSEQUENT_UNVERIFIED = "UNVERIFIED";
+
+  // 维度 3：当前包含状态（分别对权威主线 HEAD 与隔离工作副本 HEAD 独立判定）
+  public static final String CONTAINMENT_FULL = "FULLY_CONTAINED";
+  public static final String CONTAINMENT_PARTIAL = "PARTIALLY_DIVERGED";
+  public static final String CONTAINMENT_OLDER_SNAPSHOT = "ABSENT_IN_OLDER_SNAPSHOT";
+  public static final String CONTAINMENT_NOT_CONTAINED = "NOT_CONTAINED";
+  public static final String CONTAINMENT_UNVERIFIED = "UNVERIFIED";
+
+  // 维度 5：交付预检许可（严格独立于历史合入展示，绝不以历史结果解锁旧补丁或降低交付门槛）
+  public static final String DELIVERY_ALLOWED = "ALLOWED";
+  public static final String DELIVERY_BLOCKED_INTEGRATED = "BLOCKED_ALREADY_INTEGRATED";
+  public static final String DELIVERY_BLOCKED_CONFLICT = "BLOCKED_CONFLICT";
+  public static final String DELIVERY_BLOCKED_REAPPROVAL = "BLOCKED_REAPPROVAL_REQUIRED";
+  public static final String DELIVERY_UNVERIFIED = "UNVERIFIED";
+
+  // 标准化只读原因码（未配置 / 来源冲突 / 权限不足 / 离线 / 过期 / 历史不完整等）
+  public static final String REASON_OK = "OK";
+  public static final String REASON_NOT_CONFIGURED = "NOT_CONFIGURED";
+  public static final String REASON_SOURCE_CONFLICT = "SOURCE_CONFLICT";
+  public static final String REASON_PERMISSION_DENIED = "PERMISSION_DENIED";
+  public static final String REASON_OFFLINE_OR_UNREACHABLE = "OFFLINE_OR_UNREACHABLE";
+  public static final String REASON_EVIDENCE_STALE = "EVIDENCE_STALE";
+  public static final String REASON_EVIDENCE_OBSERVED_AT_UNKNOWN = "EVIDENCE_OBSERVED_AT_UNKNOWN";
+  public static final String REASON_INCOMPLETE_HISTORY = "INCOMPLETE_HISTORY";
+  public static final String REASON_MISSING_OR_INVALID_PATCH = "MISSING_OR_INVALID_APPROVED_PATCH";
+  public static final String REASON_INSUFFICIENT_CONTENT_EVIDENCE = "INSUFFICIENT_CONTENT_EVIDENCE";
+  public static final String REASON_BASELINE_NOT_IN_HISTORY = "BASELINE_NOT_IN_HISTORY";
+  public static final String REASON_REMOTE_HEAD_NOT_IN_AUTHORITATIVE = "REMOTE_HEAD_NOT_IN_AUTHORITATIVE_HISTORY";
+  public static final String REASON_INVALID_CONFIG = "INVALID_CONFIG";
 
   /** 四元组显式关联核验信息（项目、工单、精确版本、目标校验来源）。 */
   public record AssociationInfo(
@@ -87,7 +131,7 @@ public final class ExternalReleaseRecordModels {
       String detail,
       String independenceNotice) {}
 
-  /** 本地合入状态与本地提交明细。 */
+  /** 本地/权威主线合入状态与提交明细（兼容旧字段，结合历史内容证据避免后续改写误报）。 */
   public record LocalMergeInfo(
       String status,
       String statusLabel,
@@ -103,7 +147,7 @@ public final class ExternalReleaseRecordModels {
       String preflightVerdictLabel,
       String detail) {}
 
-  /** 单笔本地合入提交（如历史提交）的远端只读核实明细。 */
+  /** 单笔已核实合入提交的远端只读核实明细。 */
   public record CommitRemoteCheck(
       String sha,
       String shortSha,
@@ -132,7 +176,7 @@ public final class ExternalReleaseRecordModels {
       String source,
       String detail) {}
 
-  /** 本地证据轨（不代表远端已收到）。 */
+  /** 本地/权威主线证据轨（不代表远端已收到）。 */
   public record LocalEvidence(
       String source,
       String summary,
@@ -162,6 +206,85 @@ public final class ExternalReleaseRecordModels {
       RemoteEvidence remote,
       List<String> differences) {}
 
+  /** 单个只读核验来源的脱敏元数据（绝不含本机路径或凭据）。 */
+  public record SourceMetadata(
+      String role,
+      String displayName,
+      String sourceType,
+      String repository,
+      String branch,
+      String headSha,
+      String headShortSha,
+      String observedAt,
+      boolean configured,
+      boolean reachable,
+      boolean stale,
+      String status,
+      String statusLabel,
+      String reasonCode,
+      String detail) {}
+
+  /** 维度 1：权威主线祖先链上的内容级历史合入证据。 */
+  public record HistoricalIntegrationInfo(
+      String status,
+      String statusLabel,
+      String reasonCode,
+      String commitSha,
+      String commitShortSha,
+      String parentSha,
+      String parentShortSha,
+      String commitSubject,
+      String committedAt,
+      String matchLevel,
+      int matchedFilesCount,
+      int totalFilesCount,
+      int hunksMatched,
+      int hunksTotal,
+      List<String> sharedFilesInCommit,
+      boolean jointReconstructionVerified,
+      String verifiedAgainst,
+      String detail) {}
+
+  /** 维度 2：历史合入后的后续演进与回退关系（C -> A_HEAD）。 */
+  public record SubsequentChangeInfo(
+      String status,
+      String statusLabel,
+      List<ExternalDeliveryPreflightModels.RelatedCommit> laterCommits,
+      String detail) {}
+
+  /** 维度 3：当前包含状态（权威主线 HEAD 与当前隔离副本 HEAD 分别判定）。 */
+  public record CurrentContainmentInfo(
+      String authoritativeStatus,
+      String authoritativeStatusLabel,
+      String authoritativeDetail,
+      String workbenchStatus,
+      String workbenchStatusLabel,
+      int workbenchCommitsBehind,
+      String workbenchDetail) {}
+
+  /** 维度 5：交付预检许可（严格独立于历史合入，绝不放宽门槛或解锁旧补丁）。 */
+  public record DeliveryEligibilityInfo(
+      String status,
+      String statusLabel,
+      boolean allowRedelivery,
+      String preflightVerdict,
+      String preflightVerdictLabel,
+      String detail) {}
+
+  /** 三源只读证据元数据集合（隔离工作副本 / 权威只读主线 / 远端发布目标）。 */
+  public record VerificationSources(
+      SourceMetadata isolatedWorkbench,
+      SourceMetadata authoritativeMainline,
+      SourceMetadata remoteReleaseTarget) {}
+
+  /** 多维解耦核验总览（工作台与同源报告共用同一结构化真相）。 */
+  public record VerificationSummary(
+      HistoricalIntegrationInfo historicalIntegration,
+      SubsequentChangeInfo subsequentChange,
+      CurrentContainmentInfo currentContainment,
+      DeliveryEligibilityInfo deliveryEligibility,
+      VerificationSources sources) {}
+
   /** 本机 Hub 与工作台同源的只读发布记录。 */
   public record ReleaseRecord(
       String checkedAt,
@@ -188,5 +311,63 @@ public final class ExternalReleaseRecordModels {
       List<String> warnings,
       boolean readOnlyGuaranteed,
       String readOnlyStatement,
-      String reportText) {}
+      String reportText,
+      VerificationSummary verification) {
+
+    /** 兼容旧 25 参构造调用。 */
+    public ReleaseRecord(
+        String checkedAt,
+        String lastVerifiedAt,
+        String projectId,
+        String projectName,
+        String runId,
+        String shortRunId,
+        String runTitle,
+        String route,
+        String routeLabel,
+        String targetRepo,
+        String targetBranch,
+        String localCommit,
+        String localCommitShort,
+        ApprovalInfo approval,
+        LocalMergeInfo localMerge,
+        String remoteProgress,
+        String remoteProgressLabel,
+        boolean remoteSuccess,
+        PullRequestInfo pullRequest,
+        AssociationInfo association,
+        EvidenceBundle evidence,
+        List<String> warnings,
+        boolean readOnlyGuaranteed,
+        String readOnlyStatement,
+        String reportText) {
+      this(
+          checkedAt,
+          lastVerifiedAt,
+          projectId,
+          projectName,
+          runId,
+          shortRunId,
+          runTitle,
+          route,
+          routeLabel,
+          targetRepo,
+          targetBranch,
+          localCommit,
+          localCommitShort,
+          approval,
+          localMerge,
+          remoteProgress,
+          remoteProgressLabel,
+          remoteSuccess,
+          pullRequest,
+          association,
+          evidence,
+          warnings,
+          readOnlyGuaranteed,
+          readOnlyStatement,
+          reportText,
+          null);
+    }
+  }
 }
