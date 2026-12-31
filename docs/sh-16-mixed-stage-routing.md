@@ -40,7 +40,22 @@ java -jar /srv/sayhi/sayhi-agent-hub.jar \
 | design | `mcode` 配 `minimax/MiniMax-M4` 或 `agy` 配 `gemini-4-neon-high` | 只依据公开需求作纯文本设计。新会话，零工具。 |
 | develop | 同 design | 必须先取得设计产物，再在本单独立工作副本内开发。 |
 | revision | 同 design | 绑定当前补丁、基线、退回理由和修订轮次，重新采集后再独立复核。 |
-| review | `agy` 配 `gemini-4-carbon-low` 或 `gemini-4-neon-high` | 独立只读新会话，单轮、零工具、零拒绝。按完整补丁摘要核验真实回执，大补丁逐片核对。 |
+| review | `agy` 配 `gemini-4-carbon-low`、`gemini-4-carbon-high` 或 `gemini-4-neon-high` | 独立只读新会话，单轮、零工具、零拒绝。按完整补丁摘要核验真实回执，大补丁逐片核对。 |
+
+## Carbon High 独立复核
+
+Carbon High（`gemini-4-carbon-high`）只在混合模式的独立复核中可用，且必须同时满足三项：客户端为 `agy`、模型为 `gemini-4-carbon-high`、阶段为 `review`。它没有默认值，必须显式配置；把复核阶段改为 Carbon High 时，把启动命令中的两项换成下面两行，其余参数不变。
+
+```bash
+--sayhi.hub.autonomy.stage-review-client=agy \
+--sayhi.hub.autonomy.stage-review-model=gemini-4-carbon-high
+```
+
+Carbon High 严禁用于设计、开发、退回修订，也不允许由 `mcode`、Claude Code 或其他客户端发起；这些组合在配置检查和发送前检查中一律被拒绝。Hub 在启动时读取并校验配置，Hub 派发前与自主 CLI 发送前都按同一规则核对阶段、客户端和模型，不符时不发起调用，也不生成回执。
+
+通过检查后仍走原有严格流程：重启核对、超额、分片覆盖与分片复用、终态与会话核验、真实模型校验、用量、补丁绑定和人工审批均不另设分支。Carbon High 复核只接受真实模型为 `gemini-4-carbon-high` 的回执，不能用 Carbon Low 或其他模型的回执满足本次复核，两者回执也不得混用。
+
+旧的混合配置、手动执行的 `run start` 和其他模型保持不变，无需为本次新增组合修改任何已有设置。
 
 ## 权限和回执
 

@@ -13,14 +13,21 @@ record ExternalAutonomyRouteMatrix(
   enum Combination {
     NEON("agy", "gemini-4-neon-high"),
     M4("mcode", "minimax/MiniMax-M4"),
-    CARBON_LOW("agy", "gemini-4-carbon-low");
+    CARBON_LOW("agy", "gemini-4-carbon-low", true),
+    CARBON_HIGH("agy", "gemini-4-carbon-high", true);
 
     private final String client;
     private final String cliModel;
+    private final boolean reviewOnly;
 
     Combination(String client, String cliModel) {
+      this(client, cliModel, false);
+    }
+
+    Combination(String client, String cliModel, boolean reviewOnly) {
       this.client = client;
       this.cliModel = cliModel;
+      this.reviewOnly = reviewOnly;
     }
 
     String client() {
@@ -29,6 +36,11 @@ record ExternalAutonomyRouteMatrix(
 
     String cliModel() {
       return cliModel;
+    }
+
+    /** 仅独立复核可用：设计、开发与修订一律拒绝。 */
+    boolean reviewOnly() {
+      return reviewOnly;
     }
 
     private String label() {
@@ -77,7 +89,7 @@ record ExternalAutonomyRouteMatrix(
     for (Combination target : Combination.values()) {
       if (!target.matches(client, model)) continue;
       if ("review".equals(stage) && target == Combination.M4) break;
-      if (!"review".equals(stage) && target == Combination.CARBON_LOW) break;
+      if (!"review".equals(stage) && target.reviewOnly()) break;
       return target;
     }
     return null;

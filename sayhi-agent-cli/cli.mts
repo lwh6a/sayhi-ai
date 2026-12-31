@@ -1087,6 +1087,9 @@ async function cmdRunStart(args: Args): Promise<void> {
       if (requestedModel === 'gemini-4-carbon-low' && (client !== 'agy' || stage !== 'review')) {
         fail('Carbon Low 只允许使用 agy 正式独立复核');
       }
+      if (requestedModel === 'gemini-4-carbon-high' && (client !== 'agy' || stage !== 'review')) {
+        fail('Carbon High 只允许使用 agy 正式独立复核');
+      }
       if (requestedModel === 'gemini-4-neon-high' && client !== 'agy') {
         fail('Neon 只允许使用 agy');
       }
