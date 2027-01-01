@@ -3848,3 +3848,50 @@ dialog h3 { margin: 0 0 8px; font-size: 16px; }
     flex: 1 1 auto;
   }
 }
+
+/* 收件箱批量合入预检 */
+.inbox-preflight {
+  padding: 11px 14px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.inbox-preflight > summary {
+  font-size: 14px;
+  font-weight: 650;
+  cursor: pointer;
+}
+.inbox-preflight > p,
+.inbox-preflight .inbox-preflight-list,
+.inbox-preflight .inbox-preflight-actions,
+.inbox-preflight .inbox-preflight-output:not(:empty) {
+  margin-top: 8px;
+}
+.inbox-preflight .inbox-preflight-list {
+  max-height: min(36vh, 320px);
+  overflow-y: auto;
+}
+.inbox-preflight label:not([hidden]) {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 7px 4px;
+  border-top: 1px solid var(--line);
+  cursor: pointer;
+}
+.inbox-preflight input {
+  flex: none;
+  accent-color: var(--accent);
+}
+.inbox-preflight input:disabled + span { color: var(--muted); }
+.inbox-preflight input:checked + span { color: var(--accent); }
+.inbox-preflight .inbox-preflight-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.inbox-preflight .inbox-preflight-output > div {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}

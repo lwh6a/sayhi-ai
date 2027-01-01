@@ -204,6 +204,7 @@
 
     var manualExpand = Object.create(null);
     var refs = {};
+    var preflight = createPreflight();
     var dlg = null;
     var activeAction = null;
     var submitting = false;
@@ -626,6 +627,7 @@
       refs.projectSelect.id = 'inboxProjectFilter';
       refs.projectSelect.addEventListener('change', function () {
         ui.project = refs.projectSelect.value || '';
+        preflight.reset();
         ui.lastRenderSig = '';
         if (onProjectFilterChange) {
           onProjectFilterChange(ui.project, {
@@ -689,6 +691,7 @@
       headCard.appendChild(refs.banner);
 
       root.appendChild(headCard);
+      root.appendChild(preflight.panel);
 
       refs.batch = el('section', 'card inbox-batch');
       refs.batch.setAttribute('aria-label', '本批待审批清单');
@@ -3054,8 +3057,216 @@
       );
       updateBanner();
       paintBuckets(model.unarchived);
+      preflight.render(model);
       paintBatch(model);
       paintList(model);
+    }
+
+    // 独立于待审批清单，按实际版本的完整 runId 预检，不沿用需求组或短编号。
+    function createPreflight() {
+      var panel = el('details', 'card inbox-preflight');
+      var summary = el('summary');
+      var list = el('div', 'inbox-preflight-list');
+      var actions = el('div', 'inbox-preflight-actions');
+      var check = el('button', 'btn-primary', '开始只读预检');
+      var deselect = el('button', 'btn-ghost', '清空选择');
+      var hint = el('span', 'inbox-batch-note');
+      var output = el('div', 'inbox-preflight-output');
+      var selected = new Map();
+      var rows = [];
+      var scope = '';
+      var listSignature = '';
+      var sequence = 0;
+      var pending = false;
+
+      panel.hidden = true;
+      check.type = 'button';
+      deselect.type = 'button';
+      output.setAttribute('aria-live', 'polite');
+      actions.append(check, deselect, hint);
+      panel.append(summary, el('p', 'inbox-batch-note',
+        '从当前分区的待审批和已批准工单中选择同一项目的 2～8 个版本。仅做只读检查，不代表已编译或可自动合入。'),
+        list, actions, output);
+      check.addEventListener('click', request);
+      deselect.addEventListener('click', function () {
+        selected.clear();
+        invalidate();
+        syncControls();
+      });
+
+      function invalidate() {
+        sequence += 1;
+        pending = false;
+        clear(output);
+      }
+
+      function reset() {
+        selected.clear();
+        invalidate();
+        panel.hidden = true;
+      }
+
+      function syncControls() {
+        var choices = Array.from(selected.values());
+        var project = choices.length ? choices[0].projectId : '';
+        var count = choices.length;
+        var visible = 0;
+        rows.forEach(function (row) {
+          row.box.checked = selected.has(row.key);
+          row.box.disabled = !row.box.checked && (count >= 8 || (!!project && row.projectId !== project));
+          row.label.hidden = !row.matches && !row.box.checked;
+          if (!row.label.hidden) visible += 1;
+        });
+        summary.textContent = '批量合入预检 · 已选 ' + count + ' / 8';
+        check.disabled = pending || count < 2 || count > 8;
+        deselect.disabled = !count;
+        if (!visible) hint.textContent = '当前项目和搜索条件下没有可选版本。';
+        else if (!project) hint.textContent = '勾选首个版本后，只能选择该项目的工单。';
+        else if (count === 1) hint.textContent = project + ' · 请再选一个版本。';
+        else if (count === 8) hint.textContent = project + ' · 已选 8 个版本，已达上限。';
+        else hint.textContent = project + ' · 已选 ' + count + ' 个版本';
+      }
+
+      function render(model) {
+        if (!ui.data || ui.error || ui.loading) {
+          reset();
+          return;
+        }
+        var nextScope = ui.project + '|' + ui.archiveScope;
+        if (scope !== nextScope) reset();
+        scope = nextScope;
+        panel.hidden = false;
+        var candidates = model.zoneItems.filter(function (item) {
+          return item.approvalState === 'approved' || item.canApprove === true;
+        }).map(function (item) {
+          return {
+            key: nodeKeyOf(item.projectId, item.runId),
+            projectId: item.projectId,
+            runId: item.runId,
+            shortPatchSha: item.shortPatchSha,
+            version: JSON.stringify([item.stateVersion, item.state, item.bucket, item.approvalState, item.canApprove,
+              item.patchSha256, item.shortPatchSha, item.reviewSha256, item.updatedAt]),
+            matches: matchesQuery(item, model.tokens),
+            text: [item.projectId, item.runId, item.canApprove ? '待审批' : '已批准',
+              item.shortPatchSha && '补丁 ' + item.shortPatchSha, item.title].filter(Boolean).join(' · ')
+          };
+        });
+        var signature = JSON.stringify(candidates);
+        if (signature !== listSignature) {
+          listSignature = signature;
+          rows = candidates;
+          clear(list);
+          rows.forEach(function (row) {
+            row.box = el('input');
+            row.box.type = 'checkbox';
+            row.label = el('label');
+            row.label.append(row.box, el('span', null, row.text));
+            list.appendChild(row.label);
+            row.box.addEventListener('change', function () {
+              if (row.box.checked) {
+                selected.set(row.key, {
+                  projectId: row.projectId, runId: row.runId, version: row.version, shortPatchSha: row.shortPatchSha
+                });
+              } else {
+                selected.delete(row.key);
+              }
+              invalidate();
+              syncControls();
+            });
+          });
+          selected.forEach(function (choice, key) {
+            if (rows.some(function (row) { return row.key === key && row.version === choice.version; })) return;
+            selected.delete(key);
+            invalidate();
+            output.textContent = '部分工单已变更或移出当前分区，已取消相应勾选。请核对后重新预检。';
+          });
+        }
+        syncControls();
+      }
+
+      async function request() {
+        // 每次改选或版本失效都会递增序号，即使随后选回同一批也丢弃先前的响应。
+        var choices = Array.from(selected.values());
+        if (pending || choices.length < 2 || choices.length > 8) return;
+        var project = choices[0].projectId;
+        var ids = new Set(choices.map(function (row) { return row.runId; }));
+        if (ids.size !== choices.length || choices.some(function (row) { return row.projectId !== project; })) return;
+        var params = new URLSearchParams({ project: project });
+        ids.forEach(function (id) { params.append('ticketId', id); });
+        var current = ++sequence;
+        pending = true;
+        syncControls();
+        output.textContent = '正在预检…';
+        try {
+          var response = await global.fetch('/api/external/batch-preflight?' + params.toString(), {
+            method: 'GET', mode: 'same-origin', cache: 'no-store', redirect: 'error'
+          });
+          if (current !== sequence) return;
+          if (response.status === 403) {
+            output.textContent = '无法预检，请核对外部工作台和项目的本机授权。';
+            return;
+          }
+          var report = await response.json();
+          if (current !== sequence) return;
+          var issues = report.inputIssues || [];
+          if (!response.ok || issues.length) {
+            output.textContent = issues.join('；') || '预检失败，请核对选择后重试。';
+            return;
+          }
+          var returned = new Map(report.tickets.map(function (ticket) { return [ticket.ticketId, ticket.shortPatch]; }));
+          var foreignCombo = report.combos.some(function (combo) {
+            return combo.ticketIds.some(function (id) { return !ids.has(id); });
+          });
+          if (report.project !== project || report.tickets.length !== ids.size ||
+              choices.some(function (row) { return !returned.has(row.runId); }) || foreignCombo) {
+            output.textContent = '返回的项目或工单与所选版本不符，请重新预检。';
+            return;
+          }
+          // 两次列表刷新之间可能已换补丁。只有双方都有有效摘要才比较，保留“未知”时的阻断原因。
+          var shortSha = /^[0-9a-f]{12}$/i;
+          var patchChanged = choices.some(function (row) {
+            var patch = returned.get(row.runId);
+            return shortSha.test(row.shortPatchSha) && shortSha.test(patch) &&
+              row.shortPatchSha.toLowerCase() !== patch.toLowerCase();
+          });
+          if (patchChanged) {
+            output.textContent = '所选工单的补丁已变化，本次结果已失效。请刷新列表后重新预检。';
+            return;
+          }
+          showReport(report);
+        } catch (e) {
+          if (current === sequence) output.textContent = '未能读取预检结果，请稍后重试。';
+        } finally {
+          if (current === sequence) {
+            pending = false;
+            syncControls();
+          }
+        }
+      }
+
+      function showReport(report) {
+        clear(output);
+        output.appendChild(el('strong', report.blocked ? 'error' : '', report.conclusion));
+        report.tickets.forEach(function (ticket) {
+          var card = el('div');
+          card.append(el('strong', null, ticket.ticketId + ' · ' + ticket.conclusion),
+            el('div', 'inbox-batch-note', '补丁 ' + ticket.shortPatch + ' · 基线 ' + ticket.baseline + ' · 主线 ' + ticket.mainline));
+          ticket.blockingReasons.forEach(function (reason) {
+            card.appendChild(el('div', 'error', reason));
+          });
+          output.appendChild(card);
+        });
+        report.combos.forEach(function (combo) {
+          var card = el('div');
+          card.appendChild(el('strong', null, combo.ticketIds.join('、') + ' · ' + combo.kind));
+          combo.details.forEach(function (detail) { card.appendChild(el('div', null, detail)); });
+          card.appendChild(el('div', 'inbox-batch-note', combo.nextStep));
+          output.appendChild(card);
+        });
+        report.nextSteps.forEach(function (step) { output.appendChild(el('div', null, step)); });
+      }
+
+      return { panel: panel, render: render, reset: reset };
     }
 
     return {
