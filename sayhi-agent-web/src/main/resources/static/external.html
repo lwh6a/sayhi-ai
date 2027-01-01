@@ -6,6 +6,7 @@
 <title>外部执行 · 协作工作台</title>
 <link rel="stylesheet" href="/external.css">
 <link rel="stylesheet" href="/external-atlas.css">
+<link rel="stylesheet" href="/external-readiness.css">
 </head>
 <body>
 <header class="top">
@@ -41,6 +42,7 @@
 </nav>
 
 <main id="main">
+  <section id="readinessView" class="card readiness-view" aria-label="8206 派单前模型配置" hidden></section>
   <section id="queueView" class="queue-view" aria-label="长任务顺序队列（只读）" hidden></section>
   <section id="inboxView" class="inbox-view" aria-label="统一工单收件箱" hidden></section>
 
@@ -234,6 +236,7 @@
 </dialog>
 
 <script src="/external-queue.js" defer></script>
+<script src="/external-readiness.js" defer></script>
 <script src="/external-inbox.js" defer></script>
 <script src="/external-atlas-data.js" defer></script>
 <script src="/external-atlas.js" defer></script>
