@@ -443,9 +443,13 @@ export function tokensOf(raw: unknown): Record<string, unknown> {
     return out;
   }
   let valid = raw.known === true;
+  // 仅显式标记的部分回执允许明细为 null，总计仍必须是非负安全整数。
+  const partial = raw.breakdownStatus === 'MISSING' || raw.breakdownStatus === 'CONFLICT';
+  if (partial) out.breakdownStatus = raw.breakdownStatus;
   for (const key of ['total', 'input', 'output', 'cacheRead', 'cacheCreation']) {
     const n = raw[key];
-    if (typeof n === 'number' && Number.isSafeInteger(n) && n >= 0) out[key] = n;
+    if (partial && key !== 'total') out[key] = null;
+    else if (typeof n === 'number' && Number.isSafeInteger(n) && n >= 0) out[key] = n;
     else valid = false;
   }
   out.known = valid;

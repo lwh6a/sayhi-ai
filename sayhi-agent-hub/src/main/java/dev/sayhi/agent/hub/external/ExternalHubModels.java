@@ -1,5 +1,6 @@
 package dev.sayhi.agent.hub.external;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import java.util.List;
 
 /** 外部执行时间线的对外数据形状；与内部工单模型无关，不引用旧工程类。 */
@@ -24,12 +25,20 @@ public final class ExternalHubModels {
   public record TokenView(
       boolean known,
       long total,
-      long input,
-      long output,
-      long cacheRead,
-      long cacheCreation,
+      Long input,
+      Long output,
+      Long cacheRead,
+      Long cacheCreation,
       boolean cacheIncluded,
-      String note) {}
+      String note,
+      @JsonInclude(JsonInclude.Include.NON_EMPTY) String breakdownStatus) {
+
+    public TokenView(
+        boolean known, long total, long input, long output, long cacheRead, long cacheCreation,
+        boolean cacheIncluded, String note) {
+      this(known, total, input, output, cacheRead, cacheCreation, cacheIncluded, note, "");
+    }
+  }
 
   public record StageView(
       String stage,
@@ -192,6 +201,12 @@ public final class ExternalHubModels {
       String nativeId,
       String reasonCode,
       long seq) {
+    EventView withTokens(TokenView usage) {
+      return new EventView(
+          eventId, time, agent, stage, attemptId, type, title, body, model, usage, sessionId,
+          nativeSession, provenance, source, nativeId, reasonCode, seq);
+    }
+
     public EventView(
         String eventId,
         String time,
@@ -744,7 +759,12 @@ public final class ExternalHubModels {
 
   /** 按 cacheIncluded 分桶，避免把两种输入口径混加。 */
   public record AggregateTokenBucket(
-      boolean cacheIncluded, TokenView tokens, long inputWithoutCacheRead, int rows) {}
+      boolean cacheIncluded, TokenView tokens, Long inputWithoutCacheRead, int rows) {
+    public AggregateTokenBucket(
+        boolean cacheIncluded, TokenView tokens, long inputWithoutCacheRead, int rows) {
+      this(cacheIncluded, tokens, Long.valueOf(inputWithoutCacheRead), rows);
+    }
+  }
 
   public record AggregateUsage(
       List<AggregateTokenBucket> execution,

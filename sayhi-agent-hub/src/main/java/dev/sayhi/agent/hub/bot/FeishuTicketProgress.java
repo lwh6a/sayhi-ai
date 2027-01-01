@@ -287,15 +287,18 @@ class FeishuTicketProgress {
             return null;
         }
         ExternalHubModels.TokenView total = detail.usage().total();
-        // 任一口径未知（负数）即整行省略，绝不输出 -1 或用 0 顶替。
-        if (total == null
-                || !total.known()
-                || total.total() < 0
-                || total.input() < 0
-                || total.output() < 0) {
+        if (total == null || !total.known() || total.total() < 0) {
             return null;
         }
-        return "已知用量：合计 " + total.total() + " Token（输入 " + total.input() + " / 输出 " + total.output() + "）";
+        String summary = "已知用量：合计 " + total.total() + " Token";
+        // 混合口径或明细缺失时，账本只确认总量。
+        if (total.input() == null || total.output() == null) {
+            return summary;
+        }
+        if (total.input() < 0 || total.output() < 0) {
+            return null;
+        }
+        return summary + "（输入 " + total.input() + " / 输出 " + total.output() + "）";
     }
 
     /** 只输出封闭枚举类别，不输出原因原文、阻断文本或操作者。 */

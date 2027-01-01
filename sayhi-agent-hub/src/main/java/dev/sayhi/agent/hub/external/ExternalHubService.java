@@ -639,19 +639,42 @@ public class ExternalHubService {
     }
   }
 
+  // 与 CLI 的安全整数范围一致。缺项、非法值都不能由 asLong(0) 变成已报零。
+  private static Long tokenCount(JsonNode n) {
+    long count;
+    if (n.isIntegralNumber() && n.canConvertToLong()) {
+      count = n.longValue();
+    } else if (n.isTextual() && n.textValue().matches("[0-9]{1,16}")) {
+      count = Long.parseLong(n.textValue());
+    } else {
+      return null;
+    }
+    return count >= 0 && count <= 9_007_199_254_740_991L ? count : null;
+  }
+
   private static ExternalHubModels.TokenView tokens(JsonNode n) {
     if (n == null || n.isMissingNode() || n.isNull()) {
       return new ExternalHubModels.TokenView(false, 0, 0, 0, 0, 0, false, "用量未知");
     }
+    Long total = tokenCount(n.path("total"));
+    Long input = tokenCount(n.path("input"));
+    Long output = tokenCount(n.path("output"));
+    Long read = tokenCount(n.path("cacheRead"));
+    Long write = tokenCount(n.path("cacheCreation"));
+    String status = text(n, "breakdownStatus");
+    if (!status.isEmpty() && !"MISSING".equals(status)) {
+      status = "CONFLICT";
+    } else if (input == null || output == null || read == null || write == null
+        || !n.path("cacheIncluded").isBoolean()) {
+      status = n.hasNonNull("input") && n.hasNonNull("output") && n.hasNonNull("cacheRead")
+              && n.hasNonNull("cacheCreation") && n.hasNonNull("cacheIncluded")
+          ? "CONFLICT" : "MISSING";
+    }
     return new ExternalHubModels.TokenView(
-        n.path("known").asBoolean(false),
-        n.path("total").asLong(0),
-        n.path("input").asLong(0),
-        n.path("output").asLong(0),
-        n.path("cacheRead").asLong(0),
-        n.path("cacheCreation").asLong(0),
-        n.path("cacheIncluded").asBoolean(false),
-        n.path("note").asText(""));
+        n.path("known").asBoolean(false) && total != null, total == null ? 0 : total,
+        status.isEmpty() ? input : null, status.isEmpty() ? output : null,
+        status.isEmpty() ? read : null, status.isEmpty() ? write : null,
+        n.path("cacheIncluded").asBoolean(false), text(n, "note"), status);
   }
 
   // ---------- 列表 ----------
@@ -3046,31 +3069,6 @@ public class ExternalHubService {
     return terminalEvent(e);
   }
 
-  private static final class Sum {
-    long total;
-    long input;
-    long output;
-    long cacheRead;
-    long cacheCreation;
-    boolean cacheIncluded;
-    int rows;
-  }
-
-  private static void add(Sum s, ExternalHubModels.TokenView t) {
-    s.total += t.total();
-    s.input += t.input();
-    s.output += t.output();
-    s.cacheRead += t.cacheRead();
-    s.cacheCreation += t.cacheCreation();
-    s.cacheIncluded = s.cacheIncluded || t.cacheIncluded();
-    s.rows += 1;
-  }
-
-  private static ExternalHubModels.TokenView view(Sum s, String note) {
-    return new ExternalHubModels.TokenView(
-        true, s.total, s.input, s.output, s.cacheRead, s.cacheCreation, s.cacheIncluded, note);
-  }
-
   private static boolean currentReview(Bundle bundle) {
     ExternalHubModels.ReviewView review = bundle.review();
     return review.present()
@@ -3231,12 +3229,6 @@ public class ExternalHubService {
           }
         }
       }
-      Sum acc = new Sum();
-      for (ExternalHubModels.EventView e : finals) {
-        if (name.equals(stageOf(e))) {
-          add(acc, e.tokens()); // 阶段累计用量（含此前尝试）
-        }
-      }
       if (s.isMissingNode() && last == null) {
         continue;
       }
@@ -3249,11 +3241,9 @@ public class ExternalHubService {
           s.path("exitCode").isNull() || s.path("exitCode").isMissingNode()
               ? null
               : s.path("exitCode").asInt();
-      ExternalHubModels.TokenView tk = tokens(s.path("tokens"));
+      ExternalHubModels.TokenView tk = ExternalUsageLedgerBuilder.stageUsage(
+          name, finals, client, model, tokens(s.path("tokens")));
       String source = "";
-      if (acc.rows > 0) {
-        tk = view(acc, "阶段累计");
-      }
       if (lastTerm != null) {
         if (client.isBlank()) {
           client = canonicalAgent(lastTerm.agent());

@@ -7,6 +7,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -81,9 +82,11 @@ final class ExternalUsageLedgerBuilder {
       ExternalHubModels.EventView e = owned.event();
       recordType(e);
       captureFallbacks(e);
-      if (safe(e.time()).compareTo(safe(primary.event().time())) >= 0) {
-        primary = owned;
-      }
+      boolean newer = safe(e.time()).compareTo(safe(primary.event().time())) >= 0;
+      // 原生 M4 是同槽补录的核对依据，其他执行终态沿用最新快照。
+      boolean nativeM4 = isValidKnown(e.tokens()) && isNativeM4(e);
+      boolean primaryM4 = isValidKnown(primary.event().tokens()) && isNativeM4(primary.event());
+      if (nativeM4 != primaryM4 ? nativeM4 : newer) primary = owned;
     }
 
     void absorbUnknown(ExecSlot removed) {
@@ -144,6 +147,7 @@ final class ExternalUsageLedgerBuilder {
     }
   }
 
+  /** 阶段、客户端与旧版汇总共用。一个小计不能用一个布尔值解释两种输入口径。 */
   private static final class Sum {
     long total;
     long input;
@@ -151,7 +155,37 @@ final class ExternalUsageLedgerBuilder {
     long cacheRead;
     long cacheCreation;
     boolean cacheIncluded;
+    String breakdownStatus = "";
     int rows;
+
+    void add(ExternalHubModels.TokenView t) {
+      if (!isValidKnown(t)) return;
+      if (rows == 0) cacheIncluded = t.cacheIncluded();
+      if (cacheIncluded != t.cacheIncluded()) {
+        cacheIncluded = false;
+        if (breakdownStatus.isEmpty()) breakdownStatus = "MIXED";
+      }
+      if (!safe(t.breakdownStatus()).isEmpty()) breakdownStatus = t.breakdownStatus();
+      else if (missingParts(t)) breakdownStatus = "MISSING";
+      total += t.total();
+      rows++;
+      if (!breakdownStatus.isEmpty()) return;
+      input += t.input();
+      output += t.output();
+      cacheRead += t.cacheRead();
+      cacheCreation += t.cacheCreation();
+    }
+
+    ExternalHubModels.TokenView toView(String note) {
+      if (rows == 0) return unknownToken();
+      if (!breakdownStatus.isEmpty()) {
+        return new ExternalHubModels.TokenView(
+            true, total, null, null, null, null, cacheIncluded,
+            "细分不完整或输入口径不同，仅列总计", breakdownStatus);
+      }
+      return new ExternalHubModels.TokenView(
+          true, total, input, output, cacheRead, cacheCreation, cacheIncluded, note);
+    }
   }
 
   private static final class CacheAcc {
@@ -199,7 +233,7 @@ final class ExternalUsageLedgerBuilder {
                 + untrusted
                 + " / "
                 + rows
-                + " 条缺少完整细分字段，仅汇总可靠总计，不推算整桶缓存占比（可在下方明细查看单条可信分项）。";
+                + " 条细分缺失或冲突，仅汇总可靠总计，不推算整桶缓存占比（可在下方明细查看单条可信分项）。";
         return new ExternalHubModels.UsageCacheBucket(
             mode,
             cacheIncluded,
@@ -215,18 +249,7 @@ final class ExternalUsageLedgerBuilder {
             null,
             note);
       }
-      Double ratio = null;
-      if (cacheIncluded) {
-        long inputBase = nonCachedInput + cacheRead;
-        if (inputBase > 0) {
-          ratio = (double) cacheRead / (double) inputBase;
-        }
-      } else {
-        long inputBase = nonCachedInput + cacheRead + cacheWrite;
-        if (inputBase > 0) {
-          ratio = (double) cacheRead / (double) inputBase;
-        }
-      }
+      Double ratio = cacheRatio(cacheIncluded, nonCachedInput, cacheRead, cacheWrite);
       String note =
           cacheIncluded
               ? "总计按原回执计入（输入已含缓存读，非缓存输入 = 输入 − 缓存读，缓存不重复相加）"
@@ -284,6 +307,24 @@ final class ExternalUsageLedgerBuilder {
     return out;
   }
 
+  /** 详情和聚合都传入 knownFinalEvents 校准、去重后的记录，包含此前尝试。 */
+  static ExternalHubModels.TokenView stageUsage(
+      String stage, List<ExternalHubModels.EventView> finals, String client, String model,
+      ExternalHubModels.TokenView snapshot) {
+    Sum sum = new Sum();
+    for (ExternalHubModels.EventView event : finals) {
+      if (stage.equals(stageOf(event))) sum.add(event.tokens());
+    }
+    if (sum.rows > 0) return sum.toView("阶段累计");
+    // 仅有旧阶段快照时，缺少 live 终态来源，不能反推 M4 输入是否包含缓存。
+    if (isValidKnown(snapshot) && snapshot.cacheIncluded() && isM4(client, model)) {
+      return new ExternalHubModels.TokenView(
+          true, snapshot.total(), null, null, null, null, false, "缺少原生终态，仅列总计",
+          safe(snapshot.breakdownStatus()).isEmpty() ? "MISSING" : snapshot.breakdownStatus());
+    }
+    return snapshot;
+  }
+
   /** 构建单单 UsageView（含完全向后兼容字段 + 同源 UsageLedger）。 */
   static ExternalHubModels.UsageView buildSingleUsage(RunInput run) {
     List<RunInput> runs = List.of(run);
@@ -301,8 +342,8 @@ final class ExternalUsageLedgerBuilder {
       ExternalHubModels.EventView e = slot.primary.event();
       ExternalHubModels.TokenView t = e.tokens();
       String agent = canonicalAgent(e.agent());
-      addSum(all, t);
-      addSum(byAgent.computeIfAbsent(agent.isBlank() ? "未知 Agent" : agent, k -> new Sum()), t);
+      all.add(t);
+      byAgent.computeIfAbsent(agent.isBlank() ? "未知 Agent" : agent, k -> new Sum()).add(t);
       rows.add(
           new ExternalHubModels.UsageRow(
               agent,
@@ -322,8 +363,8 @@ final class ExternalUsageLedgerBuilder {
       }
       ExternalHubModels.TokenView t = e.tokens();
       String agent = canonicalAgent(e.agent());
-      addSum(all, t);
-      addSum(byAgent.computeIfAbsent(agent.isBlank() ? "未知 Agent" : agent, k -> new Sum()), t);
+      all.add(t);
+      byAgent.computeIfAbsent(agent.isBlank() ? "未知 Agent" : agent, k -> new Sum()).add(t);
       rows.add(
           new ExternalHubModels.UsageRow(
               agent,
@@ -341,10 +382,10 @@ final class ExternalUsageLedgerBuilder {
       Sum s = en.getValue();
       agents.add(
           new ExternalHubModels.AgentUsage(
-              en.getKey(), s.rows > 0, s.rows > 0 ? tokenView(s, "") : unknownToken(), s.rows));
+              en.getKey(), s.rows > 0, s.toView(""), s.rows));
     }
 
-    ExternalHubModels.TokenView total = all.rows > 0 ? tokenView(all, "") : unknownToken();
+    ExternalHubModels.TokenView total = all.toView("");
     if (run.incompleteRecords()) {
       String warn = "有记录未显示，本页用量可能不全";
       String note =
@@ -360,7 +401,8 @@ final class ExternalUsageLedgerBuilder {
               total.cacheRead(),
               total.cacheCreation(),
               total.cacheIncluded(),
-              note);
+              note,
+              total.breakdownStatus());
     }
 
     return new ExternalHubModels.UsageView(total, rows, rows.size(), agents, codexCaptured, ledger);
@@ -406,8 +448,11 @@ final class ExternalUsageLedgerBuilder {
         if (e == null) {
           continue;
         }
+        boolean scheduling = isCodexMeter(e);
+        if (!scheduling && !isFinalEvent(e)) continue;
+        if (scheduling && isValidKnown(e.tokens())) e = checkedEvent(e);
         OwnedEvent owned = new OwnedEvent(run, e);
-        if (isCodexMeter(e)) {
+        if (scheduling) {
           rawMeters += 1;
           String sKey = codexMeterKey(e);
           SchedSlot prev = schedMap.get(sKey);
@@ -424,9 +469,6 @@ final class ExternalUsageLedgerBuilder {
           }
           continue;
         }
-        if (!isFinalEvent(e)) {
-          continue;
-        }
         rawFinals += 1;
         boolean known = isValidKnown(e.tokens());
         String eKey = execKey(run.runId(), e, known);
@@ -438,6 +480,11 @@ final class ExternalUsageLedgerBuilder {
           prev.mergeEvent(owned);
         }
       }
+    }
+
+    // 先选主回执，再核对完整原始字段。不能让旧补录的缓存标志提前抹掉可核对的数字。
+    for (ExecSlot slot : knownExecMap.values()) {
+      slot.primary = checkedPrimary(slot);
     }
 
     // 1) 同 key 先未知后已知消解
@@ -1036,114 +1083,112 @@ final class ExternalUsageLedgerBuilder {
         "KNOWN", totalTokens, knownCount, zeroCount, unknownCount);
   }
 
+  private static boolean missingParts(ExternalHubModels.TokenView t) {
+    return t.input() == null || t.output() == null || t.cacheRead() == null || t.cacheCreation() == null;
+  }
+
   private static boolean isValidKnown(ExternalHubModels.TokenView t) {
     return t != null && t.known() && t.total() >= 0;
   }
 
-  private static TokenBreakdown analyzeTokens(ExternalHubModels.TokenView t) {
-    if (t == null || !t.known()) {
-      return new TokenBreakdown("UNKNOWN", "UNKNOWN", false, false, null, null, null, null, null, null, "");
+  private static OwnedEvent checkedPrimary(ExecSlot slot) {
+    OwnedEvent primary = slot.primary;
+    ExternalHubModels.EventView checked = checkedEvent(primary.event());
+    if (isNativeM4(checked)) {
+      for (OwnedEvent member : slot.members) {
+        if (member != primary && !sameM4Receipt(primary, member)) {
+          checked = withoutBreakdown(checked, "CONFLICT");
+          break;
+        }
+      }
     }
-    long total = t.total();
-    if (total < 0) {
-      return new TokenBreakdown(
-          "UNKNOWN", "UNKNOWN", false, false, null, null, null, null, null, null, "回执总量为负值不可信");
-    }
-    String status = total == 0L ? "REPORTED_ZERO" : "KNOWN";
+    return new OwnedEvent(primary.run(), checked);
+  }
+
+  private static boolean sameM4Receipt(OwnedEvent original, OwnedEvent other) {
+    ExternalHubModels.EventView a = original.event();
+    ExternalHubModels.EventView b = other.event();
+    if (!isNativeM4(b) && !("import".equals(b.provenance()) && isM4Terminal(b))) return false;
+    // 同槽已限定会话和阶段。任一方未记录尝试号时按其余证据核对，不拼接两份数据。
+    if (!Objects.equals(original.run().projectId(), other.run().projectId())
+        || !Objects.equals(original.run().runId(), other.run().runId())) return false;
+    if (!safe(a.attemptId()).isBlank() && !safe(b.attemptId()).isBlank()
+        && !Objects.equals(a.attemptId(), b.attemptId())) return false;
+    ExternalHubModels.TokenView x = a.tokens();
+    ExternalHubModels.TokenView y = b.tokens();
+    // 原生回执会单独校验四项加法。旧副本即使将缓存标错，也必须逐项等于原生值。
+    return x.total() == y.total() && safe(x.breakdownStatus()).equals(safe(y.breakdownStatus()))
+        && Objects.equals(x.input(), y.input()) && Objects.equals(x.output(), y.output())
+        && Objects.equals(x.cacheRead(), y.cacheRead()) && Objects.equals(x.cacheCreation(), y.cacheCreation());
+  }
+
+  private static boolean isNativeM4(ExternalHubModels.EventView e) {
+    return "live".equals(e.provenance()) && "cli:mcode".equals(e.source()) && isM4Terminal(e);
+  }
+
+  private static boolean isM4Terminal(ExternalHubModels.EventView e) {
+    return "terminal".equals(e.type()) && e.nativeSession() && !safe(e.sessionId()).isBlank()
+        && isM4(e.agent(), e.model());
+  }
+
+  private static boolean isM4(String client, String model) {
+    return "MiniMax Code".equals(canonicalAgent(client))
+        && ("minimax/MiniMax-M4".equals(model) || "MiniMax-M4".equals(model));
+  }
+
+  /** 仅校准账本副本。原生 M4 历史标志描述 total，不能证明 input 已含缓存读。 */
+  private static ExternalHubModels.EventView checkedEvent(ExternalHubModels.EventView e) {
+    ExternalHubModels.TokenView t = e.tokens();
+    if (!safe(t.breakdownStatus()).isEmpty()) return withoutBreakdown(e, t.breakdownStatus());
+    if (missingParts(t)) return withoutBreakdown(e, "MISSING");
+    boolean nativeM4 = isNativeM4(e);
+    boolean inclusive = t.cacheIncluded() && !nativeM4;
     long input = t.input();
     long output = t.output();
-    long cacheRead = t.cacheRead();
-    long cacheCreation = t.cacheCreation();
-    boolean cacheIncluded = t.cacheIncluded();
-    String mode = cacheIncluded ? "INPUT_INCLUSIVE" : "CACHE_ADDITIVE";
-
-    if (input < 0 || output < 0 || cacheRead < 0 || cacheCreation < 0) {
-      return new TokenBreakdown(
-          status, mode, cacheIncluded, false, total, null, null, null, null, null, "存在负值细分字段，仅采信总计");
+    long read = t.cacheRead();
+    long write = t.cacheCreation();
+    long parts = input + output + read + write;
+    if (parts == 0 && t.total() > 0 && !nativeM4) return withoutBreakdown(e, "MISSING");
+    // 仅原生 M4 要求四项完全守恒。其他来源的总量可以包含额外开销。
+    long counted = inclusive ? input + output : parts;
+    if (input < 0 || output < 0 || read < 0 || write < 0 || (inclusive && read > input)
+        || counted > t.total() || (nativeM4 && counted != t.total())) {
+      return withoutBreakdown(e, "CONFLICT");
     }
+    if (inclusive == t.cacheIncluded()) return e;
+    return e.withTokens(new ExternalHubModels.TokenView(
+        true, t.total(), input, output, read, write, false, "原生 M4 四项与总计一致，输入不含缓存读"));
+  }
 
-    if (cacheIncluded) {
-      if (cacheRead > input) {
-        return new TokenBreakdown(
-            status,
-            mode,
-            true,
-            false,
-            total,
-            null,
-            null,
-            null,
-            null,
-            null,
-            "缓存读大于输入，字段矛盾不可信，仅采信总计");
-      }
-      if (total > 0 && input == 0 && output == 0 && cacheRead == 0 && cacheCreation == 0) {
-        return new TokenBreakdown(
-            status, mode, true, false, total, null, null, null, null, null, "仅有总计缺少细分字段");
-      }
-      if (input + output > total) {
-        return new TokenBreakdown(
-            status,
-            mode,
-            true,
-            false,
-            total,
-            null,
-            null,
-            null,
-            null,
-            null,
-            "输入与输出之和超过总计，仅采信总计");
-      }
-      long nonCachedInput = input - cacheRead;
-      Double ratio = input > 0 ? ((double) cacheRead / (double) input) : null;
-      return new TokenBreakdown(
-          status,
-          mode,
-          true,
-          true,
-          total,
-          nonCachedInput,
-          cacheRead,
-          cacheCreation,
-          output,
-          ratio,
-          "");
-    } else {
-      long partsSum = input + output + cacheRead + cacheCreation;
-      if (total > 0 && partsSum == 0) {
-        return new TokenBreakdown(
-            status, mode, false, false, total, null, null, null, null, null, "仅有总计缺少细分字段");
-      }
-      if (partsSum > total) {
-        return new TokenBreakdown(
-            status,
-            mode,
-            false,
-            false,
-            total,
-            null,
-            null,
-            null,
-            null,
-            null,
-            "细分项之和超过总计，仅采信总计");
-      }
-      long totalInputBase = input + cacheRead + cacheCreation;
-      Double ratio = totalInputBase > 0 ? ((double) cacheRead / (double) totalInputBase) : null;
-      return new TokenBreakdown(
-          status,
-          mode,
-          false,
-          true,
-          total,
-          input,
-          cacheRead,
-          cacheCreation,
-          output,
-          ratio,
-          "");
+  private static ExternalHubModels.EventView withoutBreakdown(
+      ExternalHubModels.EventView e, String status) {
+    ExternalHubModels.TokenView t = e.tokens();
+    return e.withTokens(new ExternalHubModels.TokenView(
+        true, t.total(), null, null, null, null, t.cacheIncluded() && !isNativeM4(e),
+        "MISSING".equals(status) ? "细分字段缺失，仅采信总计" : "细分字段冲突，仅采信总计", status));
+  }
+
+  private static Double cacheRatio(boolean inclusive, long nonCachedInput, long read, long write) {
+    long base = nonCachedInput + read + (inclusive ? 0 : write);
+    return base == 0 ? null : (double) read / base;
+  }
+
+  // select 已按原事件核实口径并消解占位，执行、调度和兼容汇总共用校准后的记录。
+  private static TokenBreakdown analyzeTokens(ExternalHubModels.TokenView t) {
+    if (!isValidKnown(t)) {
+      return new TokenBreakdown("UNKNOWN", "UNKNOWN", false, false, null, null, null, null, null, null, "");
     }
+    String status = t.total() == 0L ? "REPORTED_ZERO" : "KNOWN";
+    boolean inclusive = t.cacheIncluded();
+    String mode = inclusive ? "INPUT_INCLUSIVE" : "CACHE_ADDITIVE";
+    if (!safe(t.breakdownStatus()).isEmpty() || missingParts(t)) {
+      return new TokenBreakdown(
+          status, mode, inclusive, false, t.total(), null, null, null, null, null, t.note());
+    }
+    long nonCached = t.input() - (inclusive ? t.cacheRead() : 0);
+    return new TokenBreakdown(
+        status, mode, inclusive, true, t.total(), nonCached, t.cacheRead(), t.cacheCreation(),
+        t.output(), cacheRatio(inclusive, nonCached, t.cacheRead(), t.cacheCreation()), "");
   }
 
   private static String execKey(String runId, ExternalHubModels.EventView e, boolean known) {
@@ -1454,21 +1499,6 @@ final class ExternalUsageLedgerBuilder {
         "fail|failed|failure|error|abort|aborted|interrupt|interrupted|cancel|canceled|cancelled|timeout|timed_out|timed-out|失败|中断|超时");
   }
 
-  private static void addSum(Sum s, ExternalHubModels.TokenView t) {
-    s.total += t.total();
-    s.input += t.input();
-    s.output += t.output();
-    s.cacheRead += t.cacheRead();
-    s.cacheCreation += t.cacheCreation();
-    s.cacheIncluded = s.cacheIncluded || t.cacheIncluded();
-    s.rows += 1;
-  }
-
-  private static ExternalHubModels.TokenView tokenView(Sum s, String note) {
-    return new ExternalHubModels.TokenView(
-        true, s.total, s.input, s.output, s.cacheRead, s.cacheCreation, s.cacheIncluded, note);
-  }
-
   private static ExternalHubModels.TokenView unknownToken() {
     return new ExternalHubModels.TokenView(false, 0, 0, 0, 0, 0, false, "用量未知");
   }
@@ -1481,8 +1511,9 @@ final class ExternalUsageLedgerBuilder {
             : "输入不含缓存读；去除缓存读=input";
     return new ExternalHubModels.AggregateTokenBucket(
         cacheIncluded,
-        sum.rows > 0 ? tokenView(sum, note) : unknownToken(),
-        sum.rows > 0 ? sum.input - (cacheIncluded ? sum.cacheRead : 0) : 0,
+        sum.toView(note),
+        !sum.breakdownStatus.isEmpty()
+            ? null : sum.input - (cacheIncluded ? sum.cacheRead : 0),
         sum.rows);
   }
 
@@ -1494,7 +1525,7 @@ final class ExternalUsageLedgerBuilder {
       if (!isValidKnown(e.tokens())) {
         continue;
       }
-      addSum(e.tokens().cacheIncluded() ? included : excluded, e.tokens());
+      (e.tokens().cacheIncluded() ? included : excluded).add(e.tokens());
     }
     return List.of(aggregateBucket(included, true), aggregateBucket(excluded, false));
   }

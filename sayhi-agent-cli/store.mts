@@ -15,11 +15,12 @@ export const MAX_PROMPT_BYTES = 256 * 1024;
 export type Tokens = {
   known: boolean;
   total: number;
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheCreation: number;
+  input: number | null;
+  output: number | null;
+  cacheRead: number | null;
+  cacheCreation: number | null;
   cacheIncluded: boolean;
+  breakdownStatus?: 'MISSING' | 'CONFLICT';
   note: string;
 };
 

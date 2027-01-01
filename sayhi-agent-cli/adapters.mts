@@ -1290,6 +1290,36 @@ function onClaude(o: Json, st: State, emit: Emit, l: Launch): void {
   st.usageOk = st.tokens.known;
 }
 
+function m4TokenCount(value: unknown): number | null {
+  const count = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+  return typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 ? count : null;
+}
+
+function m4Tokens(usage: Json, total: number): Tokens {
+  // totalTokens 已含缓存。只有四项守恒时，才能把 inputTokens 解释为普通输入。
+  const raw = [
+    usage.inputTokens ?? usage.input_tokens,
+    usage.outputTokens ?? usage.output_tokens,
+    usage.cacheReadTokens ?? usage.cache_read_tokens,
+    usage.cacheWriteTokens ?? usage.cache_write_tokens,
+  ];
+  const counts = raw.map(m4TokenCount);
+  const [input, output, cacheRead, cacheCreation] = counts;
+  const tokens: Tokens = {
+    known: true, total, input: null, output: null, cacheRead: null, cacheCreation: null, cacheIncluded: false, note: '',
+  };
+  if (raw.some((v, i) => v != null && counts[i] === null)) {
+    return { ...tokens, breakdownStatus: 'CONFLICT', note: 'M4 细分字段异常，仅采信总计' };
+  }
+  if (input === null || output === null || cacheRead === null || cacheCreation === null) {
+    return { ...tokens, breakdownStatus: 'MISSING', note: 'M4 缺少细分字段，仅采信总计' };
+  }
+  if (input + output + cacheRead + cacheCreation !== total) {
+    return { ...tokens, breakdownStatus: 'CONFLICT', note: 'M4 四项之和与总计不符，仅采信总计' };
+  }
+  return { ...tokens, input, output, cacheRead, cacheCreation, note: 'M4 输入不含缓存读，totalTokens 已含缓存读写，不重复相加' };
+}
+
 function onMcode(o: Json, st: State, emit: Emit, l: Launch): void {
   const type = str(o.type);
   if (type === 'model.replaced') {
@@ -1383,25 +1413,32 @@ function onMcode(o: Json, st: State, emit: Emit, l: Launch): void {
   if (envelopeSession && st.sessionId && envelopeSession !== st.sessionId) st.sessionConflict = true;
   if (st.initSessionId && st.sessionId && st.sessionId !== st.initSessionId) st.sessionConflict = true;
   const usage = obj(r.usage);
-  const total = num(usage.totalTokens);
+  const isM4 = [l.model, st.initModel, modelId].some(id => mcodeModelMatches(MCODE_M4_CLI_MODEL, id));
+  const boundM4 = mcodeModelMatches(MCODE_M4_CLI_MODEL, modelId) && mcodeModelsConsistent(l.model, modelId)
+    && !!st.sessionId && !st.sessionConflict && !st.modelConflict && st.inits <= 1;
+  const total = isM4 ? m4TokenCount(usage.totalTokens) : num(usage.totalTokens);
   // 只有明确 usageIncomplete=false 且 usageTotalIncludesCacheRead=true 才认总量；否则一律未知。
-  const incompleteOk = r.usageIncomplete === false || o.usageIncomplete === false;
-  const includesCacheRead = r.usageTotalIncludesCacheRead === true || o.usageTotalIncludesCacheRead === true;
+  const incompleteOk = (r.usageIncomplete === false || o.usageIncomplete === false)
+    && r.usageIncomplete !== true && o.usageIncomplete !== true;
+  const includesCacheRead = (r.usageTotalIncludesCacheRead === true || o.usageTotalIncludesCacheRead === true)
+    && r.usageTotalIncludesCacheRead !== false && o.usageTotalIncludesCacheRead !== false;
   if (!incompleteOk) st.tokens = unknownTokens('usageIncomplete 未明确为 false');
   else if (!includesCacheRead) st.tokens = unknownTokens('usageTotalIncludesCacheRead 未明确为 true');
-  else if (total !== undefined && Number.isSafeInteger(total) && total >= 0) {
+  else if (total == null || !Number.isSafeInteger(total) || total < 0) st.tokens = unknownTokens('终态缺少有效的 totalTokens');
+  else if (isM4 && !boundM4) st.tokens = unknownTokens('M4 终态的模型或会话无法核实');
+  else if (isM4) st.tokens = m4Tokens(usage, total);
+  else {
     st.tokens = knownTokens({
       total,
-      // M4 真实字段：result.usage.inputTokens / outputTokens 已知时必须保留，不得遗漏。
       input: num(usage.inputTokens) ?? num(usage.input_tokens),
       output: num(usage.outputTokens) ?? num(usage.output_tokens),
       cacheRead: num(usage.cacheReadTokens) ?? num(usage.cache_read_tokens),
-      // M4 真实字段为 result.usage.cacheWriteTokens；仅保留明细，不重复相加。
       cacheCreation: num(usage.cacheWriteTokens),
       cacheIncluded: true,
       note: 'totalTokens 已含缓存；缓存明细仅保留，不重复相加',
     });
-  } else st.tokens = unknownTokens('终态缺少 totalTokens');
+  }
+  st.usageOk = st.tokens.known;
 }
 
 // 字段存在且非 null 即视为工具调用（缺失与显式 null 不算）。
