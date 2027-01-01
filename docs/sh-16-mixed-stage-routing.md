@@ -28,7 +28,7 @@ java -jar /srv/sayhi/sayhi-agent-hub.jar \
   --sayhi.hub.autonomy.split-review=true
 ```
 
-使用原有的 `autonomy submit` 或受信任的项目队列提交。混合模式不需要 Claude Code。每个阶段的 `client` 和 `model` 必须成对配置。修订两项均省略时沿用开发，单独配置可让不同模型处理退回意见。例如只把修订改为 Neon 时，启动命令中再加入以下两项。
+使用原有的 `autonomy submit` 或受信任的项目队列提交。默认混合模式不需要 Claude Code。启用 [SH-22 额度接续](sh-22-quota-failover.md) 时，Claude Code 负责备用复核。每个阶段的 `client` 和 `model` 必须成对配置。修订两项均省略时沿用开发，单独配置可让不同模型处理退回意见。例如只把修订改为 Neon 时，启动命令中再加入以下两项。
 
 ```bash
 --sayhi.hub.autonomy.stage-revision-client=agy \
@@ -44,14 +44,14 @@ java -jar /srv/sayhi/sayhi-agent-hub.jar \
 
 ## Carbon High 独立复核
 
-Carbon High（`gemini-4-carbon-high`）只在混合模式的独立复核中可用，且必须同时满足三项：客户端为 `agy`、模型为 `gemini-4-carbon-high`、阶段为 `review`。它没有默认值，必须显式配置；把复核阶段改为 Carbon High 时，把启动命令中的两项换成下面两行，其余参数不变。
+作为主模型，Carbon High（`gemini-4-carbon-high`）只在混合模式的独立复核中可用，且必须同时满足三项：客户端为 `agy`、模型为 `gemini-4-carbon-high`、阶段为 `review`。它没有默认值，必须显式配置；把复核阶段改为 Carbon High 时，把启动命令中的两项换成下面两行，其余参数不变。
 
 ```bash
 --sayhi.hub.autonomy.stage-review-client=agy \
 --sayhi.hub.autonomy.stage-review-model=gemini-4-carbon-high
 ```
 
-Carbon High 严禁用于设计、开发、退回修订，也不允许由 `mcode`、Claude Code 或其他客户端发起；这些组合在配置检查和发送前检查中一律被拒绝。Hub 在启动时读取并校验配置，Hub 派发前与自主 CLI 发送前都按同一规则核对阶段、客户端和模型，不符时不发起调用，也不生成回执。
+不能将 Carbon High 直接配置为设计、开发或退回修订的主模型，也不能由其他客户端发起。仅当显式启用 SH-22 的额度接续，且原生 M4 额度失败已核实时，允许 Antigravity 以此模型接续当前阶段。Hub 在启动时读取并校验配置，Hub 派发前与自主 CLI 发送前都按同一规则核对阶段、客户端和模型，不符时不发起调用，也不生成回执。
 
 通过检查后仍走原有严格流程：重启核对、超额、分片覆盖与分片复用、终态与会话核验、真实模型校验、用量、补丁绑定和人工审批均不另设分支。Carbon High 复核只接受真实模型为 `gemini-4-carbon-high` 的回执，不能用 Carbon Low 或其他模型的回执满足本次复核，两者回执也不得混用。
 
@@ -66,7 +66,7 @@ Carbon High 严禁用于设计、开发、退回修订，也不允许由 `mcode`
 
 ## 断线、恢复与关闭
 
-每次派发前沿用原预算检查，设计的只读拒权接续仅限原有 Antigravity 证据规则。额度耗尽、鉴权失败、调用中断或缺少可信终态时，混合模式暂停，不跨渠道自动补发。先用工作台或 `autonomy probe` 核对原记录。只有确认需重发失败阶段时才绑定当前暂停记录，按原流程显式确认重试。重试可能额外计费。
+每次派发前沿用原预算检查，设计的只读拒权接续仅限原有 Antigravity 证据规则。默认设置下遇到额度耗尽、鉴权失败、调用中断或缺少可信终态时，混合模式暂停，不跨渠道自动补发。先用工作台或 `autonomy probe` 核对原记录。只有确认需重发失败阶段时才绑定当前暂停记录，按原流程显式确认重试。重试可能额外计费。
 
 配置在 Hub 启动时加载。配置不完整的新工单直接暂停。已暂停的任务在配置依旧错误时保留原暂停标识和调用记录，错误期间提交的确认不会在修好配置后自动生效。重启后按原发起记录核对结果，已完成的阶段不重跑。若在工单进行中更改混合路线，下一次调度前暂停核对。对已经暂停的工单，重启本身不会代替确认。
 

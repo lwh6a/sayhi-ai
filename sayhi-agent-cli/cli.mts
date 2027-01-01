@@ -64,6 +64,7 @@ import {
 } from './adapters.mts';
 import {
   autonomyPrompt,
+  autonomyStateFile,
   collectWorktreePatch,
   evaluateRunBudgetOffline,
   formatBudgetSnapshotLines,
@@ -911,6 +912,7 @@ function registerNativeReceipt(
   o: Outcome,
   client: 'agy' | 'claude',
   requestedModel?: string,
+  quotaFailover = false,
 ): NativeReceiptResult {
   const patch = latestPatchText(projectId, runId, manifest);
   if (!patch) return { ok: false, reasonCode: 'HANDOFF_MISMATCH', reason: '缺少可核对的当前补丁产物' };
@@ -943,16 +945,8 @@ function registerNativeReceipt(
   if (!UUID_RE.test(reviewAttempt)) {
     return { ok: false, reasonCode: 'HANDOFF_MISMATCH', reason: '复核阶段 attemptId 缺失或非法' };
   }
-  // 两种原生复核都不得复用本任务设计/开发会话（包括历史 attempt）。
-  if (['design', 'develop'].some((name) => manifest.stages[name]?.sessionId === o.sessionId)) {
-    return { ok: false, reasonCode: 'HANDOFF_MISMATCH', reason: '复核会话复用了本任务设计或开发会话' };
-  }
-  if (
-    listEvents(projectId, runId).some(
-      (ev) => (ev.stage === 'design' || ev.stage === 'develop') && ev.sessionId !== '' && ev.sessionId === o.sessionId,
-    )
-  ) {
-    return { ok: false, reasonCode: 'HANDOFF_MISMATCH', reason: '复核会话复用了历史设计或开发会话' };
+  if (priorWorkSessionIds(manifest, listEvents(projectId, runId), quotaFailover).has(o.sessionId)) {
+    return { ok: false, reasonCode: 'HANDOFF_MISMATCH', reason: '独立复核复用了不允许继承的原生会话' };
   }
   const lines = o.finalText.split('\n');
   const verdict = (lines[0] ?? '').trim();
@@ -983,6 +977,68 @@ function registerNativeReceipt(
   });
   return { ok: true };
 }
+
+// 只有本机 Hub 同一次落盘的备用发起记录能临时放行这两种组合。普通 --confirm-retry 不改变路线。
+function verifyQuotaFailover(
+  manifest: Manifest, stage: string, client: ClientName, model: string, attempt: string,
+  from: string, revision: number,
+): void {
+  const { projectId, runId } = manifest;
+  const st = manifest.stages[stage];
+  const review = stage === 'review';
+  const correctPair = review
+    ? st.client === 'agy' && st.model === 'gemini-4-carbon-high' && client === 'claude' && model === 'MiniMax-M4'
+    : st.client === 'mcode' && (st.model === 'MiniMax-M4' || st.model === MCODE_M4_CLI_MODEL)
+      && client === 'agy' && model === 'gemini-4-carbon-high';
+  if (!correctPair || st.status !== 'failed' || manifest.state !== 'failed' || manifest.currentStage !== stage
+      || st.attemptId !== from || !st.sessionId || !Number.isInteger(st.exitCode)
+      || st.terminal !== (review ? 'result' : 'exec.completed')
+      || (st.reasonCode !== 'QUOTA_5H' && st.reasonCode !== 'QUOTA_EXHAUSTED')) {
+    fail('额度接续要求本阶段有匹配的原生额度失败终态，且只能使用固定备用组合');
+  }
+  const stateText = readText(autonomyStateFile(projectId, runId), 131072);
+  if (!stateText) fail('无法读取 Hub 额度接续记录');
+  const hub = asObj(JSON.parse(stateText));
+  const launch = asObj(hub.launch);
+  const record = asObj(asObj(hub.quotaFailovers)[stage]);
+  const patch = latestArtifact(manifest, 'patch')?.sha256 ?? '';
+  if (hub.projectId !== projectId || hub.runId !== runId || hub.currentStage !== stage
+      || (hub.status !== 'launching' && hub.status !== 'running')
+      || !asStr(hub.route).endsWith(';quota-failover=enabled')
+      || launch.quotaPolicy !== true || launch.quotaFailover !== true || launch.quotaFailoverFrom !== from
+      || launch.action !== stage || launch.stage !== stage || launch.attemptId !== attempt
+      || launch.client !== client || launch.model !== model || (launch.revisionRound ?? 0) !== revision
+      || record.fromAttemptId !== from || record.fromClient !== st.client || record.reasonCode !== st.reasonCode
+      || record.fromModel !== (review ? 'gemini-4-carbon-high' : MCODE_M4_CLI_MODEL)
+      || record.backupAttemptId !== attempt || record.backupClient !== client || record.backupModel !== model
+      || record.revisionRound !== revision || record.patchSha !== patch || launch.patchSha !== patch
+      || ((review || revision >= 2) && !patch)) {
+    fail('Hub 额度接续与原尝试、修订轮次或补丁不一致，未启动模型');
+  }
+  if (review) {
+    const dispatch = asObj(asObj(hub.dispatchedReviews)[patch]);
+    const round = asNum(hub.autoRevisionCount ?? 0);
+    if (round === undefined || launch.reviewRound !== round + 1 || record.reviewRound !== launch.reviewRound
+        || dispatch.round !== launch.reviewRound || dispatch.attemptId !== attempt) {
+      fail('备用复核的补丁、轮次或发起编号已改变，未启动模型');
+    }
+  }
+  const history = listEvents(projectId, runId);
+  if (history.some(e => e.dedupKey?.startsWith('quota-failover|' + stage + '|'))) {
+    fail('该阶段已发生过一次额度接续，禁止重复切换');
+  }
+  const original = history.some(e => {
+    const live = e.source === 'cli:' + st.client && e.dedupKey === 'live|' + from + '|terminal';
+    const part = review && e.source?.startsWith('review-part|' + patch + '|')
+      && e.dedupKey?.startsWith('live|' + from + '|part-') && e.dedupKey.endsWith('|terminal');
+    return (live || part) && e.projectId === projectId && e.runId === runId && e.namespace === NAMESPACE
+      && e.type === 'terminal' && e.provenance === 'live' && e.stage === stage && e.attemptId === from
+      && e.eventId === digest(e.dedupKey).slice(0, 32) && e.reasonCode === st.reasonCode && e.agent === st.client
+      && e.model === st.model && e.nativeSession && e.sessionId === st.sessionId && e.nativeId === st.terminal;
+  });
+  if (!original) fail('未找到对应原生失败事件，未启动备用模型');
+}
+
 async function cmdRunStart(args: Args): Promise<void> {
   const projectId = need(args, 'project');
   const runId = need(args, 'run');
@@ -1001,6 +1057,21 @@ async function cmdRunStart(args: Args): Promise<void> {
   const designPlainRetry = args.flags.has('design-plain-retry');
   if (designPlainRetry && (!autonomous || stage !== 'design' || !args.flags.has('confirm-retry'))) {
     fail('--design-plain-retry 仅自主设计阶段受控续跑使用');
+  }
+  // SH-22 额度接续：只由 Hub 在已核实额度终态后发起，必须同时给出原尝试与显式确认。
+  const quotaFailover = args.flags.has('quota-failover');
+  const quotaFailoverFrom = opt(args, 'quota-failover-from');
+  if (
+    (quotaFailover || quotaFailoverFrom !== undefined) &&
+    (!autonomous ||
+      !quotaFailover ||
+      !quotaFailoverFrom ||
+      !suppliedAttemptId ||
+      designPlainRetry ||
+      !args.flags.has('confirm-retry') ||
+      !UUID_RE.test(quotaFailoverFrom))
+  ) {
+    fail('--quota-failover 仅用于已核实的额度接续，须与 --quota-failover-from <原 attempt-id> 及 --confirm-retry 同时使用');
   }
   const revisionRoundRaw = opt(args, 'revision-round');
   const revisionRound = revisionRoundRaw ? Number.parseInt(revisionRoundRaw, 10) : 0;
@@ -1082,17 +1153,24 @@ async function cmdRunStart(args: Args): Promise<void> {
         if (requestedModel !== MCODE_M4_CLI_MODEL) fail('自主调度的 mcode 模型参数必须为 minimax/MiniMax-M4');
         if (stage === 'review') fail('正式独立复核不允许使用 mcode');
       } else if (requestedModel === MCODE_M4_CLI_MODEL || requestedModel === 'MiniMax-M4') {
-        fail('MiniMax-M4 只允许使用 mcode');
+        // 唯一例外：额度接续的复核备用路线由本机 Claude Code 发起，且必须通过下方接续核验。
+        if (!(quotaFailover && client === 'claude' && stage === 'review' && requestedModel === 'MiniMax-M4')) {
+          fail('MiniMax-M4 只允许使用 mcode');
+        }
       }
       if (requestedModel === 'gemini-4-carbon-low' && (client !== 'agy' || stage !== 'review')) {
         fail('Carbon Low 只允许使用 agy 正式独立复核');
       }
-      if (requestedModel === 'gemini-4-carbon-high' && (client !== 'agy' || stage !== 'review')) {
+      if (requestedModel === 'gemini-4-carbon-high' && (client !== 'agy' || (stage !== 'review' && !quotaFailover))) {
         fail('Carbon High 只允许使用 agy 正式独立复核');
       }
       if (requestedModel === 'gemini-4-neon-high' && client !== 'agy') {
         fail('Neon 只允许使用 agy');
       }
+    }
+    if (quotaFailover) {
+      verifyQuotaFailover(manifest, stage, client, requestedModel ?? '', suppliedAttemptId ?? '',
+        quotaFailoverFrom ?? '', revisionRound);
     }
     const worktree = autonomous && stage === 'develop' ? loadWorktree(projectId, runId) : undefined;
     if (autonomous && stage === 'develop' && !worktree) fail('自主开发缺少已核实的隔离 worktree');
@@ -1168,7 +1246,11 @@ async function cmdRunStart(args: Args): Promise<void> {
         const basePrompt = prompt;
         prompt = buildReviewPrompt(basePrompt, loaded.sha, loaded.text);
         const requestBytes = reviewRequestBytes(prompt, 'claude');
-        if (requestBytes > REVIEW_SINGLE_MAX_BYTES) {
+        // 两个客户端的信封大小不同。原补丁已按片审查时，备用也必须重新覆盖全部分片。
+        const previousParts = quotaFailover && listEvents(projectId, runId).some(e =>
+          e.stage === 'review' && e.source?.startsWith('review-part|' + loaded.sha + '|'));
+        if (previousParts && !args.flags.has('split-review')) fail('本补丁已有分片记录，必须逐片重新复核');
+        if (previousParts || requestBytes > REVIEW_SINGLE_MAX_BYTES) {
           if (!args.flags.has('split-review')) {
             fail(
               `Claude 原生单轮复核请求为 ${requestBytes} 字节，超过 ${REVIEW_SINGLE_MAX_BYTES}；` +
@@ -1181,10 +1263,26 @@ async function cmdRunStart(args: Args): Promise<void> {
         fail('自主复核阶段必须先登记完整补丁产物（artifact add --kind patch）');
       }
     }
+    if (quotaFailover && stage === 'develop') {
+      prompt = '接续上一模型因额度耗尽中止的开发。先检查当前隔离副本内已完成的修改，保留正确工作，仅补齐剩余需求。\n' + prompt;
+      if (utf8Bytes(prompt) > MAX_PROMPT_BYTES) fail('接续交接超过上限，未启动模型');
+    }
     const nativeReview = stage === 'review' && (client === 'agy' || claudeNativeReview);
     const executionCwd = autonomous && stage === 'develop' && worktree ? worktree.cwd : project.root;
 
     const attemptId = suppliedAttemptId || crypto.randomUUID();
+    if (quotaFailover) {
+      // 在所有派发前检查之后留痕，随后即使进程崩溃也不重发。
+      const added = appendEvent(newEvent({
+        projectId, runId, attemptId, agent: client, stage, type: 'meta',
+        title: '额度接续核验完成',
+        body: '保留原尝试 ' + quotaFailoverFrom + '，本阶段仅切换一次至 ' + client + ' / ' + requestedModel,
+        model: requestedModel ?? '', sessionId: '', tokens: unknownTokens('接续记录，不计入模型用量'),
+        provenance: 'live', source: 'quota-failover', dedupKey: 'quota-failover|' + stage + '|' + quotaFailoverFrom,
+        nativeId: '', reasonCode: st.reasonCode,
+      }));
+      if (!added) fail('发现重复接续记录，未启动备用模型');
+    }
     const previousStageSessionId = st.sessionId;
     const now = new Date().toISOString();
     manifest.attemptSeq += 1;
@@ -1253,6 +1351,8 @@ async function cmdRunStart(args: Args): Promise<void> {
         timeoutMs: Number.parseInt(opt(args, 'timeout-ms') ?? '0', 10) || 0,
         cwd: executionCwd,
         plan: splitPlan,
+        quotaFailover,
+        quotaPolicy: autonomous && proc.env.SAYHI_HUB_QUOTA_FAILOVER === '1',
         emit,
       });
       return;
@@ -1281,7 +1381,7 @@ async function cmdRunStart(args: Args): Promise<void> {
 
     const nativeReviewSucceeded = nativeReview && outcome.status === 'succeeded';
     const receiptResult: NativeReceiptResult = nativeReviewSucceeded
-      ? registerNativeReceipt(projectId, runId, manifest, outcome, client as 'agy' | 'claude', requestedModel)
+      ? registerNativeReceipt(projectId, runId, manifest, outcome, client as 'agy' | 'claude', requestedModel, quotaFailover)
       : { ok: false, reasonCode: 'RECEIPT_INVALID', reason: '' };
     const receiptOk = nativeReviewSucceeded && receiptResult.ok;
     const receiptRejected = nativeReviewSucceeded && !receiptOk;
@@ -3679,6 +3779,8 @@ type SplitRunContext = {
   timeoutMs: number;
   cwd: string;
   plan: ReviewSplitPlan;
+  quotaFailover: boolean;
+  quotaPolicy: boolean;
   emit: (e: { type: string; title: string; body: string }) => void;
 };
 
@@ -3877,14 +3979,15 @@ function buildSplitHistory(passed: SplitPass[]): string {
   );
 }
 
-function priorWorkSessionIds(manifest: Manifest, events: ReturnType<typeof listEvents>): Set<string> {
+function priorWorkSessionIds(manifest: Manifest, events: ReturnType<typeof listEvents>, includeReviews = false): Set<string> {
   const ids = new Set<string>();
   for (const name of ['design', 'develop']) {
     const sid = manifest.stages[name]?.sessionId ?? '';
     if (sid) ids.add(sid);
   }
   for (const ev of events) {
-    if ((ev.stage === 'design' || ev.stage === 'develop') && ev.sessionId !== '') {
+    if ((ev.stage === 'design' || ev.stage === 'develop' ||
+        (includeReviews && ev.stage === 'review' && ev.provenance === 'live')) && ev.sessionId) {
       ids.add(ev.sessionId);
     }
   }
@@ -3975,7 +4078,7 @@ async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
   const st = c.manifest.stages.review;
   if (!st) fail('复核阶段不存在');
   const previousEvents = listEvents(c.projectId, c.runId);
-  const blockedSessions = priorWorkSessionIds(c.manifest, previousEvents);
+  const blockedSessions = priorWorkSessionIds(c.manifest, previousEvents, c.quotaFailover);
   const passed: SplitPass[] = [];
   let lastOutcome: Outcome | undefined;
   let finalOutcome: Outcome | undefined;
@@ -3998,7 +4101,7 @@ async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
         break;
       }
     }
-    if (!isFinal) {
+    if (!isFinal && !c.quotaFailover) {
       const reused = reusableSplitPass(previousEvents, c.client, c.model, c.plan.patchSha, part, blockedSessions);
       if (reused) {
         if (passed.some((p) => p.sessionId === reused.sessionId)) {
@@ -4091,11 +4194,14 @@ async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
       : !independent
         ? 'HANDOFF_MISMATCH'
         : '';
+    // 首片或中间片的可信额度错误不能退化成“缺片”。原分片终态是唯一计费记录。
     const partReasonCode = partChangesRequested
       ? 'CHANGES_REQUESTED'
       : outcome.quota5h
         ? 'QUOTA_5H'
-        : partDiagCode;
+        : c.quotaPolicy && outcome.quotaExhausted
+          ? 'QUOTA_EXHAUSTED'
+          : partDiagCode;
     appendLiveSplitPart(c, part, outcome, independent && cleanPass, partReasonCode);
     if (!result) {
       integrityCode = partDiagCode;
@@ -4132,6 +4238,9 @@ async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
   const changesRequested = splitChangesRequested || finalChangesRequested;
   const interrupted = !completed && lastOutcome?.status === 'unknown';
   const quota5h = !completed && !changesRequested && lastOutcome?.quota5h === true;
+  const exhausted = c.quotaPolicy && !completed && !changesRequested && !budgetPaused
+    && lastOutcome?.quotaExhausted === true;
+  if (exhausted) failure = '当前复核分片遇到供应商额度耗尽，已停止，未登记审批回执';
   st.status = completed ? 'done' : interrupted ? 'interrupted' : 'failed';
   st.model = lastOutcome?.model ?? '';
   st.sessionId = lastOutcome?.sessionId ?? '';
@@ -4145,7 +4254,9 @@ async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
       ? 'BUDGET_PAUSED'
       : quota5h
         ? 'QUOTA_5H'
-        : integrityCode;
+        : exhausted
+          ? 'QUOTA_EXHAUSTED'
+          : integrityCode;
   if (changesRequested) st.patchSha256 = c.plan.patchSha;
   else delete st.patchSha256;
   st.tokens = lastOutcome?.tokens ?? unknownTokens('本次没有新的客户端终态');
@@ -4171,13 +4282,7 @@ async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
         source: `cli:${c.client}`,
         dedupKey: `live|${c.attemptId}|terminal`,
         nativeId: finalOutcome.terminal,
-        reasonCode: finalChangesRequested
-          ? 'CHANGES_REQUESTED'
-          : !completed && finalOutcome.quota5h
-            ? 'QUOTA_5H'
-            : !completed && integrityCode
-              ? integrityCode
-              : undefined,
+        reasonCode: finalChangesRequested ? 'CHANGES_REQUESTED' : completed ? undefined : st.reasonCode || undefined,
       }),
     );
     if (finalResult) {

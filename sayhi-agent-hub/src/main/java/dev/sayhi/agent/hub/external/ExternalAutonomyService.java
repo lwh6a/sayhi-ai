@@ -74,6 +74,8 @@ public class ExternalAutonomyService {
   private static final String HANDOFF_MISMATCH = "HANDOFF_MISMATCH";
   private static final String NO_NEW_DIFF = "NO_NEW_DIFF";
   private static final String REPEATED_BLOCKER = "REPEATED_BLOCKER";
+  /** SH-22：备用路线也明确额度耗尽时只标明待接管，不二次切换，也不代表已调用任何外部渠道。 */
+  private static final String PENDING_CODEX = "PENDING_CODEX";
   private static final String MAX_REVISIONS_REACHED = "MAX_REVISIONS_REACHED";
   private static final String REVIEW_ALREADY_DISPATCHED = "REVIEW_ALREADY_DISPATCHED";
   private static final String BUDGET_EXHAUSTED = "BUDGET_EXHAUSTED";
@@ -288,6 +290,12 @@ public class ExternalAutonomyService {
         return new ConfigIssue(
             ExternalAutonomyReadinessModels.ISSUE_DEPENDENCY_UNAVAILABLE,
             "选用 M4 时需要可执行的 mcode-bin",
+            "补齐所需本机依赖的绝对路径后重启 Hub；本查询不会回显任何路径");
+      }
+      if (routeMatrix.quotaFailover() && !executable(claudeBin)) {
+        return new ConfigIssue(
+            ExternalAutonomyReadinessModels.ISSUE_DEPENDENCY_UNAVAILABLE,
+            "开启额度接续时需要可执行的 claude-bin（复核备用路线）",
             "补齐所需本机依赖的绝对路径后重启 Hub；本查询不会回显任何路径");
       }
     } else if (neonOnly) {
@@ -2895,6 +2903,115 @@ public class ExternalAutonomyService {
     return parent.putObject(field);
   }
 
+  private static String patchDigest(JsonNode manifest) {
+    JsonNode patch = latestArtifact(manifest, "patch");
+    return patch == null ? "" : patch.path("sha256").asText("");
+  }
+
+  /** 只接受当前发起的原生失败终态。导入事件、模型正文、超时和预算暂停均不能触发付费切换。 */
+  private boolean hasQuotaTerminal(
+      Context context, String stageName, JsonNode stage, String patch) {
+    String attempt = stage.path("attemptId").asText("");
+    String session = stage.path("sessionId").asText("");
+    String client = stage.path("client").asText("");
+    String terminal = "mcode".equals(client) ? "exec.completed" : "result";
+    if (attempt.isBlank() || session.isBlank() || !terminal.equals(stage.path("terminal").asText())
+        || !stage.path("exitCode").isIntegralNumber()) return false;
+
+    Path dir = manifestFile(context.projectId, context.runId).resolveSibling("events");
+    if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) return false;
+    try (DirectoryStream<Path> files = Files.newDirectoryStream(dir, "*.json")) {
+      for (Path file : files) {
+        JsonNode e = readJson(file, 512 * 1024);
+        if (!attempt.equals(e.path("attemptId").asText()) || !"terminal".equals(e.path("type").asText())
+            || !stage.path("reasonCode").equals(e.path("reasonCode"))) continue;
+        String source = e.path("source").asText("");
+        String key = e.path("dedupKey").asText("");
+        String eventId = sha256Hex(key).substring(0, 32);
+        boolean original = source.equals("cli:" + client) && key.equals("live|" + attempt + "|terminal");
+        boolean part = "review".equals(stageName) && source.startsWith("review-part|" + patch + "|")
+            && key.startsWith("live|" + attempt + "|part-") && key.endsWith("|terminal");
+        if ((original || part) && file.getFileName().toString().equals(eventId + ".json")
+            && eventId.equals(e.path("eventId").asText()) && "external".equals(e.path("namespace").asText())
+            && context.projectId.equals(e.path("projectId").asText()) && context.runId.equals(e.path("runId").asText())
+            && "live".equals(e.path("provenance").asText()) && stageName.equals(e.path("stage").asText())
+            && client.equals(e.path("agent").asText()) && stage.path("model").equals(e.path("model"))
+            && terminal.equals(e.path("nativeId").asText()) && e.path("nativeSession").asBoolean()
+            && session.equals(e.path("sessionId").asText())) return true;
+      }
+    } catch (IOException ignored) {
+      // 缺少可读的原始事件时沿用原暂停路径。
+    }
+    return false;
+  }
+
+  private static boolean reviewDispatchMatches(JsonNode state, JsonNode launch, String patch) {
+    JsonNode dispatch = state.path("dispatchedReviews").path(patch);
+    int round = launch.path("reviewRound").asInt(0);
+    return !patch.isBlank() && round > 0 && round == state.path("autoRevisionCount").asInt(0) + 1
+        && dispatch.path("round").asInt(0) == round && dispatch.path("attemptId").equals(launch.path("attemptId"));
+  }
+
+  private boolean handleQuotaFailover(Context context, JsonNode manifest, JsonNode launch, JsonNode stage)
+      throws IOException {
+    if (!routeMatrix.quotaFailover() || !launch.path("quotaPolicy").asBoolean()
+        || !"failed".equals(stage.path("status").asText()) || !"failed".equals(manifest.path("state").asText())
+        || !context.projectId.equals(manifest.path("projectId").asText())
+        || !context.runId.equals(manifest.path("runId").asText())) return false;
+    String reason = stage.path("reasonCode").asText("");
+    if (!QUOTA_5H.equals(reason) && !QUOTA_EXHAUSTED.equals(reason)) return false;
+    String name = launch.path("stage").asText("");
+    String patch = patchDigest(manifest);
+    int round = launch.path("revisionRound").asInt(0);
+    if (!name.equals(launch.path("action").asText()) || !name.equals(manifest.path("currentStage").asText())
+        || !patch.equals(launch.path("patchSha").asText("!"))
+        || ("review".equals(name) && !reviewDispatchMatches(context.state, launch, patch))
+        || ("develop".equals(name) && round != context.state.path("activeRevisionRound").asInt(0))
+        || !hasQuotaTerminal(context, name, stage, patch)) return false;
+
+    String attempt = launch.path("attemptId").asText();
+    String client = launch.path("client").asText();
+    String model = launch.path("model").asText();
+    var backup = routeMatrix.backup(name, round >= 2);
+    if (backup == null) return false;
+    JsonNode previous = context.state.path("quotaFailovers").path(name);
+    if (launch.path("quotaFailover").asBoolean()) {
+      if (!attempt.equals(previous.path("backupAttemptId").asText())
+          || !backup.client().equals(client) || !backup.model().equals(model)
+          || !model.equals(stage.path("model").asText())) return false;
+      context.state.putObject("launch");
+      pause(context, name, "两条路线额度均已耗尽，待 Codex 接管（未自动调用）。阶段 " + name
+          + "，原尝试 " + shortSha(previous.path("fromAttemptId").asText()) + "，备用尝试 " + shortSha(attempt)
+          + (round >= 2 ? "，修订第 " + round + " 轮" : "")
+          + ("review".equals(name) ? "，复核第 " + launch.path("reviewRound").asInt() + " 轮" : "")
+          + (patch.isBlank() ? "" : "，补丁 " + shortSha(patch)), PENDING_CODEX);
+      return true;
+    }
+    var primary = routeMatrix.target(name, round >= 2);
+    if (!previous.isMissingNode() || !primary.matches(client, model)
+        || !primary.accepts(stage.path("model").asText())) return false;
+
+    // 预算和配置复核完成后才记录切换，跟备用 launch 一次保存，期间崩溃仍可依据原终态核对。
+    start(context, new Action(name, name, backup.client(), backup.model(),
+        UUID.randomUUID().toString(), false, round, true), manifest, true);
+    return true;
+  }
+
+  private void recordQuotaFailover(ObjectNode state, JsonNode original, Action action, String reason) {
+    ObjectNode record = ensureObject(state, "quotaFailovers").putObject(action.stage);
+    record.put("fromAttemptId", original.path("attemptId").asText());
+    record.put("reasonCode", reason);
+    record.put("fromClient", original.path("client").asText());
+    record.put("fromModel", original.path("model").asText());
+    record.put("backupAttemptId", action.attemptId);
+    record.put("backupClient", action.client);
+    record.put("backupModel", action.model);
+    record.put("revisionRound", action.revisionRound());
+    if ("review".equals(action.stage)) record.put("reviewRound", original.path("reviewRound").asInt());
+    record.put("patchSha", original.path("patchSha").asText());
+    record.put("switchedAt", Instant.now().toString());
+  }
+
   private void reconcileLaunch(Context context) throws IOException {
     ObjectNode launch = (ObjectNode) context.state.path("launch");
     String action = launch.path("action").asText();
@@ -3035,12 +3152,29 @@ public class ExternalAutonomyService {
           "STAGE_NOT_CONFIRMED");
       return;
     }
+    if (launch.path("quotaFailover").asBoolean()) {
+      JsonNode record = context.state.path("quotaFailovers").path(stageName);
+      if (!expectedAttemptId.equals(record.path("backupAttemptId").asText())
+          || !launchClient.equals(record.path("backupClient").asText())
+          || !launch.path("model").equals(record.path("backupModel"))
+          || launch.path("revisionRound").asInt(0) != record.path("revisionRound").asInt(-1)
+          || !patchDigest(manifest).equals(record.path("patchSha").asText("!"))
+          || ("review".equals(stageName) && (!launch.path("reviewRound").equals(record.path("reviewRound"))
+              || !reviewDispatchMatches(context.state, launch, patchDigest(manifest))))) {
+        context.state.putObject("launch");
+        pause(context, stageName, "额度接续的尝试、模型、修订轮次或补丁不一致，请人工核对", HANDOFF_MISMATCH);
+        return;
+      }
+    }
     if ("done".equals(stageStatus)) {
       String realModel = stage.path("model").asText("");
       String expectedLaunchModel = launch.path("model").asText("");
       // 重启后仍按发起记录核对真实模型，不用当前配置改写已完成阶段的归属。
       if (ExternalRecoveryEvaluator.isMixedStageRoute(context.state.path("route").asText(""))
-          && !ExternalAutonomyRouteMatrix.matchesReceipt(launchClient, expectedLaunchModel, realModel)) {
+          && !ExternalAutonomyRouteMatrix.matchesReceipt(launchClient, expectedLaunchModel, realModel)
+          && !(launch.path("quotaFailover").asBoolean()
+              && "review".equals(stageName) && "claude".equals(launchClient)
+              && "MiniMax-M4".equals(expectedLaunchModel) && expectedLaunchModel.equals(realModel))) {
         context.state.putObject("launch");
         clearRevisionLoopState(context.state);
         pause(context, stageName, "回执模型与本轮发起记录不一致，已停止推进，请人工核对", HANDOFF_MISMATCH);
@@ -3141,6 +3275,10 @@ public class ExternalAutonomyService {
           QUOTA_5H);
       start(context, new Action("review", "review", "agy", REVIEW_NEON_FALLBACK_MODEL, UUID.randomUUID().toString()),
           manifest, true);
+      return;
+    }
+
+    if (handleQuotaFailover(context, manifest, launch, stage)) {
       return;
     }
 
@@ -3306,7 +3444,13 @@ public class ExternalAutonomyService {
     }
     if (!hubAction && routeMatrix.enabled()) {
       var expected = routeMatrix.target(action.stage, action.revisionRound() >= 2);
-      if (!expected.matches(action.client, action.model)) {
+      boolean allowed = expected.matches(action.client, action.model);
+      if (action.quotaFailover()) {
+        var backup = routeMatrix.backup(action.stage, action.revisionRound() >= 2);
+        allowed = backup != null && backup.client().equals(action.client) && backup.model().equals(action.model)
+            && !context.state.path("quotaFailovers").has(action.stage);
+      }
+      if (!allowed) {
         pause(context, action.stage, "阶段与客户端或模型不匹配，未发起调用", "CONFIGURATION");
         return;
       }
@@ -3330,6 +3474,11 @@ public class ExternalAutonomyService {
       state.remove("retryStage");
     }
     clearPendingDesignRecheck(state);
+    if (action.quotaFailover()) {
+      String reason = manifest.path("stages").path(action.stage).path("reasonCode").asText();
+      recordQuotaFailover(state, state.path("launch"), action, reason);
+      state.put("reasonCode", reason);
+    }
     ObjectNode launch = state.putObject("launch");
     launch.put("action", action.action);
     launch.put("stage", action.stage);
@@ -3343,6 +3492,16 @@ public class ExternalAutonomyService {
     if (action.revisionRound() >= 2) {
       launch.put("revisionRound", action.revisionRound());
     }
+    if (!hubAction && routeMatrix.quotaFailover()) {
+      launch.put("quotaPolicy", true);
+      launch.put("patchSha", patchDigest(manifest));
+    }
+    if (action.quotaFailover()) {
+      launch.put("quotaFailover", true);
+      launch.put(
+          "quotaFailoverFrom",
+          context.state.path("quotaFailovers").path(action.stage).path("fromAttemptId").asText(""));
+    }
     if ("collect".equals(action.action)) {
       JsonNode prevPatch = latestArtifact(manifest, "patch");
       launch.put("previousPatchCreatedAt", prevPatch == null ? "" : prevPatch.path("createdAt").asText(""));
@@ -3354,7 +3513,9 @@ public class ExternalAutonomyService {
         ObjectNode rec = ensureObject(state, "dispatchedReviews").putObject(curPatchSha);
         rec.put("attemptId", action.attemptId);
         rec.put("dispatchedAt", Instant.now().toString());
-        rec.put("round", Math.max(1, state.path("autoRevisionCount").asInt(0) + 1));
+        int reviewRound = Math.max(1, state.path("autoRevisionCount").asInt(0) + 1);
+        rec.put("round", reviewRound);
+        if (routeMatrix.quotaFailover()) launch.put("reviewRound", reviewRound);
       }
     }
     state.put("status", "launching");
@@ -3362,10 +3523,18 @@ public class ExternalAutonomyService {
     state.put("currentStage", action.stage);
     state.put("route", routeSummary(state));
     String currentReasonCode = state.path("reasonCode").asText("");
-    if (!QUOTA_5H.equals(currentReasonCode) && !DESIGN_READ_DENIED.equals(currentReasonCode)) {
+    if (!action.quotaFailover() && !QUOTA_5H.equals(currentReasonCode) && !DESIGN_READ_DENIED.equals(currentReasonCode)) {
       state.put("reasonCode", "");
     }
     saveState(context); // 必须先于 ProcessBuilder.start，崩溃也只会暂停而不会盲目重发。
+    if (action.quotaFailover()) {
+      JsonNode handoff = state.path("quotaFailovers").path(action.stage);
+      event(context.projectId, context.runId, action.stage, "meta", "当前阶段额度耗尽，切换一次备用模型",
+          handoff.path("fromModel").asText() + " → " + action.model
+              + "，保留原尝试 " + shortSha(handoff.path("fromAttemptId").asText()) + " 和已产生用量。"
+              + ("review".equals(action.stage) ? "新会话重新覆盖完整补丁。" : "保留已有工作，不重复已完成阶段。"),
+          handoff.path("reasonCode").asText());
+    }
     boolean useSplitReview = splitReview
         && "review".equals(action.action)
         && "review".equals(action.stage)
@@ -3406,11 +3575,18 @@ public class ExternalAutonomyService {
         command.add("--revision-round");
         command.add(Integer.toString(action.revisionRound()));
       }
+      if (action.quotaFailover()) {
+        // 备用路线只能由 Hub 记录的这一次接续发起，CLI 会再核对原尝试与客户端。
+        command.add("--quota-failover");
+        command.add("--quota-failover-from");
+        command.add(launch.path("quotaFailoverFrom").asText(""));
+      }
     }
     Process process;
     try {
       ProcessBuilder builder = new ProcessBuilder(command);
       builder.environment().put("SAYHI_EXTERNAL_DIR", root.toString());
+      builder.environment().put("SAYHI_HUB_QUOTA_FAILOVER", routeMatrix.quotaFailover() ? "1" : "0");
       builder.redirectOutput(ProcessBuilder.Redirect.DISCARD);
       builder.redirectError(ProcessBuilder.Redirect.DISCARD);
       process = builder.start();
@@ -4067,13 +4243,25 @@ public class ExternalAutonomyService {
       String model,
       String attemptId,
       boolean designPlainRetry,
-      int revisionRound) {
+      int revisionRound,
+      boolean quotaFailover) {
     Action(String action, String stage, String client, String model, String attemptId) {
       this(action, stage, client, model, attemptId, false, 0);
     }
 
     Action(String action, String stage, String client, String model, String attemptId, boolean designPlainRetry) {
       this(action, stage, client, model, attemptId, designPlainRetry, 0);
+    }
+
+    Action(
+        String action,
+        String stage,
+        String client,
+        String model,
+        String attemptId,
+        boolean designPlainRetry,
+        int revisionRound) {
+      this(action, stage, client, model, attemptId, designPlainRetry, revisionRound, false);
     }
   }
 
