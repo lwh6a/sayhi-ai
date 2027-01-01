@@ -84,6 +84,8 @@
     lastViewedRunKey: '',
     usageScope: 'task',
     usageTraceOpen: false,
+    usageStageModelOpen: true,
+    usageStageModelStale: false,
     usageFilterRun: 'all',
     usageFilterCategory: 'all',
     usageFilterActor: 'all',
@@ -2573,6 +2575,8 @@
     syncApprovalNavReminder(null);
     state.usageScope = 'task';
     state.usageTraceOpen = false;
+    state.usageStageModelOpen = true;
+    state.usageStageModelStale = false;
     state.usageFilterRun = 'all';
     state.usageFilterCategory = 'all';
     state.usageFilterActor = 'all';
@@ -2945,6 +2949,7 @@
       }
 
       state.incrementalError = null;
+      state.usageStageModelStale = false;
       state.detail = d;
       state.detailSeq += 1;
       if (d.cursor) state.cursor = d.cursor;
@@ -3026,6 +3031,10 @@
           message: e.detail || e.message || '连接中断',
           at: clock()
         };
+        state.usageStageModelStale = true;
+        state.sigs.summary = '';
+        var drawer = qs('stageModelDrawer');
+        if (drawer) drawer.replaceWith(renderStageModelDrawer(null));
         renderTimelineErrorBar();
         setStatus('增量刷新失败，已保留当前结论，可点时间线重读或等待重试：' + e.message, true);
       }
@@ -4506,6 +4515,125 @@
     ];
   }
 
+  // 账本已按回执去重，逐笔分组即可。总量、缓存读、缓存写各自保留可信小计。
+  function stageTokenAmount(value) {
+    if (typeof value === 'string' && value.trim()) value = Number(value);
+    return Number.isFinite(value) && value >= 0 ? value : null;
+  }
+
+  function collectStageModelRows(entries, category) {
+    var byKey = new Map();
+    var order = ['design', 'develop', 'review'];
+    entries.forEach(function (entry) {
+      if (!entry || entry.category !== category) return;
+      var missing = entry.recordKind === 'stage_missing';
+      var stage = (entry.stage || '').trim();
+      var actor = missing ? '' : (entry.actor || '').trim();
+      var model = missing ? '' : (entry.model || '').trim();
+      var source = missing ? '' : (entry.source || '').trim();
+      var imported = !missing && entry.imported === true;
+      var key = JSON.stringify([stage, actor, model, source, entry.recordKind, imported]);
+      var row = byKey.get(key);
+      if (!row) {
+        var rank = order.indexOf(stage);
+        row = {
+          rank: rank < 0 ? order.length : rank,
+          stage: stage,
+          actor: actor,
+          model: model,
+          source: missing ? '缺失终态' : (source || '来源未知') + ' · ' +
+            (imported ? '导入' : '实时') + recordKindLabel(entry.recordKind),
+          attempts: 0,
+          total: 0, totalCount: 0,
+          read: 0, readCount: 0,
+          write: 0, writeCount: 0,
+          unknown: 0
+        };
+        byKey.set(key, row);
+      }
+      row.attempts += 1;
+      var total = stageTokenAmount(entry.totalTokens);
+      var known = !missing && ((entry.status === 'KNOWN' && total > 0) ||
+        (entry.status === 'REPORTED_ZERO' && total === 0));
+      var trusted = known && entry.breakdownTrusted === true;
+      var read = trusted ? stageTokenAmount(entry.cacheReadTokens) : null;
+      var write = trusted ? stageTokenAmount(entry.cacheWriteTokens) : null;
+      if (known) {
+        row.total += total;
+        row.totalCount += 1;
+      }
+      if (read !== null) {
+        row.read += read;
+        row.readCount += 1;
+      }
+      if (write !== null) {
+        row.write += write;
+        row.writeCount += 1;
+      }
+      if (!known || read === null || write === null) row.unknown += 1;
+    });
+    return Array.from(byKey.values()).sort(function (a, b) { return a.rank - b.rank; });
+  }
+
+  function stageModelAmountText(amount, count, attempts) {
+    if (!count) return '未知';
+    return num(amount) + (count < attempts ? '（已知小计 ' + num(count) + '/' + num(attempts) + '）' : '');
+  }
+
+  function renderStageModelTable(rows, usageHeader) {
+    var headers = ['阶段', '实际客户端', '实际模型', usageHeader, '缓存读', '缓存写', '未知笔数', '回执来源'];
+    return table(headers, rows.map(function (row) {
+      var stage = row.stage === 'develop' ? '开发（含修订）' :
+        row.stage === 'review' ? '独立复核' : label(STAGE_LABEL, row.stage);
+      var totalUnknown = row.attempts - row.totalCount;
+      return [
+        stage + ' · ' + num(row.attempts) + ' 笔', row.actor || '未知', row.model || '未知',
+        stageModelAmountText(row.total, row.totalCount, row.attempts),
+        stageModelAmountText(row.read, row.readCount, row.attempts),
+        stageModelAmountText(row.write, row.writeCount, row.attempts),
+        num(row.unknown) + (row.unknown > totalUnknown ? '（总量未知 ' + num(totalUnknown) + '）' : ''),
+        row.source
+      ];
+    }));
+  }
+
+  function renderStageModelDrawer(ledger) {
+    var details = el('details', 'token-trace-drawer');
+    details.id = 'stageModelDrawer';
+    details.open = state.usageStageModelOpen;
+    var summary = el('summary');
+    summary.appendChild(el('span', 'drawer-title', '阶段与模型'));
+    details.appendChild(summary);
+    details.addEventListener('toggle', function () {
+      if (details.isConnected) state.usageStageModelOpen = details.open;
+    });
+    var body = el('div', 'token-trace-body');
+    details.appendChild(body);
+    if (state.usageStageModelStale) {
+      body.appendChild(el('p', 'empty', '详情刷新失败，暂无法确认阶段用量。'));
+      return details;
+    }
+    var entries = ledger && Array.isArray(ledger.entries) ? ledger.entries : [];
+    var execution = collectStageModelRows(entries, 'execution');
+    var scheduling = collectStageModelRows(entries, 'scheduling');
+    summary.appendChild(el('span', 'drawer-meta',
+      '执行 ' + num(execution.length) + ' 行 · 调度 ' + num(scheduling.length) + ' 行'));
+    if (execution.length) {
+      body.appendChild(renderStageModelTable(execution, '已知执行用量'));
+    } else {
+      body.appendChild(el('p', 'empty', '当前范围暂无执行记录。'));
+    }
+    if (scheduling.length) {
+      body.appendChild(el('div', 'trace-main', '调度（不计入执行）'));
+      body.appendChild(renderStageModelTable(scheduling, '已知调度用量'));
+    }
+    if (execution.length || scheduling.length) {
+      body.appendChild(el('div', 'token-cache-note',
+        '未知笔数包含总量或缓存读写未确认的记录，每笔只计一次。缓存已按回执口径计量，无需再加到总量。'));
+    }
+    return details;
+  }
+
   function renderTokenOverviewPanel(d, aggregate) {
     var ctx = activeUsageContext(d, aggregate);
     var ledger = ctx.ledger;
@@ -4635,6 +4763,8 @@
     grid.appendChild(kTime);
 
     panel.appendChild(grid);
+
+    panel.appendChild(renderStageModelDrawer(ledger));
 
     // 一行简明总计、客户端口径与供应商账单边界
     var footParts = [
@@ -5447,17 +5577,15 @@
     var designResume = deriveDesignReadDeniedSummary(d, sit);
     var targetInfo = describeTargetIdentity(d);
 
-    // 刷新时若用户正在预算表单输入中，原地更新速览与时间，绝不重建表单或打断输入法
+    // 预算输入期间只替换速览与用量区，避免打断输入或让用量停在旧快照。
     if (isBudgetFormFocused() && !state.budgetBusy) {
       var existingDigest = qs('heroDigest');
       if (existingDigest && existingDigest.parentNode) {
         existingDigest.parentNode.replaceChild(buildHeroDigest(d, aggregate, sit, statusBadge), existingDigest);
       }
-      var activeCtxBusy = activeUsageContext(d, aggregate);
-      var mNodeBusy = qs('tokenMeasuredAt');
-      if (mNodeBusy && activeCtxBusy.ledger && activeCtxBusy.ledger.measuredAt) {
-        mNodeBusy.textContent = '统计截至 ' + shortTime(activeCtxBusy.ledger.measuredAt) + ' · ';
-      }
+      var usagePanel = qs('tokenUsagePanel');
+      if (usagePanel) usagePanel.replaceWith(renderTokenOverviewPanel(d, aggregate));
+      state.sigs.summary = '';
       state.summaryDeferred = true;
       var bp = qs('budgetPanel');
       if (bp && !bp._deferBound) {
@@ -5491,7 +5619,7 @@
       ledgerSig(d.usage && d.usage.ledger),
       ledgerSig(aggregate && aggregate.usage && aggregate.usage.ledger),
       hasAggregate(aggregate), aggregate === null,
-      state.usageScope,
+      state.usageScope, state.usageStageModelStale,
       state.usageFilterRun, state.usageFilterCategory, state.usageFilterActor, state.usageFilterStage, state.usageFilterStatus,
       sit.tone, sit.stateLabel, sit.waiting, sit.hasQuota5h, sit.activeFailNote,
       statusBadge,
