@@ -1,4 +1,6 @@
 // SH-32. 只有私有宿主验证过的 Access 身份才可以进入这里。
+import {deviceLabel, deviceRole} from './devices.mjs'
+
 const project = 'sayhi-ai-zero'
 const devices = ['pro', 'air']
 const actions = ['heartbeat', 'claim', 'start', 'renew', 'report', 'finish']
@@ -137,8 +139,16 @@ async function overview(db, env) {
       GROUP BY j.id ORDER BY j.created DESC, j.id`).bind(project)
   ])
   const {now} = clock.results[0]
-  const devices = machines.results.map(d => ({...d, capabilities: JSON.parse(d.capabilities),
-    busy: !!d.busy, online: d.seen > 0 && now - d.seen <= 60}))
+  const devices = machines.results.map(d => ({
+    device: d.device,
+    label: deviceLabel(d.device, d.label),
+    role: deviceRole(d.device),
+    capabilities: JSON.parse(d.capabilities),
+    base: d.base,
+    busy: !!d.busy,
+    seen: d.seen,
+    online: d.seen > 0 && now - d.seen <= offlineThreshold
+  }))
   const jobs = tasks.results.map(row => {
     const {calls, last_recorded, knownTokens, unknown, input, output, cacheRead, cacheWrite,
       inputUnknown, outputUnknown, cacheReadUnknown, cacheWriteUnknown, result, ...job} = row
@@ -154,6 +164,8 @@ async function overview(db, env) {
     job.notStarted = result === 'not_started'
     return job
   })
+  const activeJobs = jobs.filter(item => isActiveJob(item, now))
+  for (const job of jobs) job.placement = explainPlacement(job, devices, now, activeJobs)
   return reply({ok: true, now, devices, jobs, hub: hubMetadata(env)})
 }
 
@@ -192,4 +204,96 @@ export async function fleetFetch(request, env, principal, handlers = {}) {
   } catch {
     return reject(500, 'unavailable')
   }
+}
+
+// SH-48. 只读解释工单当前排队与候选执行端，最终领取仍取决于服务端租约与冲突检查。
+const offlineThreshold = 60
+
+function isActiveJob(job, now) {
+  if (!job || typeof job !== 'object') return false
+  if (job.status === 'running' || job.status === 'reconcile') return true
+  return job.status === 'leased' && Number.isFinite(now)
+    && Number.isFinite(job.lease_until) && job.lease_until > now
+}
+
+function deviceStatus(machine, now) {
+  if (!machine || typeof machine !== 'object' || !Number.isFinite(now)
+      || !Number.isFinite(machine.seen) || machine.seen <= 0) return 'unknown'
+  return now - machine.seen > offlineThreshold ? 'offline' : 'online'
+}
+
+function deviceCapabilities(machine) {
+  let caps = machine?.capabilities
+  if (typeof caps === 'string') {
+    try { caps = JSON.parse(caps) } catch { return [] }
+  }
+  return Array.isArray(caps) ? caps : []
+}
+
+function deviceMatches(machine, job) {
+  if (!machine || !job) return false
+  return typeof job.base === 'string' && job.base.length > 0 && machine.base === job.base
+    && typeof job.kind === 'string' && deviceCapabilities(machine).includes(job.kind)
+}
+
+function hasConflict(machine, job, activeJobs, now) {
+  if (machine.busy) return true
+  if (!Array.isArray(activeJobs)) return false
+  for (const active of activeJobs) {
+    if (!isActiveJob(active, now)) continue
+    if (job.id && active.id === job.id) continue
+    if (active.device === machine.device) return true
+    if (job.kind === 'develop' && active.kind === 'develop'
+        && (!job.project || !active.project || active.project === job.project)
+        && (active.scope === 'all' || job.scope === 'all' || job.scope === active.scope)) {
+      return true
+    }
+  }
+  return false
+}
+
+export function explainPlacement(job, machines, now, activeJobs = []) {
+  const target = typeof job?.target === 'string' ? job.target : ''
+  const mode = target ? 'pinned' : 'auto'
+  const status = job?.status
+
+  if (status === 'done' || status === 'failed') return {mode, reason: 'finished', candidate: ''}
+  if (status === 'reconcile') return {mode, reason: 'reconcile', candidate: ''}
+  if (status === 'running') {
+    const expired = Number.isFinite(now) && Number.isFinite(job.lease_until) && job.lease_until <= now
+    return {mode, reason: expired ? 'reconcile' : 'running', candidate: ''}
+  }
+  if (status === 'leased') {
+    if (!Number.isFinite(now) || !Number.isFinite(job.lease_until)) {
+      return {mode, reason: 'unknown', candidate: ''}
+    }
+    if (job.lease_until > now) return {mode, reason: 'reserved', candidate: ''}
+  } else if (status !== 'queued') {
+    return {mode, reason: 'unknown', candidate: ''}
+  }
+
+  const find = slot => Array.isArray(machines)
+    ? machines.find(item => item && typeof item === 'object' && item.device === slot) ?? null : null
+
+  if (mode === 'pinned') {
+    const machine = devices.includes(target) ? find(target) : null
+    const ready = machine && deviceStatus(machine, now) === 'online'
+      && deviceMatches(machine, job) && !hasConflict(machine, job, activeJobs, now)
+    return {mode, reason: 'pinned', candidate: ready ? target : ''}
+  }
+
+  const primary = find('pro')
+  const primaryState = deviceStatus(primary, now)
+  if (primaryState === 'unknown') return {mode, reason: 'primary_unknown', candidate: ''}
+  if (primaryState === 'online') {
+    if (!deviceMatches(primary, job)) return {mode, reason: 'primary_mismatch', candidate: ''}
+    if (hasConflict(primary, job, activeJobs, now)) return {mode, reason: 'primary_busy', candidate: ''}
+    return {mode, reason: 'primary_ready', candidate: 'pro'}
+  }
+
+  const standby = find('air')
+  if (deviceStatus(standby, now) !== 'online') return {mode, reason: 'standby_offline', candidate: ''}
+  if (!deviceMatches(standby, job)) return {mode, reason: 'standby_mismatch', candidate: ''}
+  if (hasConflict(standby, job, activeJobs, now)) return {mode, reason: 'standby_busy', candidate: ''}
+  return {mode, reason: 'standby_ready', candidate: 'air'}
 }
