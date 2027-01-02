@@ -125,8 +125,14 @@ async function overview(db, env) {
       SELECT j.*, COUNT(r.call_id) AS calls, MAX(r.recorded) AS last_recorded,
         SUM(CASE WHEN r.total < 0 THEN 1 ELSE 0 END) AS unknown,
         SUM(CASE WHEN r.total >= 0 THEN r.total ELSE 0 END) AS knownTokens,
+        SUM(CASE WHEN r.input_tokens >= 0 THEN r.input_tokens END) AS input,
+        SUM(CASE WHEN r.output_tokens >= 0 THEN r.output_tokens END) AS output,
         SUM(CASE WHEN r.cache_read >= 0 THEN r.cache_read END) AS cacheRead,
-        SUM(CASE WHEN r.cache_write >= 0 THEN r.cache_write END) AS cacheWrite
+        SUM(CASE WHEN r.cache_write >= 0 THEN r.cache_write END) AS cacheWrite,
+        COUNT(CASE WHEN r.input_tokens < 0 THEN r.call_id END) AS inputUnknown,
+        COUNT(CASE WHEN r.output_tokens < 0 THEN r.call_id END) AS outputUnknown,
+        COUNT(CASE WHEN r.cache_read < 0 THEN r.call_id END) AS cacheReadUnknown,
+        COUNT(CASE WHEN r.cache_write < 0 THEN r.call_id END) AS cacheWriteUnknown
       FROM recent j LEFT JOIN fleet_receipts r ON r.job_id = j.id
       GROUP BY j.id ORDER BY j.created DESC, j.id`).bind(project)
   ])
@@ -134,10 +140,16 @@ async function overview(db, env) {
   const devices = machines.results.map(d => ({...d, capabilities: JSON.parse(d.capabilities),
     busy: !!d.busy, online: d.seen > 0 && now - d.seen <= 60}))
   const jobs = tasks.results.map(row => {
-    const {calls, last_recorded, knownTokens, unknown, cacheRead, cacheWrite, result, ...job} = row
+    const {calls, last_recorded, knownTokens, unknown, input, output, cacheRead, cacheWrite,
+      inputUnknown, outputUnknown, cacheReadUnknown, cacheWriteUnknown, result, ...job} = row
     if (job.status === 'running' && job.lease_until <= now) job.status = 'reconcile'
     job.progress = {calls, last_recorded, lease_active: job.lease_until > now && ['leased', 'running'].includes(job.status)}
-    job.usage = {calls, knownTokens, unknown, cacheRead: cacheRead ?? -1, cacheWrite: cacheWrite ?? -1}
+    job.usage = {
+      calls, knownTokens, unknown,
+      input: input ?? -1, output: output ?? -1,
+      cacheRead: cacheRead ?? -1, cacheWrite: cacheWrite ?? -1,
+      inputUnknown, outputUnknown, cacheReadUnknown, cacheWriteUnknown
+    }
     job.awaitingUser = result === 'awaiting_user'
     job.notStarted = result === 'not_started'
     return job

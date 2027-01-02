@@ -101,16 +101,17 @@ function taskRow(job, now) {
   const u = job.usage ?? job
   const meter = element('div', '', 'sh-meter')
   let tally = '用量未报告'
-  if (notStarted && !u.calls) tally = '未调用模型'
+  if (notStarted && u.calls === 0) tally = '未调用模型'
   else if (u.calls === 0 && !['done', 'failed'].includes(job.status)) tally = '等待回执'
-  else if (known(u.knownTokens) && u.calls > 0 && u.unknown !== u.calls) tally = count(u.knownTokens) + ' Token'
+  else if (known(u.knownTokens) && known(u.calls) && known(u.unknown) && u.unknown < u.calls) {
+    tally = count(u.knownTokens) + ' Token'
+  }
   meter.append(element('strong', tally))
   if (known(u.calls) && u.calls > 0) {
     const details = [count(u.calls) + ' 笔回执']
-    if (known(u.unknown) && u.unknown > 0) details.push(count(u.unknown) + ' 笔未知')
-    if (known(u.cacheRead)) details.push('缓存读 ' + count(u.cacheRead))
-    if (known(u.cacheWrite)) details.push('写 ' + count(u.cacheWrite))
+    if (known(u.unknown) && u.unknown > 0) details.push('总量缺报 ' + count(u.unknown) + ' 笔')
     meter.append(element('small', details.join(' · ')))
+    text.append(usageDetails(u))
   }
   row.append(badge, text, meter)
   return row
@@ -129,4 +130,26 @@ export function renderFleet(root, data) {
   if (!data.jobs.length) list.append(element('li', '暂无云端派单。既有本机工单和审批仍在下方工单记录。'))
   const tip = element('p', '相同调用回执只计一次，缓存已单列。执行完成仍需在原工单确认代码变更。', 'sh-tip')
   root.replaceChildren(machines, header, list, tip)
+}
+
+function usageDetails(usage) {
+  const details = element('details', '', 'sh-usage-details')
+  details.style.whiteSpace = 'normal'
+  details.style.overflowWrap = 'anywhere'
+  details.append(element('summary', '用量详情'))
+  const fields = [
+    ['非缓存输入', 'input'], ['输出', 'output'],
+    ['缓存读', 'cacheRead'], ['缓存写', 'cacheWrite']
+  ]
+  for (const [label, key] of fields) {
+    const value = usage[key]
+    const missing = usage[key + 'Unknown']
+    const amount = known(value) ? count(value) + ' Token' : '未报告'
+    const missingText = known(missing) ? '缺报 ' + count(missing) + ' 笔' : '缺报笔数未报告'
+    const line = element('div')
+    line.append(element('small', label + '　' + amount + ' · ' + missingText))
+    details.append(line)
+  }
+  details.append(element('small', '相同调用只计一次。各项仅累加已报告值，0 有效。总量按回执总计汇总，不重复加缓存。'))
+  return details
 }
