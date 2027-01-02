@@ -55,3 +55,171 @@ export function findDispatch(jobs, id) {
   const matches = jobs.filter(job => job?.id === id)
   return matches.length === 1 ? matches[0] : null
 }
+
+// SH-42. 只识别标题开头独立的 SH 数字编号，忽略数字前导零。
+function ticketNumber(title) {
+  if (typeof title !== 'string') return null
+  const text = title.trimStart()
+  if (!text.startsWith('SH-')) return null
+  let end = 3
+  while (end < text.length && text[end] >= '0' && text[end] <= '9') end++
+  if (end === 3) return null
+  const next = text[end]
+  if (next && ((next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') || next === '_')) return null
+  let start = 3
+  while (start < end - 1 && text[start] === '0') start++
+  return text.slice(start, end)
+}
+
+function copyBatchJob(job) {
+  if (!job || typeof job !== 'object' || Array.isArray(job)) return null
+  const keys = Reflect.ownKeys(job)
+  if (keys.length !== fields.length || !fields.every(k => Object.hasOwn(job, k))) {
+    // 字段结构错误时仅保留原编号，供逐单核对，仍由 requestBody 判定为无效请求。
+    return Object.hasOwn(job, 'id') ? Object.freeze({id: job.id}) : null
+  }
+  const copy = Object.fromEntries(fields.map(k => [k, job[k]]))
+  return Object.freeze(copy)
+}
+
+function checkBatchDevice(devices, target, base, item) {
+  const matches = devices.filter(row => row?.device === target)
+  if (matches.length !== 1) {
+    item.reasons.push(matches.length ? 'duplicate_device' : 'device_missing')
+    return
+  }
+  const device = matches[0]
+  if (device.online !== true && device.online !== 1) item.reasons.push('device_offline')
+  let capabilities = device.capabilities
+  if (typeof capabilities === 'string') {
+    try {
+      capabilities = JSON.parse(capabilities)
+    } catch {
+      capabilities = null
+    }
+  }
+  if (!Array.isArray(capabilities) || !capabilities.includes('develop')) item.reasons.push('develop_unavailable')
+  if (device.base !== base) item.reasons.push('base_mismatch')
+  if (device.busy === true || device.busy === 1) item.warnings.push('device_busy')
+  else if (device.busy !== false && device.busy !== 0) item.reasons.push('invalid_device_state')
+}
+
+function markDuplicate(seen, key, item, reason) {
+  if (key === null) return
+  const first = seen.get(key)
+  if (!first) {
+    seen.set(key, item)
+    return
+  }
+  if (!first.reasons.includes(reason)) first.reasons.push(reason)
+  item.reasons.push(reason)
+}
+
+function prepareBatch(jobs, snapshot) {
+  const requests = []
+  const report = {ok: false, reasons: [], items: []}
+  if (!Array.isArray(jobs) || jobs.length < 1 || jobs.length > 20) {
+    report.reasons.push('invalid_batch_size')
+    return {requests, report}
+  }
+
+  const queuedIds = new Set()
+  const queuedNumbers = new Set()
+  let devices = null
+  try {
+    if (snapshot?.ok !== true || !Array.isArray(snapshot.devices) || !Array.isArray(snapshot.jobs)) {
+      throw Error('invalid_snapshot')
+    }
+    for (const row of snapshot.jobs) {
+      if (!row || typeof row.id !== 'string' || !row.id || typeof row.title !== 'string') {
+        throw Error('invalid_snapshot')
+      }
+      queuedIds.add(row.id)
+      const number = ticketNumber(row.title)
+      if (number !== null) queuedNumbers.add(number)
+    }
+    devices = snapshot.devices
+  } catch {
+    report.reasons.push('invalid_snapshot')
+  }
+
+  const ids = new Map()
+  const numbers = new Map()
+  const targets = new Set()
+  const bases = new Set()
+  const count = jobs.length
+  for (let index = 0; index < count; index++) {
+    const item = {id: null, reasons: [], warnings: []}
+    report.items.push(item)
+    let job = null
+    try {
+      job = copyBatchJob(jobs[index])
+    } catch {
+      // 无法读取的请求也必须阻止整批发送。
+    }
+    requests.push(job)
+    if (devices === null) item.reasons.push('invalid_snapshot')
+    if (typeof job?.id === 'string' && uuid.test(job.id)) item.id = job.id
+    if (!requestBody(job)) {
+      item.reasons.push('invalid_job')
+      continue
+    }
+    const number = ticketNumber(job.title)
+    markDuplicate(ids, job.id, item, 'duplicate_id')
+    markDuplicate(numbers, number, item, 'duplicate_number')
+    if (devices !== null) {
+      if (queuedIds.has(job.id)) item.reasons.push('queued_id')
+      if (number !== null && queuedNumbers.has(number)) item.reasons.push('queued_number')
+    }
+    bases.add(job.base)
+    if (!job.target) {
+      item.reasons.push('target_required')
+      continue
+    }
+    targets.add(job.target)
+    if (devices !== null) {
+      try {
+        checkBatchDevice(devices, job.target, job.base, item)
+      } catch {
+        item.reasons.push('invalid_snapshot')
+      }
+    }
+  }
+
+  for (const item of report.items) {
+    if (targets.size > 1) item.reasons.push('mixed_targets')
+    if (bases.size > 1) item.reasons.push('mixed_bases')
+  }
+  report.ok = report.reasons.length === 0 && report.items.every(item => item.reasons.length === 0)
+  return {requests, report}
+}
+
+export function preflightBatch(jobs, snapshot) {
+  return prepareBatch(jobs, snapshot).report
+}
+
+export async function dispatchBatch(jobs, snapshot, send) {
+  const {requests, report} = prepareBatch(jobs, snapshot)
+  for (const item of report.items) item.result = 'not_sent'
+  if (typeof send !== 'function') {
+    report.ok = false
+    report.reasons.push('invalid_send')
+  }
+  if (!report.ok) return report
+
+  for (let index = 0; index < requests.length; index++) {
+    const item = report.items[index]
+    try {
+      const reply = await dispatchDevelopment(requests[index], send)
+      item.result = reply.deduplicated ? 'deduplicated' : 'accepted'
+      item.status = reply.status
+    } catch (error) {
+      const rejected = error.message === 'enqueue_rejected'
+      item.result = rejected ? 'rejected' : 'uncertain'
+      item.reasons.push(rejected ? 'enqueue_rejected' : 'dispatch_uncertain')
+      report.ok = false
+      break
+    }
+  }
+  return report
+}
