@@ -131,6 +131,10 @@ public class ExternalAutonomyService {
   private String revisionRouteSource = ExternalAutonomyReadinessModels.SOURCE_DEVELOP;
   private final Map<String, Context> contexts = new HashMap<>();
   private final Set<String> evaluatedHistoricalRechecks = new HashSet<>();
+  @Value("${sayhi.hub.autonomy.prepare-permission:allow}")
+  private String preparePermission = "allow";
+  @Value("${sayhi.hub.autonomy.collect-permission:allow}")
+  private String collectPermission = "allow";
   @Value("${sayhi.hub.autonomy.recheck-design-run-id:}")
   private String recheckDesignRunId = "";
   @Value("${sayhi.hub.autonomy.max-auto-revisions:2}")
@@ -1080,6 +1084,28 @@ public class ExternalAutonomyService {
       }
     } else if ("paused".equals(status)) {
       ensurePauseMetadata(context);
+      // 未决时不能用阶段重试代替工具决定。失效后保留历史，让新确认能重新规划。
+      if (state.has("pendingTool")) {
+        ObjectNode call = ExternalToolApprovals.pending(state);
+        boolean active = call != null && "requires_action".equals(ExternalToolApprovals.status(call))
+            && "ask".equals(toolPermission(call.path("tool").asText(""))) && !mixedRouteChanged(state);
+        if (active) {
+          if (freshRequest) {
+            state.put("lastRequestCreatedAt", requestCreatedAt);
+            saveState(context);
+          }
+          release(key, context);
+          return;
+        }
+        if (toolRunArchived(projectId, runId)) {
+          release(key, context);
+          return;
+        }
+        ExternalToolApprovals.retire(state);
+        state.put("reasonCode", "TOOL_EXPIRED").put("pauseReason", "工具申请过期或策略已变化，须在本机重新确认恢复");
+        saveState(context);
+        event(projectId, runId, "develop", "meta", "原工具授权失效", "旧申请已关闭，未执行工具。", "TOOL_EXPIRED");
+      }
       if (!freshRequest) {
         if (tryHandlePausedDesignRecheck(context, file, request)) {
           return;
@@ -3431,6 +3457,186 @@ public class ExternalAutonomyService {
     pause(context, stageName, pauseMessage, pauseCode);
   }
 
+  // 工作台的决定只解锁一个已登记的工具调用。执行仍由下一次调度按原门禁完成。
+  synchronized List<ExternalToolApprovals.View> decideTool(
+      String pid, String rid, ExternalToolApprovals.Decision body) throws IOException {
+    if (!enabled || !ID.matcher(pid).matches() || !UUID_RE.matcher(rid).matches()
+        || !allowedProject.equals(pid) || !hubService.isAllowedProject(pid) || isReadOnlyProject(pid)) {
+      throw new ResponseStatusException(HttpStatus.FORBIDDEN, "当前项目不能决定工具调用");
+    }
+    String key = pid + "/" + rid;
+    Context current = contexts.get(key);
+    Context context = current != null ? current : lockContext(pid, rid);
+    if (context == null) throw ExternalToolApprovals.conflict();
+    try {
+      ObjectNode state = context.state;
+      if (state == null || toolRunArchived(pid, rid)) throw ExternalToolApprovals.conflict();
+      ObjectNode call = ExternalToolApprovals.match(state, body);
+      boolean reapply = "reapply".equals(body.decision());
+      if (reapply && call.has("replacedBy")) return ExternalToolApprovals.history(state);
+      if (!reapply && call.has("decision")) {
+        if (!body.decision().equals(call.path("decision").asText())) throw ExternalToolApprovals.conflict();
+        return ExternalToolApprovals.history(state);
+      }
+      if (!reapply && (!"paused".equals(state.path("status").asText())
+          || !ExternalToolApprovals.PENDING.equals(state.path("reasonCode").asText())
+          || !body.callId().equals(state.path("pendingTool").asText("")))) throw ExternalToolApprovals.conflict();
+      JsonNode manifest = hubService.readManifestReadOnly(pid, rid);
+      String tool = call.path("tool").asText();
+      if (manifest == null || !pid.equals(manifest.path("projectId").asText(""))
+          || !rid.equals(manifest.path("runId").asText(""))
+          || !manifest.path("activeAttemptId").asText("").isBlank()
+          || Set.of("approved", "rejected").contains(manifest.path("state").asText(""))) {
+        throw ExternalToolApprovals.conflict();
+      }
+      boolean valid = "ask".equals(toolPermission(tool)) && !mixedRouteChanged(state);
+      if (reapply) {
+        if (!valid || !ExternalToolApprovals.canReapply(state, call)
+            || !state.path("launch").path("action").asText("").isEmpty()) throw ExternalToolApprovals.conflict();
+        ExternalToolApprovals.Target target;
+        try {
+          target = toolTarget(context, tool, manifest);
+        } catch (IOException | java.nio.file.InvalidPathException error) {
+          throw ExternalToolApprovals.conflict();
+        }
+        // 仅能对同一前置尝试重新申请。仍暂停，绝不在 HTTP 请求中直接执行。
+        if (!target.batchId().equals(body.batchId())) throw ExternalToolApprovals.conflict();
+        ObjectNode next = ExternalToolApprovals.request(state, target);
+        String nextId = next.path("callId").asText();
+        call.put("replacedBy", nextId);
+        state.put("pendingTool", nextId);
+        pause(context, "develop", "已重新申请，请重新核对目标并单独决定", ExternalToolApprovals.PENDING);
+        return ExternalToolApprovals.history(state);
+      }
+      boolean allow = "allow".equals(body.decision());
+      if (valid && allow) {
+        try {
+          ExternalToolApprovals.Target target = toolTarget(context, tool, manifest);
+          valid = target.batchId().equals(body.batchId()) && target.parameterHash().equals(body.parameterHash());
+        } catch (IOException | java.nio.file.InvalidPathException error) {
+          valid = false;
+        }
+      }
+      if (!valid || !"requires_action".equals(ExternalToolApprovals.status(call))) {
+        pause(context, "develop", "工具申请已逾期或目标、策略无法核实，原授权已关闭", "TOOL_TARGET_CHANGED");
+        throw ExternalToolApprovals.conflict();
+      }
+      call.put("decision", body.decision()).put("decidedAt", Instant.now().toString())
+          .put("status", allow ? "approved" : "denied");
+      if (allow) {
+        state.put("status", "queued").put("waitingOn", "hub").put("reasonCode", "");
+        state.remove("pauseReason");
+      } else {
+        ExternalToolApprovals.retire(state);
+        state.put("reasonCode", ExternalToolApprovals.DENIED).put("pauseReason", "本人已拒绝本次工具调用，显式恢复须重新规划");
+      }
+      saveState(context);
+      event(pid, rid, "develop", "meta", allow ? "本人允许一次工具调用" : "本人拒绝本次工具调用",
+          "工具 " + tool + " · 参数摘要 " + shortSha(body.parameterHash()) + "。不含代码或发布授权。", "");
+      return ExternalToolApprovals.history(state);
+    } catch (IOException failure) {
+      // 丢弃尚未落盘的决定，下一轮按持久状态核查。
+      if (current != null) release(key, context);
+      throw failure;
+    } finally {
+      if (current == null) release(key, context);
+    }
+  }
+
+  private boolean toolRunArchived(String pid, String rid) {
+    var ledger = hubService.detail(pid, rid, "").usage().ledger();
+    return ledger != null && ledger.entries().stream().anyMatch(ExternalHubModels.UsageTraceEntry::archived);
+  }
+
+  private String toolPermission(String tool) {
+    return switch (tool) {
+      case "prepare" -> preparePermission;
+      case "collect" -> collectPermission;
+      default -> "deny";
+    };
+  }
+
+  private ExternalToolApprovals.Target toolTarget(Context context, String tool, JsonNode manifest)
+      throws IOException {
+    JsonNode project = hubService.readProjectRecord(context.projectId).orElseThrow(IOException::new);
+    String directory = project.path("root").asText("");
+    if (directory.isBlank() || !Path.of(directory).isAbsolute()) throw new IOException("项目目录不可用");
+    String commit;
+    String workspace = "";
+    if ("prepare".equals(tool)) {
+      // 只读解析可信项目的 HEAD；实际创建副本前 CLI 会重新核对目标摘要。
+      Process git = new ProcessBuilder(gitBin, "-C", directory, "rev-parse", "--verify", "HEAD")
+          .redirectError(ProcessBuilder.Redirect.DISCARD).start();
+      try {
+        if (!git.waitFor(5, TimeUnit.SECONDS) || git.exitValue() != 0) throw new IOException("基线不可读");
+        commit = new String(git.getInputStream().readNBytes(80), StandardCharsets.UTF_8).trim();
+      } catch (InterruptedException error) {
+        Thread.currentThread().interrupt();
+        throw new IOException(error);
+      } finally {
+        if (git.isAlive()) git.destroyForcibly();
+      }
+    } else {
+      JsonNode wt = readJson(worktreeFile(context), 262144);
+      if (!context.projectId.equals(wt.path("projectId").asText()) || !context.runId.equals(wt.path("runId").asText())) {
+        throw new IOException("隔离目标不匹配");
+      }
+      commit = wt.path("baseRevision").asText("");
+      workspace = wt.path("cwd").asText("");
+    }
+    if (!commit.matches("[0-9a-f]{40}|[0-9a-f]{64}")) throw new IOException("基线不可用");
+    return ExternalToolApprovals.target(context.projectId, context.runId, manifest, tool, directory, commit, workspace);
+  }
+
+  private boolean authorizeTool(Context context, Action action, JsonNode manifest) throws IOException {
+    ObjectNode state = context.state;
+    String tool = action.action;
+    String policy = toolPermission(tool);
+    if (!"develop".equals(action.stage) || !"hub".equals(action.client) || isReadOnlyProject(context.projectId)
+        || !Set.of("allow", "ask").contains(policy)) {
+      pause(context, action.stage, "策略不允许该工具操作", ExternalToolApprovals.DENIED);
+      return false;
+    }
+    if (toolRunArchived(context.projectId, context.runId)) return false;
+    if ("allow".equals(policy) && !state.has("pendingTool")) return true;
+    ExternalToolApprovals.Target target;
+    try {
+      target = toolTarget(context, tool, manifest);
+    } catch (IOException | java.nio.file.InvalidPathException error) {
+      pause(context, action.stage, "无法确认工具目标，未执行", "TOOL_TARGET_UNKNOWN");
+      return false;
+    }
+    ObjectNode call;
+    try {
+      call = ExternalToolApprovals.request(state, target);
+    } catch (ResponseStatusException changed) {
+      pause(context, action.stage, "批次或工具已变化，不复用旧申请", "TOOL_TARGET_CHANGED");
+      return false;
+    }
+    String id = call.path("callId").asText();
+    if (!"ask".equals(policy) || !id.equals(state.path("pendingTool").asText(id))
+        || !target.parameterHash().equals(call.path("parameterHash").asText())) {
+      pause(context, action.stage, "工具参数或策略已变化，原授权无效", "TOOL_TARGET_CHANGED");
+      return false;
+    }
+    String status = ExternalToolApprovals.status(call);
+    if ("requires_action".equals(status)) {
+      state.put("pendingTool", id);
+      pause(context, action.stage, "请核对本单隔离工作区工具申请，仅授权这一次调用", ExternalToolApprovals.PENDING);
+      return false;
+    }
+    if (!"approved".equals(status) || !id.equals(state.path("pendingTool").asText())
+        || toolRunArchived(context.projectId, context.runId)) {
+      pause(context, action.stage, "工具申请已失效、已拒绝或已消费，禁止重放", ExternalToolApprovals.DENIED);
+      return false;
+    }
+    // 与 launch 标记同一次原子落盘，先消费后启动；崩溃不自动补发。
+    call.put("status", "consumed").put("consumedAt", Instant.now().toString());
+    state.remove("pendingTool");
+    state.put("toolTargetHash", target.parameterHash());
+    return true;
+  }
+
   private void start(Context context, Action action, JsonNode manifest) throws IOException {
     start(context, action, manifest, false);
   }
@@ -3460,6 +3666,11 @@ public class ExternalAutonomyService {
       return;
     }
     ObjectNode state = context.state;
+    if (hubAction && !authorizeTool(context, action, manifest)) return;
+    if (!hubAction && state.has("pendingTool")) {
+      pause(context, action.stage, "工具申请与当前步骤不符，未执行", "TOOL_TARGET_CHANGED");
+      return;
+    }
     state.remove("budgetPause");
     boolean passConfirmRetry = !hubAction
         && (forceConfirmRetry
@@ -3480,6 +3691,7 @@ public class ExternalAutonomyService {
       state.put("reasonCode", reason);
     }
     ObjectNode launch = state.putObject("launch");
+    if (hubAction && state.has("toolTargetHash")) launch.set("toolTargetHash", state.remove("toolTargetHash"));
     launch.put("action", action.action);
     launch.put("stage", action.stage);
     launch.put("client", action.client);
@@ -3586,6 +3798,10 @@ public class ExternalAutonomyService {
     try {
       ProcessBuilder builder = new ProcessBuilder(command);
       builder.environment().put("SAYHI_EXTERNAL_DIR", root.toString());
+      builder.environment().remove("SAYHI_APPROVED_TOOL_TARGET");
+      if (hubAction && launch.has("toolTargetHash")) {
+        builder.environment().put("SAYHI_APPROVED_TOOL_TARGET", launch.path("toolTargetHash").asText());
+      }
       builder.environment().put("SAYHI_HUB_QUOTA_FAILOVER", routeMatrix.quotaFailover() ? "1" : "0");
       builder.redirectOutput(ProcessBuilder.Redirect.DISCARD);
       builder.redirectError(ProcessBuilder.Redirect.DISCARD);
@@ -3674,6 +3890,7 @@ public class ExternalAutonomyService {
         ExternalBudgetEvaluator.buildPauseInfoForBlockedDispatch(
             snap, stage, actionName, pendingSteps, pauseId, pausedAt);
 
+    ExternalToolApprovals.retire(state);
     state.put("status", "paused");
     state.put("waitingOn", "human-check");
     state.put("currentStage", stage);
@@ -3715,6 +3932,7 @@ public class ExternalAutonomyService {
   }
 
   private void pause(Context context, String stage, String reason, String code) throws IOException {
+    if (!ExternalToolApprovals.PENDING.equals(code)) ExternalToolApprovals.retire(context.state);
     Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
     Instant prevPaused = parseInstant(context.state.path("pausedAt").asText(""));
     if (prevPaused != null && !now.isAfter(prevPaused)) now = prevPaused.plusMillis(1);
@@ -3733,10 +3951,12 @@ public class ExternalAutonomyService {
     }
     saveState(context);
     event(context.projectId, context.runId, stage, "meta", "自主调度暂停：" + code,
-        reason + "。请在原工单核查；显式恢复只使用本机 CLI。", code);
+        reason + (ExternalToolApprovals.PENDING.equals(code)
+            ? "。请在原工单「工具授权」中决定。" : "。请在原工单核查；显式恢复只使用本机 CLI。"), code);
   }
 
   private void awaitUser(Context context, String stage, String reason) throws IOException {
+    ExternalToolApprovals.retire(context.state);
     context.state.putObject("launch");
     context.state.put("status", "awaiting_user");
     context.state.put("waitingOn", "user");

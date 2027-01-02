@@ -2679,6 +2679,9 @@
     qs('aggregate').hidden = true;
     qs('aggregateJump').hidden = true;
     qs('approval').classList.remove('needs-attention');
+    if (qs('toolAccess')) qs('toolAccess').hidden = true;
+    clearTimeout(toolExpiryTimer);
+    toolAccessVersion = '';
     if (window.SayHiExternalAtlas) {
       if (key) window.SayHiExternalAtlas.resetScope('detail:' + key);
       else window.SayHiExternalAtlas.destroy();
@@ -3377,6 +3380,7 @@
     renderFlow(d, aggregate, evList);
     renderAggregate(aggregate);
     renderStages(d);
+    renderToolAccess(d);
     renderApproval(d);
     renderPreflight(d);
     renderRelease(d);
@@ -8561,6 +8565,111 @@
       if (r.body) tech.appendChild(el('pre', 'text', sanitizePublicText(r.body)));
       node.appendChild(tech);
     });
+  }
+
+  var toolAccessVersion = '';
+  var toolExpiryTimer;
+  var toolNotice = null;
+  async function renderToolAccess(d) {
+    var panel = qs('toolAccess');
+    if (!panel) return;
+    var run = d.run;
+    var auto = d.autonomy || {};
+    var key = run.projectId + '/' + run.runId;
+    var archived = isDetailArchived(d);
+    var version = JSON.stringify([key, state.gen, auto.status, auto.reasonCode, auto.updatedAt, d.readOnlyProject, archived]);
+    if (version === toolAccessVersion) return;
+    toolAccessVersion = version;
+    clearTimeout(toolExpiryTimer);
+    panel.hidden = true;
+    var body = panel.querySelector('.body');
+    body.textContent = '';
+    if (!auto.present) return;
+    var url = '/api/external/projects/' + encodeURIComponent(run.projectId) +
+      '/runs/' + encodeURIComponent(run.runId) + '/tool-calls';
+    var labels = { requires_action: '等你决定', approved: '已允许，等待执行', denied: '已拒绝',
+      expired: '已过期', invalidated: '已失效', consumed: '已消费' };
+    function current() {
+      return toolAccessVersion === version && state.runKey === key && state.viewMode === 'detail';
+    }
+    function actions(call, name) {
+      var row = el('div', 'actions');
+      var choices = call.canReapply ? ['reapply'] : ['allow', 'deny'];
+      choices.forEach(function (decision) {
+        var label = { allow: '允许这一次', deny: '拒绝这一次', reapply: '重新申请' }[decision];
+        var btn = el('button', decision === 'deny' ? 'btn-danger-solid' : 'btn-primary', label);
+        btn.type = 'button';
+        btn.addEventListener('click', async function () {
+          if (!current()) return;
+          if (!window.confirm(run.title + '\n' + label + ' · ' + name + '\n' + call.target +
+              '\n参数摘要 ' + short(call.parameterHash) +
+              (call.canReapply ? '\n仅重新核对目标并生成新申请，需另行允许。' :
+                '\n允许后 Hub 将继续原任务，不代表同意补丁或发布。'))) return;
+          if (!current()) return;
+          row.querySelectorAll('button').forEach(function (b) { b.disabled = true; });
+          try {
+            await api(url + '/decision', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ batchId: call.batchId, callId: call.callId,
+                parameterHash: call.parameterHash, decision: decision }) });
+            if (current()) {
+              toolNotice = null;
+              row.textContent = '已记录，正在核对进度';
+            }
+          } catch (error) {
+            if (!current()) return;
+            toolNotice = { key: key, id: call.callId, text: error.status === 409
+              ? '操作未生效。请核对最新申请、项目策略、基线及有效期，再决定是否重新申请。'
+              : '暂时无法确认本次操作。请先核对最新记录，不会自动重发。' };
+            row.textContent = toolNotice.text;
+          }
+          if (current()) {
+            toolAccessVersion = '';
+            loadDetail(false);
+          }
+        });
+        row.appendChild(btn);
+      });
+      return row;
+    }
+    try {
+      var calls = await api(url, { cache: 'no-store' });
+      if (!current() || !calls.length) return;
+      panel.hidden = false;
+      calls.slice().reverse().forEach(function (call) {
+        var name = (call.tool === 'prepare' ? '创建隔离工作区' : '采集本次差异') +
+          (call.action === 'write' ? '（写入）' : '（只读源码）');
+        if (toolNotice && toolNotice.key === key && toolNotice.id === call.callId) {
+          var notice = el('p', 'warn', toolNotice.text);
+          notice.setAttribute('role', 'alert');
+          body.appendChild(notice);
+        }
+        body.appendChild(el('h3', null, (labels[call.status] || '待核对') + ' · ' + name));
+        body.appendChild(el('p', null, [call.actor, call.stage === 'develop' ? '开发阶段' : call.stage,
+          call.target, call.reason].join(' · ')));
+        body.appendChild(el('p', 'muted', '批次 ' + short(call.batchId) + ' · 调用 ' + short(call.callId) +
+          ' · 参数 ' + short(call.parameterHash) + ' · 到期 ' + timeOf(call.expiresAt)));
+        if (d.readOnlyProject || archived) return;
+        if (call.canReapply) {
+          body.appendChild(actions(call, name));
+        } else if (call.status === 'requires_action' && auto.reasonCode === 'TOOL_REQUIRES_ACTION') {
+          var buttons = actions(call, name);
+          body.appendChild(buttons);
+          toolExpiryTimer = setTimeout(function () {
+            if (!current()) return;
+            buttons.textContent = '本次授权已到期，请刷新核对';
+            toolAccessVersion = '';
+          }, Math.max(0, Date.parse(call.expiresAt) - Date.now()));
+        }
+      });
+      body.appendChild(el('p', 'muted', '只覆盖 Hub 可拦截的工具。客户端内部操作继续使用原沙箱限制，无法在这里逐次批准。'));
+    } catch (_) {
+      if (!current()) return;
+      toolAccessVersion = '';
+      if (auto.reasonCode === 'TOOL_REQUIRES_ACTION') {
+        panel.hidden = false;
+        body.textContent = toolNotice && toolNotice.key === key ? toolNotice.text : '工具申请暂时不可读，等待刷新';
+      }
+    }
   }
 
   function renderApproval(d) {

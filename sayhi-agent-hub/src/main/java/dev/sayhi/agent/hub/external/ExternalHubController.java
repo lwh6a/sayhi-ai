@@ -366,6 +366,28 @@ public class ExternalHubController {
     return service.archiveInboxItem(projectId, runId, body);
   }
 
+  @GetMapping("/api/external/projects/{projectId}/runs/{runId}/tool-calls")
+  public List<ExternalToolApprovals.View> toolCalls(
+      HttpServletRequest request, @PathVariable String projectId, @PathVariable String runId) {
+    guard(request);
+    service.requireQueueProjectAccess(projectId);
+    if (service.readManifestReadOnly(projectId, runId) == null) {
+      throw new ResponseStatusException(HttpStatus.NOT_FOUND, "工单不可读");
+    }
+    return ExternalToolApprovals.history(service.readRawAutonomyState(projectId, runId));
+  }
+
+  @PostMapping("/api/external/projects/{projectId}/runs/{runId}/tool-calls/decision")
+  public List<ExternalToolApprovals.View> decideTool(
+      HttpServletRequest request, @PathVariable String projectId, @PathVariable String runId,
+      @RequestBody ExternalToolApprovals.Decision body) throws java.io.IOException {
+    guardDecision(request);
+    rejectOverrideQueryParams(request);
+    if (autonomyService == null) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "自主调度不可用");
+    service.requireQueueProjectAccess(projectId);
+    return autonomyService.decideTool(projectId, runId, body);
+  }
+
   /** 单张已归档工单恢复：复用同源与 JSON 防护，仅移除归档标记，不重试不调度。 */
   @PostMapping("/api/external/projects/{projectId}/runs/{runId}/unarchive")
   public ExternalHubModels.InboxItem unarchive(

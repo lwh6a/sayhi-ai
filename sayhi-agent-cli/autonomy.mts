@@ -1156,6 +1156,18 @@ async function verifyWorktree(record: WorktreeRecord, project: ProjectRecord, gi
   if (head !== record.baseRevision) throw new Error('隔离副本已有提交或基线变化，暂停待查');
 }
 
+// 授权只对派发时的项目、阶段、工作区与基线有效，禁止在 Hub 核对后换目标。
+function checkToolTarget(tool: 'prepare' | 'collect', project: ProjectRecord, manifest: Manifest,
+  base: string, worktree = ''): void {
+  const expected = proc.env.SAYHI_APPROVED_TOOL_TARGET;
+  if (expected === undefined) return;
+  const source = tool === 'prepare' ? 'design' : 'develop';
+  const fields = [project.projectId, manifest.runId, 'develop', tool,
+    manifest.stages[source]?.attemptId ?? '', project.root, base, worktree];
+  const digest = crypto.createHash('sha256').update(fields.join('\0')).digest('hex');
+  if (digest !== expected) throw new Error('隔离工具目标发生变化，未使用原授权');
+}
+
 export async function prepareWorktree(
   project: ProjectRecord,
   manifest: Manifest,
@@ -1172,6 +1184,7 @@ export async function prepareWorktree(
   if (top !== root) throw new Error('登记项目根必须恰好是 Git 仓库根');
   const baseRevision = (await gitRepo(gitBin, root, ['rev-parse', 'HEAD'])).stdout.trim();
   if (!/^[a-f0-9]{40,64}$/.test(baseRevision)) throw new Error('无法确认仓库基线');
+  checkToolTarget('prepare', project, manifest, baseRevision);
   const existing = loadWorktree(project.projectId, manifest.runId);
   if (existing) {
     if (existing.baseRevision !== baseRevision && manifest.stages.develop?.status !== 'done') {
@@ -1300,6 +1313,7 @@ export async function collectWorktreePatch(
 ): Promise<string> {
   const record = loadWorktree(project.projectId, manifest.runId);
   if (!record) throw new Error('缺少可信隔离副本登记');
+  checkToolTarget('collect', project, manifest, record.baseRevision, record.cwd);
   await verifyWorktree(record, project, gitBin);
   const tmpIndex = path.join(runDir(project.projectId, manifest.runId), `autonomy-index-${crypto.randomUUID()}`);
   try {
