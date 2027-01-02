@@ -1924,6 +1924,7 @@
   }
 
   function setViewMode(mode) {
+    if (mode !== 'detail') closeEventStream();
     state.viewMode = mode;
     var isInbox = mode === 'inbox';
     var isDetail = mode === 'detail';
@@ -2461,6 +2462,89 @@
 
   // ---------- 详情与锚点 ----------
 
+  var eventStream = null;
+  var streamRefresh = null;
+  var needsSnapshot = false;
+  var lastStreamCheck = 0;
+  var streamRetryAt = 0;
+
+  function streamNotice(text) {
+    var label = qs('eventStreamStatus');
+    if (!label) {
+      label = el('span', 'sub');
+      label.id = 'eventStreamStatus';
+      var mode = qs('timelineMode');
+      if (!mode) return;
+      mode.after(label);
+    }
+    label.textContent = ' · ' + text;
+  }
+
+  function closeEventStream() {
+    if (eventStream) eventStream.close();
+    eventStream = null;
+    clearTimeout(streamRefresh);
+    streamRefresh = null;
+    needsSnapshot = false;
+    lastStreamCheck = 0;
+    streamRetryAt = 0;
+  }
+
+  function openEventStream() {
+    if (eventStream || document.hidden || Date.now() < streamRetryAt ||
+        state.viewMode !== 'detail' || !state.runId) return;
+    if (!window.EventSource) {
+      streamNotice('定时刷新');
+      return;
+    }
+    var key = state.runKey;
+    var stream;
+    try {
+      var suffix = state.eventCursor ? '?after=' + encodeURIComponent(state.eventCursor) : '';
+      stream = new EventSource(detailUrl('') + '/events/stream' + suffix);
+    } catch (_) {
+      streamNotice('定时刷新');
+      return;
+    }
+    eventStream = stream;
+    streamNotice('正在连接');
+    stream.onopen = function () {
+      if (eventStream === stream) streamNotice('实时更新');
+    };
+    stream.onerror = function () {
+      if (eventStream !== stream) return;
+      streamNotice('断线 · 定时补拉');
+      // 短暂断线交给 EventSource 携带 Last-Event-ID 重连。永久关闭后以最后读到的详情游标重建。
+      if (stream.readyState === 2) {
+        closeEventStream();
+        streamRetryAt = Date.now() + 30000;
+      }
+    };
+    stream.addEventListener('progress', function (event) {
+      if (eventStream !== stream || state.runKey !== key) return;
+      var frame;
+      try { frame = JSON.parse(event.data); } catch (_) { return; }
+      if (!frame || frame.projectId !== state.projectId || frame.runId !== state.runId) return;
+      needsSnapshot = needsSnapshot || frame.reset === true;
+      if (streamRefresh !== null) return;
+      streamRefresh = setTimeout(function () {
+        streamRefresh = null;
+        if (eventStream !== stream || key !== state.runKey || document.hidden) return;
+        // 仅确认成功载入的详情游标。SSE 预览不写入事件表，避免重复计量和覆盖审批。
+        var reset = needsSnapshot;
+        needsSnapshot = false;
+        lastStreamCheck = Date.now();
+        if (state.loading) {
+          // 沿用 loadDetail 的 finally 排队机制；同一批只补一次，强制重读不能被后来的普通帧取消。
+          state.queued = true;
+          if (reset) state.queuedForceFullLegacy = true;
+          return;
+        }
+        loadDetail(false, { forceFullLegacy: reset });
+      }, 120);
+    });
+  }
+
   function detailUrl(after) {
     var base = '/api/external/projects/' + encodeURIComponent(state.projectId) + '/runs/' + encodeURIComponent(state.runId);
     return after ? base + '?after=' + encodeURIComponent(after) : base;
@@ -2511,6 +2595,7 @@
   }
 
   function resetRun(key) {
+    closeEventStream();
     state.gen += 1; // 任何切换都作废在途响应与已发起的确认
     if (state.detailAbort) {
       try { state.detailAbort.abort(); } catch (e) { /* 忽略 */ }
@@ -2955,6 +3040,7 @@
       if (d.cursor) state.cursor = d.cursor;
       var aggregate = applyAggregateResponse(d, rawAggregate, key);
       render(d, aggregate);
+      openEventStream();
       checkFrozen(d);
       checkRecoveryFrozen(d);
       if (state.releaseAutoLoadedKey !== key && !state.releaseBusy) {
@@ -10320,7 +10406,11 @@
     state.timer = setInterval(function () {
       if (document.hidden) return;
       if (state.viewMode === 'detail') {
-        loadDetail(false); // 轮询只补数据，不重置展开、筛选、滚动与二次确认
+        var live = eventStream && eventStream.readyState === 1;
+        if (!live || state.incrementalError || Date.now() - lastStreamCheck >= 15000) {
+          lastStreamCheck = Date.now();
+          loadDetail(false); // 断线期间沿用原间隔；在线也定期补核子工单及未推送的记录
+        }
       } else if (state.viewMode === 'inbox') {
         state.pollTick += 1;
         if (state.pollTick % 2 === 0) {
@@ -10331,6 +10421,13 @@
   }
 
   function init() {
+    function resumeDetail() {
+      if (document.hidden) closeEventStream();
+      else if (state.viewMode === 'detail') loadDetail(false);
+    }
+    document.addEventListener('visibilitychange', resumeDetail);
+    window.addEventListener('pagehide', closeEventStream);
+    window.addEventListener('pageshow', function (e) { if (e.persisted) resumeDetail(); });
     bind();
     connectAndStart();
   }

@@ -96,7 +96,7 @@ public class ExternalHubController {
   }
 
   /** 仅允许本机回环 Host 与实际来源，且带 Origin 时必须同源。 */
-  private void guard(HttpServletRequest request) {
+  static void guard(HttpServletRequest request) {
     String host = request.getHeader("Host");
     if (host == null || !LOOPBACK_HOST.matcher(host).matches()) {
       throw new ResponseStatusException(HttpStatus.FORBIDDEN, "仅允许本机回环访问");

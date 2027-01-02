@@ -2377,8 +2377,14 @@ public class ExternalHubService {
     return false;
   }
 
+  static String previewEventId(ExternalHubModels.EventView e) {
+    if (e.eventId() != null && e.eventId().matches("[a-f0-9]{32}")) return e.eventId();
+    // 非标准或无 ID 的历史事件仍沿用详情去重依据，不能把会在重启后重排的 seq 当作固定身份。
+    return "event-" + sha256(dedupKeyOf(e).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+  }
+
   private static String dedupKeyOf(ExternalHubModels.EventView e) {
-    return e.eventId().isBlank()
+    return e.eventId() == null || e.eventId().isBlank()
         ? ("k:"
             + e.time()
             + "\n"
@@ -3560,6 +3566,58 @@ public class ExternalHubService {
     return autonomy;
   }
 
+  /** 与详情共用同一事件扫描、去重、游标和裁剪规则。指纹只用于本机通知，不对外发送。 */
+  record ProgressPage(List<ExternalHubModels.EventView> events, String cursor, boolean reset,
+      int eventStamp, int statusStamp) {}
+
+  ProgressPage progressPage(String pid, String rid, String after) {
+    requireQueueProjectAccess(pid);
+    JsonNode manifest = readManifestReadOnly(pid, rid);
+    if (manifest == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "工单不可读");
+    Path dir = safeResolve("projects", pid, "runs", rid);
+    EventLoadResult load;
+    eventsTruncated.set(Boolean.FALSE);
+    try {
+      load = loadEventsWithMeta(dir, pid, rid);
+    } finally {
+      eventsTruncated.remove();
+    }
+    boolean initial = after == null || after.isBlank();
+    String cursor = initial ? "v2:init:limit=100" : after;
+    var selected = selectEventWindow(pid, rid, load.events(), load, cursor, null);
+    String next = selected.window().nextCursor();
+    boolean reset = selected.window().cursorReset() || (!initial && !cursor.startsWith("v2:after:"));
+    if (!initial && !reset) {
+      // seq 是首次观察顺序，可出现迟到事件。无需假定相邻序号连续。
+      String[] parts = cursor.split(":", 5);
+      if (parts.length != 5) {
+        reset = true;
+      } else {
+        long position = parsePositiveLong(parts[3], -1);
+        String anchor = parts[4];
+        reset = position == 0 ? !anchor.equals("|") : load.events().stream()
+            .noneMatch(e -> e.seq() <= position && anchor.equals(eventAnchor(e)));
+        if (load.truncated() && !next.equals(cursor) && load.events().stream().noneMatch(e -> e.seq() == position)) {
+          reset = true;
+        }
+      }
+    }
+    int status = java.util.Objects.hash(manifest, readRawAutonomyState(pid, rid), decisions(pid, rid, "", "", false));
+    return new ProgressPage(selected.events(), next, reset, load.events().hashCode(), status);
+  }
+
+  private static String eventAnchor(ExternalHubModels.EventView e) {
+    String time = e.time() == null ? "" : e.time();
+    String id = e.eventId() == null ? "" : e.eventId();
+    if (time.matches("[0-9T:.Z+\\-]{1,48}") && id.matches("[a-f0-9]{32}")) return time + "|" + id;
+    return "|" + previewEventId(e);
+  }
+
+  static String previewField(String value) {
+    String safe = sanitizePublicText(value);
+    return safe.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,63}") ? safe : "";
+  }
+
   List<ExternalHubModels.EventView> listAllEventsReadOnly(String pid, String rid) {
     requireEnabled();
     checkProjectAccess(pid);
@@ -4733,6 +4791,7 @@ public class ExternalHubService {
         hasGap, usageSource, reasonText, uncoveredCount, eventLoad.uncoveredRange());
   }
 
+  // 详情和 SSE 共用实例代号。Hub 重启后旧游标会走窗口重建，不能跨项目或工单复用。
   private String cursorScope(String pid, String rid) {
     String p = pid == null ? "" : pid;
     String r = rid == null ? "" : rid;
@@ -4754,18 +4813,17 @@ public class ExternalHubService {
     String scope = cursorScope(pid, rid);
     long maxSeq = 0L;
     String lastTime = "";
-    String lastEventId = "";
+    String lastAnchor = "|";
     for (ExternalHubModels.EventView e : all) {
       if (e.seq() > maxSeq) {
         maxSeq = e.seq();
       }
-      if (!e.time().isBlank() && e.time().compareTo(lastTime) >= 0) {
+      if (lastAnchor.equals("|") || e.time().compareTo(lastTime) >= 0) {
         lastTime = e.time();
-        lastEventId = e.eventId();
+        lastAnchor = eventAnchor(e);
       }
     }
-    String nextCursor =
-        "v2:after:" + scope + ":" + maxSeq + ":" + lastTime + "|" + lastEventId;
+    String nextCursor = "v2:after:" + scope + ":" + maxSeq + ":" + lastAnchor;
 
     String raw = after == null ? "" : after.trim();
     if (!raw.startsWith("v2:")) {
@@ -4813,9 +4871,7 @@ public class ExternalHubService {
               Comparator.comparing(ExternalHubModels.EventView::time)
                   .thenComparingLong(ExternalHubModels.EventView::seq)
                   .thenComparing(ExternalHubModels.EventView::eventId));
-          long advancedSeq = Math.max(afterSeq, maxSeq);
-          String deltaNextCursor =
-              "v2:after:" + scope + ":" + advancedSeq + ":" + lastTime + "|" + lastEventId;
+          String deltaNextCursor = nextCursor;
           return new WindowSelection(
               delta,
               new ExternalHubModels.EventWindow(
