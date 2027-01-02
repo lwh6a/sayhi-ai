@@ -603,10 +603,7 @@ public class ExternalAutonomyService {
     boolean busy = isRunBusyInMemory(pid, rid);
     ExternalHubModels.BudgetSnapshot budgetSnapshot =
         hubService.budgetSnapshotForDetail(detail, allowedProject);
-    String budgetTargetStage =
-        detail.autonomy() != null && detail.autonomy().present() && !detail.autonomy().currentStage().isBlank()
-            ? detail.autonomy().currentStage()
-            : detail.run().currentStage();
+    String budgetTargetStage = detail.control().budgetStage();
     boolean budgetAllowsStage =
         ExternalBudgetEvaluator.isStageAllowed(budgetSnapshot, budgetTargetStage);
     ExternalHubModels.RecoveryView recovery =
@@ -615,13 +612,13 @@ public class ExternalAutonomyService {
             rid,
             manifest,
             rawState,
-            detail.autonomy(),
+            detail.control().autonomy(),
             detail.stages(),
             allEvents,
             detail.gate(),
             detail.review(),
             detail.decisions(),
-            detail.run().state(),
+            detail.control().state(),
             new ExternalRecoveryEvaluator.RuntimeContext(
                 readOnly, enabled, managed, neonOnly, busy, budgetAllowsStage));
     return hubService.withRecoveryAndBudget(detail, recovery, budgetSnapshot);
@@ -749,10 +746,7 @@ public class ExternalAutonomyService {
     boolean managed = enabled && !readOnly && ID.matcher(allowedProject).matches() && allowedProject.equals(projectId);
     ExternalHubModels.BudgetSnapshot budgetSnapshot =
         hubService.budgetSnapshotForDetail(detail, allowedProject);
-    String budgetTargetStage =
-        detail.autonomy() != null && detail.autonomy().present() && !detail.autonomy().currentStage().isBlank()
-            ? detail.autonomy().currentStage()
-            : detail.run().currentStage();
+    String budgetTargetStage = detail.control().budgetStage();
     boolean budgetAllowsStage =
         ExternalBudgetEvaluator.isStageAllowed(budgetSnapshot, budgetTargetStage);
     return ExternalRecoveryEvaluator.evaluate(
@@ -760,13 +754,13 @@ public class ExternalAutonomyService {
         runId,
         manifest,
         rawState,
-        detail.autonomy(),
+        detail.control().autonomy(),
         detail.stages(),
         detail.events(),
         detail.gate(),
         detail.review(),
         detail.decisions(),
-        detail.run().state(),
+        detail.control().state(),
         new ExternalRecoveryEvaluator.RuntimeContext(
             readOnly, enabled, managed, neonOnly, false, budgetAllowsStage));
   }

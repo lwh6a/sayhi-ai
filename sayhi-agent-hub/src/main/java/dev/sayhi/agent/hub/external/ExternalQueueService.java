@@ -681,8 +681,8 @@ public class ExternalQueueService {
     }
 
     String decided = latestValidDecision(detail.decisions());
-    ExternalHubModels.AutonomyView auto = detail.autonomy();
-    String runState = detail.run() == null ? "" : safe(detail.run().state()).toLowerCase();
+    ExternalHubModels.AutonomyView auto = detail.control().autonomy();
+    String runState = detail.run() == null ? "" : safe(detail.control().state()).toLowerCase();
     boolean gateReady =
         detail.gate() != null
             && detail.gate().ready()

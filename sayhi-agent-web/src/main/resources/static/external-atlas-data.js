@@ -1590,7 +1590,8 @@
         startMs: hasTime ? sMin : null,
         endMs: hasTime ? sMax : null,
         durationSec: hasTime ? Math.max(0, Math.round((sMax - sMin) / 1000)) : null,
-        running: !!(stMeta && isRunningState(stMeta.status))
+        running: !!(stMeta && isRunningState(stMeta.status) &&
+          (!d.run || (d.run.state === 'running' && d.run.currentStage === stMeta.stage)))
       });
     }
 

@@ -319,7 +319,8 @@ public class ExternalHubService {
         base.overview(),
         base.reviewVersions(),
         base.eventWindow(),
-        base.revisions());
+        base.revisions(),
+        base.control());
   }
 
   boolean isAllowedProject(String pid) {
@@ -750,8 +751,12 @@ public class ExternalHubService {
                   List.of(),
                   currentReviewPassed(bundle),
                   currentReviewChanges(bundle));
-          String state = runState(m, bundle, decidedState, stages, null);
-          out.add(summary(pid, rid, m, state, text(m, "currentStage")));
+          AutonomyState scheduler = autonomyState(pid, rid);
+          var view = reconcileAutonomyView(scheduler, m, bundle, stages, text(m, "currentStage"));
+          boolean readOnly = isExplicitReadOnlyProject(readProjectRecord(pid).orElse(null));
+          Activity work = activity(pid, rid, m, bundle, decidedState, scheduler,
+              canApproveSnapshot(m, bundle, decisionViews, stages, view, readOnly));
+          out.add(summary(pid, rid, m, work.state(), work.stage()));
         } catch (RuntimeException ignored) {
           // 忽略损坏的 run
         }
@@ -942,20 +947,7 @@ public class ExternalHubService {
             && !requestCreatedAt.equals(autonomyState.lastRequestCreatedAt());
     boolean explicitReadOnly = isExplicitReadOnlyProject(readProjectRecord(pid).orElse(null));
 
-    boolean gatePassReady =
-        bundle.gate().ready()
-            && !bundle.gate().blocked()
-            && (bundle.gate().problems() == null || bundle.gate().problems().isEmpty())
-            && reviewPassed;
-    boolean canApprove =
-        gatePassReady
-            && decidedState.isEmpty()
-            && !hasExplicitHumanRejection(m, decisionViews)
-            && !explicitReadOnly
-            && !activeAttempt
-            && !stageRunning
-            && !autonomyRunning
-            && !autonomyPaused;
+    boolean canApprove = canApproveSnapshot(m, bundle, decisionViews, stages, autonomy, explicitReadOnly);
 
     String approvalState;
     if ("approved".equals(decidedState)) {
@@ -1045,23 +1037,20 @@ public class ExternalHubService {
     String createdAt = text(m, "createdAt");
     String title = text(m, "title");
     String goalSummary = extractGoalSummary(text(m, "brief"), title);
-    boolean terminalWaiting =
-        !decidedState.isEmpty()
-            || "completed".equalsIgnoreCase(state)
-            || "discussion-complete".equalsIgnoreCase(state);
-    String waitingOn =
-        terminalWaiting
-            ? ""
-            : (autonomy.present() && !autonomy.waitingOn().isBlank()
-                ? autonomy.waitingOn()
-                : (canApprove ? "user" : ""));
+    // 归档版本、审批和恢复仍使用原始证据。此后只计算读者看到的当前进度。
+    Activity work = activity(pid, rid, m, bundle, decidedState, autonomyState, canApprove);
+    String bucket = work.bucket(rawBucket);
+    String waitingOn = work.waitingOn();
+    state = work.state();
+    currentStage = work.stage();
+    autonomy = work.display(autonomy);
     String activeClient = "";
     String activeModel = "";
     String lastCompletedStage = "";
     String lastCompletedClient = "";
     for (ExternalHubModels.StageView sv : stages) {
       String st = sv.status() == null ? "" : sv.status().trim().toLowerCase();
-      if ("running".equals(st) && activeClient.isEmpty()) {
+      if ("running".equals(state) && currentStage.equals(sv.stage()) && "running".equals(st)) {
         activeClient = sv.client() == null ? "" : sv.client();
         activeModel = sv.model() == null ? "" : sv.model();
       }
@@ -1070,8 +1059,8 @@ public class ExternalHubService {
         lastCompletedClient = sv.client() == null ? "" : sv.client();
       }
     }
-    String autonomyAction = autonomy.present() ? autonomy.action() : "";
-    String autonomyDetail = autonomy.present() ? autonomy.detail() : "";
+    String autonomyAction = autonomy.action();
+    String autonomyDetail = work.detail();
     String supersededByRunId =
         firstNonBlank(text(m, "supersededByRunId"), text(m, "supersededBy"), text(m, "successorRunId"));
 
@@ -1087,9 +1076,10 @@ public class ExternalHubService {
             createdAt,
             updatedAt,
             text(m, "parentRunId"),
-            rawBucket,
+            bucket,
             canApprove,
-            approvalState,
+            "changes_requested".equals(approvalState) && !reviewChanges
+                ? "review_invalid" : approvalState,
             buildApprovalSummary(validDecision),
             validDecision == null ? "" : validDecision.createdAt(),
             patchSha,
@@ -1103,8 +1093,8 @@ public class ExternalHubService {
             bundle.review().present() ? bundle.review().verdict() : "",
             bundle.review().present() ? bundle.review().blocking() : 0,
             bundle.review().present() ? bundle.review().model() : "",
-            autonomy.present() ? autonomy.status() : "",
-            autonomy.present() ? autonomy.reasonCode() : "",
+            autonomy.status(),
+            work.reasonCode(),
             "/external.html?project=" + pid + "&run=" + rid,
             false,
             eligibleForArchive,
@@ -1121,7 +1111,9 @@ public class ExternalHubService {
             lastCompletedClient,
             autonomyAction,
             autonomyDetail,
-            supersededByRunId);
+            supersededByRunId,
+            work.title(),
+            work.kind());
     return new InboxEvaluation(
         baseItem, rawBucket, decidedState, activeOrQueued, eligibleForArchive, stateVersion);
   }
@@ -1245,8 +1237,8 @@ public class ExternalHubService {
         base.reviewVerdict(),
         base.reviewBlocking(),
         base.reviewModel(),
-        base.autonomyStatus(),
-        base.reasonCode(),
+        "archived",
+        "ARCHIVED",
         base.url(),
         true,
         false,
@@ -1256,14 +1248,16 @@ public class ExternalHubService {
         eval.rawBucket(),
         archivedStateVersion(eval.stateVersion(), activeArchive),
         base.goalSummary(),
+        "", // 已归档，不再等待行动人
         "",
-        base.activeClient(),
-        base.activeModel(),
+        "",
         base.lastCompletedStage(),
         base.lastCompletedClient(),
-        base.autonomyAction(),
-        base.autonomyDetail(),
-        base.supersededByRunId());
+        "",
+        "本单已归档，可查阅历史记录",
+        base.supersededByRunId(),
+        "已归档",
+        "done");
   }
 
   /**
@@ -3095,7 +3089,306 @@ public class ExternalHubService {
         && ("CHANGES_REQUESTED".equalsIgnoreCase(verdict) || bundle.review().blocking() > 0);
   }
 
-  /** 列表与详情共用同一套优先级；列表传空事件推导，避免逐任务读取全部历史。 */
+  private static boolean canApproveSnapshot(
+      JsonNode m, Bundle bundle, List<ExternalHubModels.DecisionView> decisions,
+      List<ExternalHubModels.StageView> stages, ExternalHubModels.AutonomyView autonomy,
+      boolean explicitReadOnly) {
+    return bundle.gate().ready() && !bundle.gate().blocked()
+        && (bundle.gate().problems() == null || bundle.gate().problems().isEmpty())
+        && currentReviewPassed(bundle) && decisionState(decisions).isEmpty()
+        && !hasExplicitHumanRejection(m, decisions) && !explicitReadOnly
+        && text(m, "activeAttemptId").isBlank()
+        && stages.stream().noneMatch(s -> s.status() != null && "running".equalsIgnoreCase(s.status().trim()))
+        && STAGES.stream().noneMatch(name -> "running".equalsIgnoreCase(text(m.path("stages").path(name), "status").trim()))
+        && (!autonomy.present() || !Set.of("queued", "launching", "running", "paused").contains(autonomy.status()));
+  }
+
+  /** 读取投影与调度写入分离。收件箱和详情只使用同一份清单、调度快照和当前摘要的回执。 */
+  private record Activity(String state, String stage, String waitingOn, String reasonCode,
+      String title, String kind, String detail) {
+    String bucket(String original) {
+      if ("approved".equals(state) || "rejected".equals(state)) return "history";
+      if ("awaiting-approval".equals(state)) return "pending_approval";
+      if ("running".equals(state) || "queued".equals(state)) return "running";
+      if (Set.of("discussion-complete", "completed", "waiting", "created").contains(state)) return "history";
+      if ("running".equals(original) || "failed".equals(state) || "interrupted".equals(state) || "paused".equals(state)
+          || "patch-unready".equals(state) || "changes-requested".equals(state)) return "attention";
+      return original;
+    }
+
+    ExternalHubModels.AutonomyView display(ExternalHubModels.AutonomyView raw) {
+      String status = state;
+      if ("awaiting-approval".equals(state)) status = "awaiting_user";
+      if ("ARCHIVED".equals(reasonCode)) status = "archived";
+      String action = "running".equals(state) ? stage : "queued".equals(state) ? raw.action() : "";
+      return new ExternalHubModels.AutonomyView(raw.present(), status, waitingOn, stage, action,
+          reasonCode, raw.route(), detail, raw.updatedAt());
+    }
+  }
+
+  private static Activity needsCheck(String stage, String reason) {
+    return new Activity("interrupted", stage, "human-check", reason, "待核对原会话", "handoff",
+        "无法确认当前尝试及进程，请先核对原生终态，暂不重发");
+  }
+
+  private static Activity activity(String projectId, String runId, JsonNode m, Bundle bundle,
+      String decision, AutonomyState scheduler, boolean canApprove) {
+    var auto = scheduler.view();
+    JsonNode steps = m.path("stages");
+    String current = text(m, "currentStage");
+    String attempt = text(m, "activeAttemptId");
+    if (!STAGES.contains(current)) {
+      current = STAGES.contains(auto.currentStage()) ? auto.currentStage() : "";
+      for (String name : STAGES) {
+        if (!attempt.isBlank() && attempt.equals(text(steps.path(name), "attemptId"))) current = name;
+      }
+    }
+    if (!decision.isBlank()) {
+      boolean approved = "approved".equals(decision);
+      return new Activity(decision, current, "", "USER_DECIDED", approved ? "已同意" : "已驳回",
+          approved ? "done" : "fail", approved ? "已保存当前版本的本人决定" : "当前补丁被驳回，需修订后重新复核");
+    }
+    if (canApprove) {
+      return new Activity("awaiting-approval", "review", "user", "WAITING_APPROVAL", "待本人审批", "approval",
+          "核对代码改动与独立复核结论后进行人工审批");
+    }
+
+    if (!attempt.isBlank()) {
+      JsonNode step = steps.path(current);
+      if (!STAGES.contains(current) || !attempt.equals(text(step, "attemptId"))
+          || !"running".equals(text(step, "status")) || !text(step, "endedAt").isBlank()
+          || !ownsProcess(projectId, runId, m, current, step, scheduler.launch())) {
+        return needsCheck(current, "ATTEMPT_UNKNOWN");
+      }
+      String label = ExternalBudgetEvaluator.stageLabel(current);
+      return new Activity("running", current, "agent", "", label + "进行中", "run",
+          firstNonBlank(sanitizePublicText(text(step, "client")), "执行端") + " 正在" + label + "，等待本次回执");
+    }
+    // 展示只使用时间可核实的事实。缺失时间不冒充发生在最新一次操作之后。
+    ArtifactRef patch = latest(m, "patch");
+    ArtifactRef receipt = latest(m, "receipt");
+    boolean verified = patch != null && !patch.sha256().isBlank()
+        && patch.sha256().equals(bundle.gate().patchSha256()) && !hasPatchProblem(bundle.gate());
+    Instant patchAt = verified ? observed(patch.createdAt()) : Instant.EPOCH;
+    Instant receiptAt = receipt == null ? Instant.EPOCH : observed(receipt.createdAt());
+    Instant progressAt = patchAt;
+    if (currentReview(bundle) && receiptAt.isAfter(progressAt)) progressAt = receiptAt;
+    Instant failedAt = Instant.EPOCH;
+    String failedStage = "";
+    String undatedFailure = "";
+    int completedThrough = -1;
+    if (verified) completedThrough = STAGES.indexOf(currentReview(bundle) ? "review" : "develop");
+    String lastDone = "";
+    String staleRunning = "";
+    boolean complete = true;
+    for (String name : STAGES) {
+      JsonNode item = steps.path(name);
+      String status = text(item, "status");
+      Instant stamp = observed(text(item, "endedAt"), text(item, "startedAt"));
+      if (isStageDoneStatus(status)) {
+        completedThrough = Math.max(completedThrough, STAGES.indexOf(name));
+        if (stamp.isAfter(progressAt)) {
+          progressAt = stamp;
+          lastDone = name;
+        }
+      } else {
+        complete = false;
+        if ("running".equals(status)) staleRunning = name;
+        if (!explicitFailureStatus(status)) continue;
+        if (stamp.equals(Instant.EPOCH)) {
+          undatedFailure = name;
+        } else if (!stamp.isBefore(failedAt)) {
+          failedAt = stamp;
+          failedStage = name;
+        }
+      }
+    }
+    boolean failure = !failedStage.isEmpty() && !failedAt.isBefore(progressAt);
+    Instant latest = failure ? failedAt : progressAt;
+    // 后序阶段明确失败但时间缺失时，前序完成的时间不能用作恢复成功的证据。
+    if (!failure && !undatedFailure.isEmpty()
+        && (STAGES.indexOf(undatedFailure) > completedThrough
+            || (undatedFailure.equals(current) && explicitFailureStatus(text(m, "state"))))) {
+      failedStage = undatedFailure;
+      failure = true;
+    }
+    if (!lastDone.isEmpty() && !failure) current = lastDone;
+    String target = STAGES.contains(auto.currentStage()) ? auto.currentStage() : current;
+    Instant stamp = observed(scheduler.pausedAt(), auto.updatedAt());
+    boolean paused = "paused".equals(auto.status())
+        && (stamp.equals(Instant.EPOCH) ? !isStageDoneStatus(text(steps.path(target), "status"))
+            : !latest.isAfter(stamp));
+    String reason = paused ? auto.reasonCode() : "";
+
+    Activity handoff = hubHandoff(scheduler, steps, target, staleRunning, latest);
+    if (handoff != null) return handoff;
+    if (patch == null && !failure && !paused
+        && (complete || Set.of("completed", "discussion-complete").contains(text(m, "state")))) {
+      return new Activity("discussion-complete", current, "", "", "已完成", "done", "可查阅讨论结论与产物");
+    }
+    if (!failure && verified && !currentReview(bundle) && !patch.sha256().equals(scheduler.lastPatchSha256())
+        && patchAt.isAfter(failedAt) && patchAt.isAfter(receiptAt)
+        && (!paused || patchAt.isAfter(stamp)) && isNewDelivery(m, patch, patchAt)) {
+      return new Activity("patch-unready", "review", "review", "NEW_PATCH_PENDING",
+          "待独立复核", "handoff", "已登记新补丁，下一步仅发起本版独立复核");
+    }
+    if ("BUDGET_PAUSED".equals(reason)) {
+      return new Activity("paused", target, "human-check", reason, "预算暂停", "quota",
+          firstNonBlank(sanitizePublicText(auto.detail()), "本单软预算暂停，请先核对用量和预算"));
+    }
+    // 新一轮修订尚未采集补丁时，前一轮退回回执依然合法，不能遮住当前的工具与环境阻断。
+    if ("TOOL_REQUIRES_ACTION".equals(reason)) {
+      return new Activity("paused", target, "tool-approval", reason, "待工具授权", "handoff",
+          "请在工具授权中核对本次操作。本次决定不审批代码或发布");
+    }
+    if (reason.startsWith("TOOL_") || "ENVIRONMENT_UNAVAILABLE".equals(reason) || "CONFIGURATION".equals(reason)) {
+      String title = reason.startsWith("TOOL_") ? "工具调用暂停" : "执行配置待核对";
+      return new Activity("paused", target, "human-check", reason, title, "handoff",
+          firstNonBlank(sanitizePublicText(auto.detail()), "请核对当前执行条件"));
+    }
+    if ("PENDING_CODEX".equals(reason)) {
+      return new Activity("paused", target, "codex", reason, "待 Codex 接手", "handoff",
+          "两条模型路线均已限额，等待 Codex 接续未完成阶段");
+    }
+    if (Set.of("QUOTA_EXHAUSTED", "QUOTA_5H").contains(reason)) {
+      return new Activity("paused", target, "human-check", reason, "限额受阻", "quota",
+          firstNonBlank(sanitizePublicText(auto.detail()), "额度不足，查看中断恢复建议"));
+    }
+    if (Set.of("ATTEMPT_UNKNOWN", "LAUNCH_UNKNOWN", "PROCESS_ALIVE", "STAGE_NOT_CONFIRMED",
+        "MANIFEST_UNKNOWN", "GATE_UNKNOWN").contains(reason)) return needsCheck(target, reason);
+    if (failure) {
+      JsonNode failed = steps.path(failedStage);
+      if ("interrupted".equals(text(failed, "status"))) return needsCheck(failedStage, "ATTEMPT_UNKNOWN");
+      return new Activity("failed", failedStage, "human-check", firstNonBlank(text(failed, "reasonCode"), "STAGE_FAILED"),
+          ExternalBudgetEvaluator.stageLabel(failedStage) + "失败", "fail", "请查看本次失败原因与恢复建议");
+    }
+    if (currentReviewChanges(bundle)) {
+      return new Activity("changes-requested", "review", "develop", "CHANGES_REQUESTED",
+          "复核需修改", "quota", "查看复核意见，修订补丁后重新复核");
+    }
+    if (paused) {
+      return new Activity("paused", target, "human-check", reason, "已暂停", "handoff",
+          firstNonBlank(sanitizePublicText(auto.detail()), "请先核对原工单暂停原因"));
+    }
+    if (patch != null) {
+      return new Activity("patch-unready", "review", "human-check", "GATE_NOT_READY", "待核对审批条件",
+          "handoff", "请核对当前补丁、复核回执与操作权限");
+    }
+    // 不回扫已被接管成果取代的失败记录。
+    String raw = text(m, "state");
+    if (explicitFailureStatus(raw) && progressAt.equals(Instant.EPOCH)) {
+      return new Activity("failed", current, "human-check", "STAGE_FAILED", "执行失败", "fail", "请核对原工单");
+    }
+    String state = "created".equals(raw) && progressAt.equals(Instant.EPOCH) ? "created" : "waiting";
+    return new Activity(state, current, "", "", "待后续安排", "handoff", "等待后续调度安排");
+  }
+
+  private static Activity hubHandoff(AutonomyState scheduler, JsonNode steps, String target,
+      String staleRunning, Instant latest) {
+    var auto = scheduler.view();
+    // 排队尚未启动进程，不按交接超时处理。较新的手动交付仍优先于旧的排队记录。
+    if ("queued".equals(auto.status()) && staleRunning.isEmpty()) {
+      Instant queuedAt = observed(auto.updatedAt(), scheduler.lastRequestCreatedAt());
+      if (queuedAt.equals(Instant.EPOCH) || !latest.isAfter(queuedAt)) {
+        return new Activity("queued", target, "hub", "", "排队中", "handoff", "等待本机 Hub 分配执行位置，无需重复发起");
+      }
+    }
+    // 顶层尝试可能尚未写入或刚刚清空。先核对同一阶段的启动与收尾，再判断残留标记。
+    if (Set.of("running", "launching").contains(auto.status())) {
+      JsonNode launch = scheduler.launch();
+      Instant launchAt = observed(auto.updatedAt(), text(launch, "startedAt"));
+      boolean sameStage = target.equals(text(launch, "stage"));
+      boolean live = sameStage && liveLaunch(launch);
+      Instant now = Instant.now();
+      boolean recent = !launchAt.isAfter(now) && !launchAt.isBefore(now.minusSeconds(15));
+      String launchId = text(launch, "attemptId");
+      JsonNode launchedStep = steps.path(target);
+      Instant finished = observed(text(launchedStep, "endedAt"));
+      boolean sameAttempt = sameStage && !launchId.isBlank() && launchId.equals(text(launchedStep, "attemptId"));
+      boolean collecting = sameAttempt && !finished.isAfter(now) && !finished.isBefore(now.minusSeconds(15))
+          && !latest.isAfter(finished);
+      boolean transitioning = staleRunning.isEmpty() || (staleRunning.equals(target) && sameAttempt);
+      if (transitioning && (live || collecting || (recent && !latest.isAfter(launchAt)))) {
+        return new Activity("queued", target, "hub", "", "等待 Hub 交接", "handoff", "等待本机调度，无需重复发起");
+      }
+      if (staleRunning.isEmpty() && !latest.isAfter(launchAt)) return needsCheck(target, "LAUNCH_UNKNOWN");
+    }
+    if (!staleRunning.isEmpty()) return needsCheck(staleRunning, "ATTEMPT_UNKNOWN");
+    return null;
+  }
+
+  private static Instant observed(String... values) {
+    for (String value : values) {
+      if (value == null || value.isBlank()) continue;
+      try {
+        return Instant.parse(value);
+      } catch (java.time.format.DateTimeParseException invalidTime) {
+        // 旧记录可能缺少终态时间，继续核对同一尝试的其他时间戳。
+      }
+    }
+    return Instant.EPOCH;
+  }
+
+  private static boolean isNewDelivery(JsonNode m, ArtifactRef patch, Instant patchAt) {
+    JsonNode review = m.path("stages").path("review");
+    if ((!text(review, "attemptId").isBlank() || isStageDoneStatus(text(review, "status")))
+        && !patchAt.isAfter(observed(text(review, "endedAt"), text(review, "startedAt")))) return false;
+    for (JsonNode artifact : m.path("artifacts")) {
+      if ("patch".equals(text(artifact, "kind")) && patch.sha256().equals(text(artifact, "sha256"))
+          && patchAt.isAfter(observed(text(artifact, "createdAt")))) return false;
+    }
+    return true;
+  }
+
+  private static boolean liveLaunch(JsonNode launch) {
+    long pid = launch.path("pid").asLong();
+    String started = text(launch, "processStartedAt");
+    return !launch.path("exited").asBoolean() && pid > 0 && !started.isBlank()
+        && ExternalRecoveryEvaluator.isProcessAlive(pid, started);
+  }
+
+  private static boolean ownsProcess(String projectId, String runId, JsonNode manifest,
+      String stageName, JsonNode stage, JsonNode launch) {
+    if (text(stage, "attemptId").equals(text(launch, "attemptId"))) {
+      // 调度记录已核对项目和工单。同一次尝试以 Hub 的启动戳为准，清单 PID 可能还指向上一轮。
+      return stageName.equals(text(launch, "stage")) && liveLaunch(launch);
+    }
+    long pid = manifest.path("pid").asLong();
+    if (pid <= 0) return false;
+    // 手工 CLI 接续没有 Hub 的启动戳。核对项目、工单、阶段及命令启动窗口，不能只看 PID。
+    return ProcessHandle.of(pid).filter(ProcessHandle::isAlive).map(p -> {
+      var info = p.info();
+      List<String> args = List.of(info.arguments().orElse(new String[0]));
+      if (java.util.Collections.indexOfSubList(args, List.of("run", "start")) < 0
+          || !matchesOption(args, "--attempt-id", text(stage, "attemptId"), true)
+          || !matchesOption(args, "--project", projectId, false)
+          || !matchesOption(args, "--run", runId, false)
+          || !matchesOption(args, "--stage", stageName, false)) return false;
+      try {
+        Instant start = Instant.parse(text(stage, "startedAt"));
+        return info.startInstant().map(t ->
+            !t.isBefore(start.minusSeconds(120)) && !t.isAfter(start.plusSeconds(1))).orElse(false);
+      } catch (java.time.format.DateTimeParseException invalidTime) {
+        return false;
+      }
+    }).orElse(false);
+  }
+
+  private static boolean matchesOption(List<String> args, String option, String expected, boolean optional) {
+    boolean found = false;
+    for (int i = 0; i < args.size(); i++) {
+      String arg = args.get(i);
+      if (!arg.equals(option) && !arg.startsWith(option + "=")) continue;
+      if (found || expected.isBlank()) return false;
+      found = true;
+      if (arg.equals(option)) {
+        if (i + 1 >= args.size() || !expected.equals(args.get(i + 1))) return false;
+      } else if (!arg.equals(option + "=" + expected)) return false;
+    }
+    return optional || found;
+  }
+
+  /** 原始状态仅用于既有归档指纹、门禁和恢复判定。 */
   private static String runState(
       JsonNode m,
       Bundle bundle,
@@ -3383,7 +3676,9 @@ public class ExternalHubService {
       ExternalHubModels.AutonomyView view,
       String lastPatchSha256,
       String lastRequestCreatedAt,
-      String pauseId) {}
+      String pauseId,
+      String pausedAt,
+      JsonNode launch) {}
 
   private ExternalHubModels.AutonomyView autonomy(String pid, String rid) {
     return autonomyState(pid, rid).view();
@@ -3408,10 +3703,11 @@ public class ExternalHubService {
               text(n, "updatedAt")),
           text(n, "lastPatchSha256"),
           text(n, "lastRequestCreatedAt"),
-          text(n, "pauseId"));
+          text(n, "pauseId"), text(n, "pausedAt"), n.path("launch"));
     } catch (ResponseStatusException e) {
       return new AutonomyState(
-          new ExternalHubModels.AutonomyView(false, "", "", "", "", "", "", "", ""), "", "", "");
+          new ExternalHubModels.AutonomyView(false, "", "", "", "", "", "", "", ""), "", "", "",
+          "", com.fasterxml.jackson.databind.node.MissingNode.getInstance());
     }
   }
 
@@ -3732,27 +4028,12 @@ public class ExternalHubService {
     // 始终返回完整事件列表：晚到且时间早于游标的事件不会被漏掉，前端按 eventId 去重。
     AutonomyState autonomyState = autonomyState(pid, rid);
     ExternalHubModels.AutonomyView autonomy = autonomyState.view();
-    String waitingOn;
-    if (!decidedState.isEmpty()) {
-      waitingOn = "";
-      if (autonomy.present()) {
-        String autonomyDetail =
-            "USER_DECIDED".equals(autonomy.reasonCode()) && !autonomy.detail().isBlank()
-                ? autonomy.detail()
-                : "当前补丁与复核已有用户最终决定（" + decidedState + "），自主调度不再执行";
-        autonomy =
-            viewOf(autonomy, decidedState, "", autonomy.currentStage(), "USER_DECIDED", autonomyDetail);
-      }
+    if (!decidedState.isEmpty() && autonomy.present()) {
+      String message = "USER_DECIDED".equals(autonomy.reasonCode()) && !autonomy.detail().isBlank()
+          ? autonomy.detail() : "当前补丁与复核已有用户最终决定（" + decidedState + "），自主调度不再执行";
+      autonomy = viewOf(autonomy, decidedState, "", autonomy.currentStage(), "USER_DECIDED", message);
     } else if (autonomy.present()) {
       autonomy = reconcileAutonomyView(autonomyState, m, bundle, stages, currentStage);
-      waitingOn =
-          !autonomy.waitingOn().isBlank()
-              ? autonomy.waitingOn()
-              : "stale".equals(autonomy.status())
-                  ? ""
-                  : bundle.gate().ready() || "awaiting-approval".equals(state) ? "user" : "";
-    } else {
-      waitingOn = bundle.gate().ready() || "awaiting-approval".equals(state) ? "user" : "";
     }
     boolean archived = isRunArchivedReadOnly(pid, rid, m, bundle, decidedState, state);
     ResolvedBudget resolvedBudget = resolveEffectiveBudgetConfig(pid, rid, m);
@@ -3822,23 +4103,19 @@ public class ExternalHubService {
         deriveRevisions(runDir, m, all, bundle, decisionViews);
     ExternalHubModels.MeteringGap meteringGap = buildMeteringGap(eventLoad, usage);
     WindowSelection windowSel = selectEventWindow(pid, rid, all, eventLoad, after, meteringGap);
+    // 和收件箱一样仅用轻量阶段元数据计算展示。完整事件继续用于复原历史、计量和恢复。
+    var snapshotStages = deriveStages(m, List.of(), List.of(), reviewPassed, reviewChanges);
+    var snapshotAutonomy = reconcileAutonomyView(autonomyState, m, bundle, snapshotStages, text(m, "currentStage"));
+    boolean canApprove = canApproveSnapshot(m, bundle, decisionViews, snapshotStages, snapshotAutonomy, explicitReadOnly);
+    Activity work = activity(pid, rid, m, bundle, decidedState, autonomyState, canApprove);
+    if (archived) {
+      work = new Activity(work.state(), work.stage(), "", "ARCHIVED", "已归档", "done", "本单已归档，可查阅历史记录");
+    }
     ExternalHubModels.RunOverview overview =
-        buildRunOverview(
-            m,
-            stages,
-            all,
-            bundle,
-            decisionViews,
-            autonomy,
-            usage,
-            budgetSnapshot,
-            meteringGap,
-            state,
-            currentStage,
-            waitingOn);
+        buildRunOverview(m, stages, all, usage, meteringGap, work);
     return new ExternalHubModels.RunDetail(
         project,
-        summary(pid, rid, m, state, currentStage),
+        summary(pid, rid, m, work.state(), work.stage()),
         sanitizePublicText(text(m, "brief")),
         stages,
         windowSel.events(),
@@ -3851,15 +4128,16 @@ public class ExternalHubService {
         "/external.html?project=" + pid + "&run=" + rid,
         all.size(),
         usage,
-        autonomy,
-        waitingOn,
+        work.display(autonomy),
+        work.waitingOn(),
         recovery,
         budgetSnapshot,
         explicitReadOnly,
         overview,
         reviewVersions,
         windowSel.window(),
-        revisions);
+        revisions,
+        new ExternalHubModels.ControlState(state, currentStage, autonomy));
   }
 
   /** 在原根单内只读派生每一轮补丁修订谱系（摘要、基线、差异文件、复核覆盖、新增/遗留阻断与决定绑定）。 */
@@ -5090,30 +5368,16 @@ public class ExternalHubService {
       JsonNode m,
       List<ExternalHubModels.StageView> stages,
       List<ExternalHubModels.EventView> all,
-      Bundle bundle,
-      List<ExternalHubModels.DecisionView> decisionViews,
-      ExternalHubModels.AutonomyView autonomy,
       ExternalHubModels.UsageView usage,
-      ExternalHubModels.BudgetSnapshot budget,
       ExternalHubModels.MeteringGap meteringGap,
-      String state,
-      String currentStage,
-      String waitingOn) {
+      Activity work) {
+    String currentStage = work.stage();
+    String state = work.state();
     String title = sanitizePublicText(text(m, "title"));
     String goal = extractGoalSummary(sanitizePublicText(text(m, "brief")), title);
     String parentRunId = text(m, "parentRunId");
     String supersededByRunId =
         firstNonBlank(text(m, "supersededByRunId"), text(m, "supersededBy"), text(m, "successorRunId"));
-
-    ExternalHubModels.DecisionView decided = latestValidDecision(decisionViews);
-    boolean budgetPaused =
-        decided == null
-            && ((budget != null && budget.pauseInfo() != null && budget.pauseInfo().paused())
-                || (autonomy != null
-                    && autonomy.present()
-                    && "paused".equalsIgnoreCase(autonomy.status())
-                    && ExternalBudgetEvaluator.REASON_BUDGET_PAUSED.equalsIgnoreCase(autonomy.reasonCode())));
-    boolean gateReady = decided == null && !budgetPaused && bundle.gate().ready() && !bundle.gate().blocked();
 
     String activeStage = currentStage == null ? "" : currentStage.trim();
     String activeClient = "";
@@ -5123,7 +5387,7 @@ public class ExternalHubService {
     String blockedReason = "";
     for (ExternalHubModels.StageView sv : stages) {
       String st = sv.status() == null ? "" : sv.status().trim().toLowerCase();
-      if ("running".equals(st) && activeClient.isEmpty()) {
+      if ("running".equals(state) && currentStage.equals(sv.stage()) && "running".equals(st)) {
         activeClient = sv.client() == null ? "" : sv.client();
         activeModel = sv.model() == null ? "" : sv.model();
         if ((!activeClient.isBlank() || activeStage.isEmpty())
@@ -5135,11 +5399,12 @@ public class ExternalHubService {
       if (isStageDoneStatus(st) && !sv.stage().equals(currentStage)) {
         previousStage = sv.stage();
       }
-      if (explicitFailureStatus(st) && blockedReason.isEmpty() && sv.reason() != null && !sv.reason().isBlank()) {
+      if ("failed".equals(state) && currentStage.equals(sv.stage()) && explicitFailureStatus(st) && blockedReason.isEmpty()
+          && sv.reason() != null && !sv.reason().isBlank()) {
         blockedReason = sanitizePublicText(sv.reason());
       }
     }
-    if (activeClient.isEmpty()) {
+    if ("running".equals(state) && activeClient.isEmpty()) {
       for (ExternalHubModels.StageView sv : stages) {
         if (currentStage.equals(sv.stage())) {
           activeClient = sv.client() == null ? "" : sv.client();
@@ -5191,7 +5456,7 @@ public class ExternalHubService {
           !activeStage.isEmpty()
               && e.stage() != null
               && activeStage.equalsIgnoreCase(e.stage().trim());
-      if (sameStage) {
+      if (sameStage && "running".equals(state) && text(m, "activeAttemptId").equals(e.attemptId())) {
         String evAgent = e.agent() == null ? "" : e.agent().trim();
         String evClient =
             !evAgent.isEmpty() && !"Hub".equalsIgnoreCase(evAgent) ? canonicalAgent(evAgent) : "";
@@ -5224,73 +5489,25 @@ public class ExternalHubService {
       }
     }
 
-    String statusKind;
-    String currentStatus;
-    String nextStep;
-    String nextAnchor;
-    if (decided != null) {
-      boolean approved = "approve".equals(decided.decision());
-      statusKind = approved ? "done" : "fail";
-      currentStatus = approved ? "已同意" : "已驳回";
-      nextStep = approved ? "已完成本人审批，可查看审批记录" : "已驳回当前版本，待修订后重新复核";
-      nextAnchor = "#approval";
-    } else if (budgetPaused) {
-      statusKind = "quota";
-      currentStatus = "预算暂停";
-      blockedReason =
-          budget != null && budget.pauseInfo() != null && budget.pauseInfo().summaryMessage() != null
-              ? budget.pauseInfo().summaryMessage()
-              : "本单软预算余额不足，已暂停下一次模型调用";
-      nextStep =
-          budget != null && budget.pauseInfo() != null && budget.pauseInfo().nextStep() != null && !budget.pauseInfo().nextStep().isBlank()
-              ? budget.pauseInfo().nextStep()
-              : "查看并调整本单软预算后再决定是否恢复";
+    String currentStatus = work.title();
+    String statusKind = work.kind();
+    String nextStep = work.detail();
+    String nextAnchor = switch (state) {
+      case "awaiting-approval", "approved", "rejected" -> "#approval";
+      case "changes-requested", "patch-unready" -> "#review";
+      case "interrupted", "failed", "blocked", "paused" -> "#recoveryPanel";
+      default -> "#timeline";
+    };
+    if (work.reasonCode().startsWith("TOOL_")) {
+      nextAnchor = "#toolAccess";
+    } else if ("BUDGET_PAUSED".equals(work.reasonCode())) {
       nextAnchor = "#budgetPanel";
-    } else if (gateReady) {
-      statusKind = "approval";
-      currentStatus = "待本人审批";
-      nextStep = "核对代码改动与独立复核结论后进行人工审批";
-      nextAnchor = "#approval";
-    } else if ("running".equalsIgnoreCase(state)) {
-      statusKind = "run";
-      currentStatus = "进行中";
-      nextStep = "等待当前阶段输出公开结论与终态回执";
+    }
+    if ("ARCHIVED".equals(work.reasonCode())) {
       nextAnchor = "#timeline";
-    } else if (autonomy != null
-        && autonomy.present()
-        && ("QUOTA_5H".equalsIgnoreCase(autonomy.reasonCode())
-            || "QUOTA_EXHAUSTED".equalsIgnoreCase(autonomy.reasonCode()))) {
-      statusKind = "quota";
-      currentStatus = "限额受阻";
-      blockedReason = firstNonBlank(sanitizePublicText(autonomy.detail()), "遇到五小时额度限额，已暂停");
-      nextStep = "等待额度恢复或查看中断恢复建议";
-      nextAnchor = "#recoveryPanel";
-    } else if ("failed".equalsIgnoreCase(state)
-        || "interrupted".equalsIgnoreCase(state)
-        || "blocked".equalsIgnoreCase(state)) {
-      statusKind = "fail";
-      currentStatus = "关键失败";
-      if (blockedReason.isEmpty() && autonomy != null && autonomy.present()) {
-        blockedReason = sanitizePublicText(autonomy.detail());
-      }
-      nextStep = "查看失败原因与中断恢复诊断，再决定补读或单阶段重试";
-      nextAnchor = "#recoveryPanel";
-    } else if ("changes-requested".equalsIgnoreCase(state)
-        || "changes_requested".equalsIgnoreCase(state)) {
-      statusKind = "quota";
-      currentStatus = "复核需修改";
-      nextStep = "查看复核意见，修订补丁后发起新一轮独立复核";
-      nextAnchor = "#review";
-    } else if ("completed".equalsIgnoreCase(state) || "discussion-complete".equalsIgnoreCase(state)) {
-      statusKind = "done";
-      currentStatus = "已完成";
-      nextStep = "本单已收尾，可按需查阅结论与产物";
-      nextAnchor = "#timeline";
-    } else {
-      statusKind = "handoff";
-      currentStatus = state.isBlank() ? "等待中" : state;
-      nextStep = waitingOn != null && !waitingOn.isBlank() ? ("等待 " + waitingOn + " 继续推进") : "等待后续调度安排";
-      nextAnchor = "#timeline";
+      blockedReason = "";
+    } else if (Set.of("paused", "failed", "interrupted", "blocked").contains(state)) {
+      blockedReason = firstNonBlank(blockedReason, work.detail());
     }
 
     String usageSummary = "暂无已知用量";
@@ -5573,7 +5790,7 @@ public class ExternalHubService {
         resolved,
         singleLedger,
         rawState,
-        detail.autonomy(),
+        detail.control().autonomy(),
         detail.stages(),
         evalEvents,
         decidedState,

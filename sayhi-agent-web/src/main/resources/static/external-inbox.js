@@ -123,8 +123,10 @@
     }
     var map = {
       'human-check': '待人工核查',
+      'tool-approval': '等待本次工具授权',
+      agent: '执行端',
       hub: '本机 Hub 自动调度',
-      codex: 'Codex 调度者',
+      codex: 'Codex 接手',
       claude: 'Claude Code',
       'claude-code': 'Claude Code',
       antigravity: 'Antigravity',
@@ -707,48 +709,18 @@
     }
 
     function itemStatusMeta(item) {
-      var stLow = String(item.state || '').toLowerCase();
-      var autoLow = String(item.autonomyStatus || '').toLowerCase();
-      var decided = item.approvalState === 'approved' || item.approvalState === 'rejected'
-        || stLow === 'approved' || stLow === 'rejected';
-      if (!decided && autoLow === 'paused' && String(item.reasonCode || '').toUpperCase() === 'BUDGET_PAUSED') {
-        return { text: '预算暂停', tone: 'quota', dot: 'dot warn', isBudgetPaused: true };
-      }
-      if (item.canApprove && !item.archived) {
-        return { text: '待本人审批', tone: 'approval', dot: 'dot approval-blue', isPendingApproval: true };
-      }
-      if (item.approvalState === 'approved') {
-        return { text: '已同意', tone: 'done', dot: 'dot ok' };
-      }
-      if (item.approvalState === 'rejected') {
-        return { text: '已驳回', tone: 'fail', dot: 'dot bad' };
-      }
-      if (item.approvalState === 'changes_requested') {
-        return { text: '复核需修改', tone: 'quota', dot: 'dot warn' };
-      }
-      if (item.bucket === 'running') {
-        var st = item.currentStage ? helpers.stageLabel(item.currentStage) + '进行中' : '执行中';
-        return { text: st, tone: 'run', dot: 'dot run' };
-      }
-      if (item.bucket === 'attention' || (item.archived && item.originalBucket === 'attention')) {
-        if (String(item.reasonCode || '').toUpperCase() === 'QUOTA_5H') {
-          return { text: '限额暂停', tone: 'quota', dot: 'dot warn' };
-        }
-        if (item.approvalState === 'review_invalid' && item.autonomyStatus !== 'paused') {
-          return { text: '待有效复核', tone: 'quota', dot: 'dot warn' };
-        }
-        if (item.autonomyStatus === 'paused') {
-          return { text: '已暂停', tone: 'fail', dot: 'dot bad' };
-        }
-        return { text: helpers.statusText(item.state), tone: 'fail', dot: 'dot bad' };
-      }
-      if (isRawWaitingItem(item)) {
-        return { text: 'waiting · 等待后续安排', tone: 'handoff', dot: 'dot warn', isWaiting: true };
-      }
+      // 状态文案和优先级统一由 Hub 输出。前端只选颜色并检查操作权限。
+      if (item.archived) return { text: '已归档', tone: 'done', dot: 'dot ok' };
+      var pending = item.canApprove && item.statusKind === 'approval';
+      var tone = item.statusKind || 'handoff';
+      var dots = { run: 'dot run', done: 'dot ok', fail: 'dot bad' };
       return {
-        text: helpers.statusText(item.state),
-        tone: item.state === 'completed' || item.state === 'discussion-complete' ? 'done' : 'handoff',
-        dot: helpers.dotClass(item.state)
+        text: item.currentStatus || helpers.statusText(item.state),
+        tone: tone,
+        dot: pending ? 'dot approval-blue' : (dots[tone] || 'dot warn'),
+        isPendingApproval: pending,
+        isBudgetPaused: item.reasonCode === 'BUDGET_PAUSED',
+        isWaiting: isRawWaitingItem(item)
       };
     }
 
@@ -1281,7 +1253,7 @@
           return ta === tb ? 0 : (ta < tb ? 1 : -1);
         });
         var act = runningList[0];
-        var detail = stageAndActorText(act.item) || '执行进行中';
+        var detail = act.item.state === 'queued' ? act.item.currentStatus : (stageAndActorText(act.item) || '执行中');
         currentOwner = (act.isChild ? ('子单 ' + (act.item.shortRunId || helpers.short(act.item.runId)) + ' · ') : '') +
           detail + (runningList.length > 1 ? ('（共 ' + helpers.num(runningList.length) + ' 单进行中）') : '');
       } else if (actionables.length && actionables[0].item.canApprove) {
@@ -1297,7 +1269,7 @@
         if (att.isChild) attParts.push('子单 ' + (att.item.shortRunId || helpers.short(att.item.runId)));
         if (att.item.currentStage) attParts.push(helpers.stageLabel(att.item.currentStage) + '环节');
         attParts.push(attMeta.text);
-        if (att.item.approvalState === 'changes_requested' && att.item.reviewModel) {
+        if (att.item.state === 'changes-requested' && att.item.reviewModel) {
           attParts.push('复核模型 ' + att.item.reviewModel);
         }
         currentOwner = attParts.join(' · ');
@@ -1358,24 +1330,12 @@
       if (actionables.length && actionables[0].item.canApprove) {
         nextStep = '在对应原工单核对代码改动与独立复核结论后进行人工审批';
       } else if (runningList.length) {
-        nextStep = '等待当前执行阶段返回终态';
+        nextStep = runningList[0].item.autonomyDetail || '等待当前执行阶段返回终态';
       } else if (actionables.length) {
         var firstAtt = actionables[0].item;
-        if (String(firstAtt.reasonCode || '').toUpperCase() === 'BUDGET_PAUSED') {
-          nextStep = firstAtt.autonomyDetail
-            ? clipText(firstAtt.autonomyDetail, 120)
-            : '本单预算余额不足已暂停，请打开原工单查看差额并调整本单预算后确认恢复';
-        } else if (firstAtt.approvalState === 'changes_requested') {
-          nextStep = '查看独立复核修改意见，修改补丁后重新复核';
-        } else if (firstAtt.approvalState === 'review_invalid') {
-          nextStep = '当前补丁缺少有效独立复核，需完成独立复核后再审批';
-        } else if (String(firstAtt.reasonCode || '').toUpperCase() === 'QUOTA_5H') {
-          nextStep = '遇到五小时限额已暂停，等待重置或切换模型继续';
-        } else if (firstAtt.autonomyStatus === 'paused' && firstAtt.autonomyDetail) {
-          nextStep = clipText(firstAtt.autonomyDetail, 120);
-        } else {
-          nextStep = '打开异常工单查看停下原因，或确认已解决后可撤销归档';
-        }
+        nextStep = firstAtt.autonomyDetail
+          ? clipText(firstAtt.autonomyDetail, 140)
+          : '打开原工单核对停止原因和下一步';
       } else if (rootItem.archived) {
         nextStep = '已归档历史单，可随时打开回看或在需要时恢复原分类';
       } else if (rootItem.approvalState === 'approved' || rootItem.approvalState === 'rejected' ||
@@ -3315,5 +3275,5 @@
     };
   }
 
-  global.SayHiExternalInbox = { create: create };
+  global.SayHiExternalInbox = { create: create, mapWaitingOnLabel: mapWaitingOnLabel };
 })(window);

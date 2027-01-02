@@ -545,6 +545,14 @@ public final class ExternalHubModels {
       Integer expectedVersion,
       String reason) {}
 
+  /** 预算、恢复和队列专用的原始视图，界面状态不作为调度证据。 */
+  public record ControlState(String state, String stage, AutonomyView autonomy) {
+    String budgetStage() {
+      return autonomy != null && autonomy.present() && !autonomy.currentStage().isBlank()
+          ? autonomy.currentStage() : stage;
+    }
+  }
+
   public record RunDetail(
       ProjectView project,
       RunSummary run,
@@ -568,7 +576,13 @@ public final class ExternalHubModels {
       RunOverview overview,
       List<ReviewVersionView> reviewVersions,
       EventWindow eventWindow,
-      List<RevisionRecord> revisions) {
+      List<RevisionRecord> revisions,
+      @com.fasterxml.jackson.annotation.JsonIgnore ControlState control) {
+    public RunDetail {
+      if (control == null) control = new ControlState(run == null ? "" : run.state(),
+          run == null ? "" : run.currentStage(), autonomy);
+    }
+
     public RunDetail(
         ProjectView project,
         RunSummary run,
@@ -615,7 +629,8 @@ public final class ExternalHubModels {
           overview,
           reviewVersions,
           eventWindow,
-          List.of());
+          List.of(),
+          null);
     }
 
     public RunDetail(
@@ -661,7 +676,8 @@ public final class ExternalHubModels {
           null,
           List.of(),
           null,
-          List.of());
+          List.of(),
+          null);
     }
 
     public RunDetail(
@@ -705,7 +721,8 @@ public final class ExternalHubModels {
           null,
           List.of(),
           null,
-          List.of());
+          List.of(),
+          null);
     }
 
     public RunDetail(
@@ -748,7 +765,8 @@ public final class ExternalHubModels {
           null,
           List.of(),
           null,
-          List.of());
+          List.of(),
+          null);
     }
   }
 
@@ -870,7 +888,9 @@ public final class ExternalHubModels {
       String lastCompletedClient,
       String autonomyAction,
       String autonomyDetail,
-      String supersededByRunId) {
+      String supersededByRunId,
+      String currentStatus,
+      String statusKind) {
     public InboxItem(
         String projectId,
         String projectName,
@@ -953,6 +973,8 @@ public final class ExternalHubModels {
           "",
           "",
           "",
+          "",
+          "",
           "");
     }
 
@@ -1019,6 +1041,8 @@ public final class ExternalHubModels {
           false,
           false,
           false,
+          "",
+          "",
           "",
           "",
           "",

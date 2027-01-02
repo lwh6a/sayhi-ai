@@ -736,7 +736,10 @@
     var decided = sit.decided || currentDecision(d);
     var runLow = String((d.run && d.run.state) || '').toLowerCase();
 
-    if (!decided && isDetailBudgetPaused(d)) {
+    if (isDetailArchived(d)) {
+      return { kind: 'archived', label: '已归档', tabPrefix: '[已归档] ', blueDot: false, showApprovalJump: false };
+    }
+    if (!decided && runLow === 'paused' && auto && auto.reasonCode === 'BUDGET_PAUSED') {
       return {
         kind: 'budget_paused',
         label: '预算暂停',
@@ -786,7 +789,7 @@
       autoLow === 'launching' ||
       autoLow === 'queued';
 
-    if (currentVersionValid && !decided && !isReadOnlyOrNonActionable) {
+    if (currentVersionValid && sit.gateReady && !decided && !isReadOnlyOrNonActionable) {
       return {
         kind: 'pending_approval',
         label: '待本人审批',
@@ -799,7 +802,7 @@
     return {
       kind: 'other',
       label: sit.stateLabel || '',
-      tabPrefix: '',
+      tabPrefix: !decided && sit.tone === 'handoff' && sit.stateLabel ? '[' + sit.stateLabel + '] ' : '',
       blueDot: false,
       showApprovalJump: false
     };
@@ -3547,37 +3550,6 @@
     return x && x.decision === 'approve' ? '已同意' : '已驳回';
   }
 
-  function mapWaitingLabel(raw) {
-    if (!raw) return '';
-    var s = String(raw).trim();
-    var low = s.toLowerCase();
-    var map = {
-      user: '等你人工审批',
-      human: '等你人工审批',
-      approval: '等你人工审批',
-      awaiting_user: '等你人工审批',
-      awaiting_approval: '等你人工审批',
-      'awaiting-approval': '等你人工审批',
-      none: '无需等待（当前已结束）',
-      done: '无需等待（当前已结束）',
-      completed: '无需等待（当前已结束）',
-      finished: '无需等待（当前已结束）',
-      codex: 'Codex 调度者',
-      hub: '本机 Hub 自动调度',
-      claude: 'Claude Code',
-      'claude-code': 'Claude Code',
-      antigravity: 'Antigravity',
-      agy: 'Antigravity',
-      mcode: 'MiniMax Code',
-      kimi: 'Kimi',
-      glm: 'GLM 独立复核',
-      review: '独立复核',
-      develop: '开发执行',
-      design: '设计阶段'
-    };
-    return map[low] || s;
-  }
-
   function findActiveChildRun(d, aggregate, evList) {
     if (!hasAggregate(aggregate)) return null;
     var curRunId = (d && d.run && d.run.runId) || '';
@@ -3792,144 +3764,32 @@
     var run = d.run || {};
     var auto = d.autonomy && d.autonomy.present ? d.autonomy : null;
     var decided = currentDecision(d);
-    var budgetPaused = !decided && isDetailBudgetPaused(d);
-    var gateReady = !!(d.gate && d.gate.ready && !decided && !budgetPaused && d.readOnlyProject !== true && !isDetailArchived(d));
-    var runState = decided ? (decided.decision === 'approve' ? 'approved' : 'rejected') : (run.state || '');
-    var runLow = String(runState || '').toLowerCase();
-    var autoLow = auto ? String(auto.status || '').toLowerCase() : '';
-    var hasQuota5h = !!(auto && isQuota5h(auto.reasonCode));
-    var stages = d.stages || [];
-    var activeStage = null, latestFailReason = '', reviewPending = false, stageFail = false;
-    for (var i = 0; i < stages.length; i += 1) {
-      var st = stages[i];
-      if (isQuota5h(st.reasonCode)) hasQuota5h = true;
-      if (isRunningState(st.status)) activeStage = st;
-      if (st.stage === 'review' && String(st.status || '').toLowerCase() === 'pending') reviewPending = true;
-      if (isFailState(st.status)) {
-        stageFail = true;
-        if (st.reason) latestFailReason = label(STAGE_LABEL, st.stage) + '：' + st.reason;
-      }
-    }
-    for (var j = 0; j < evList.length; j += 1) {
-      if (isQuotaFailEvent(evList[j]) || isQuotaSwitchEvent(evList[j])) {
-        hasQuota5h = true;
-        break;
-      }
-    }
-
-    var activeLocal = (!decided && !gateReady && !activeStage) ? findActiveLocalAttempt(d, evList) : null;
-    var activeChild = (!decided && !gateReady && !activeStage && !activeLocal)
-      ? findActiveChildRun(d, aggregate, evList) : null;
-    var mainRunning = isRunningState(runState) || (auto && isRunningState(auto.status)) || !!activeStage || !!activeLocal;
-    var pauseRaw = auto ? String(auto.pauseReason || auto.detail || '') : '';
-    var staleChanges = !stageFail && runLow === 'patch-unready' && reviewPending &&
-      !(d.review && d.review.present) && autoLow === 'paused' && !isQuota5h(auto.reasonCode) &&
-      !/QUOTA_5H|五小时限额|5[- ]?hour\s+quota/i.test(pauseRaw) && /\bCHANGES_REQUESTED\b|需修改/i.test(pauseRaw);
-    var isPaused = !mainRunning && !activeChild && !staleChanges && (runLow === 'paused' || autoLow === 'paused');
-    var mainFailed = !mainRunning && !activeChild && (isFailState(runState) || !!(auto && isFailState(auto.status)));
-    var mainAwaitingUser = gateReady || runLow === 'awaiting_user' || runLow === 'awaiting_approval' || runLow === 'awaiting-approval';
-
-    var stateLabel = statusText(runState);
-    var tone = 'handoff';
-    if (decided) {
-      tone = decided.decision === 'approve' ? 'done' : 'fail';
-    } else if (budgetPaused) {
-      tone = 'quota';
-      stateLabel = '预算暂停';
-    } else if (gateReady) {
-      tone = 'approval';
-      stateLabel = '待本人审批';
-    } else if (mainRunning) {
-      tone = 'run';
-      if (activeStage) stateLabel = label(STAGE_LABEL, activeStage.stage) + '进行中';
-      else if (activeLocal && activeLocal.stage) stateLabel = label(STAGE_LABEL, activeLocal.stage) + '进行中';
-      else if (!isRunningState(runState)) stateLabel = '进行中';
-    } else if (activeChild) {
-      tone = 'run';
-      stateLabel = '进行中';
-    } else if (mainAwaitingUser) {
-      tone = 'approval';
-      stateLabel = '待本人审批';
-    } else if (mainFailed) {
-      tone = 'fail';
-      if (auto && isFailState(auto.status) && !isFailState(runState)) stateLabel = statusText(auto.status);
-    } else if (isPaused) {
-      if (/\bCHANGES_REQUESTED\b|需修改/i.test(pauseRaw)) {
-        tone = 'quota';
-        stateLabel = '复核需修改';
-      } else if (auto && isQuota5h(auto.reasonCode)) {
-        tone = 'quota';
-        stateLabel = '因限额暂停';
-      } else {
-        tone = 'handoff';
-        stateLabel = '已暂停';
-      }
-    } else if (isDoneState(runState)) {
-      tone = 'done';
-    } else if (runLow === 'patch-unready' || runLow === 'changes_requested' || runLow === 'changes-requested' || runLow === 'needs_changes') {
-      tone = 'quota';
-      if (staleChanges) stateLabel = '等待独立复核';
-    } else if (runLow === 'waiting') {
-      stateLabel = '待后续安排';
-    }
-
-    var waitingRaw = d.waitingOn || (auto && auto.waitingOn) || '';
-    var statusLead = '';
-    var statusDesc = '';
-    if (decided) {
-      statusDesc = decided.decision === 'approve' ? '已同意当前补丁，记录已保存' : '已驳回当前补丁，需修改后重审';
-    } else if (budgetPaused) {
-      statusLead = '';
-      statusDesc = '本单余额不足，已暂停下一次模型调用（差额与待完成步骤见下方预算卡片）';
-    } else if (gateReady) {
-      statusDesc = '补丁与独立复核已就绪，请核对后决定';
-    } else if (activeStage) {
-      statusLead = '正在执行：';
-      var actActor = activeStage.client ? agentName(activeStage.client) : label(STAGE_LABEL, activeStage.stage);
-      statusDesc = actActor + (activeStage.model ? '（' + activeStage.model + '）' : '') +
-        (activeStage.stage ? ' · ' + label(STAGE_LABEL, activeStage.stage) + '阶段' : '');
-    } else if (activeLocal) {
-      statusLead = '正在执行：';
-      var locActor = activeLocal.agent ? agentName(activeLocal.agent) : '外部 CLI';
-      statusDesc = locActor + (activeLocal.model ? '（' + activeLocal.model + '）' : '') +
-        (activeLocal.stage ? ' · ' + label(STAGE_LABEL, activeLocal.stage) + '阶段' : '');
-    } else if (mainRunning) {
-      statusLead = '正在执行：';
-      statusDesc = label(STAGE_LABEL, run.currentStage) + '阶段';
-    } else if (activeChild) {
-      statusLead = '正在执行：';
-      var cParts = [];
-      var cWho = activeChild.agent ? agentName(activeChild.agent) : '';
-      if (activeChild.role && cWho) cParts.push(activeChild.role + ' · ' + cWho);
-      else if (cWho) cParts.push(cWho);
-      else if (activeChild.role) cParts.push(activeChild.role);
-      if (activeChild.stage) cParts.push(label(STAGE_LABEL, activeChild.stage) + '阶段');
-      if (activeChild.title) cParts.push(activeChild.title);
-      if (activeChild.model) cParts.push(activeChild.model);
-      statusDesc = cParts.join(' · ') + (activeChild.count > 1 ? '（共 ' + num(activeChild.count) + ' 个运行中）' : '');
-    } else if (mainFailed) {
-      statusDesc = '执行已停下，需排查或重新发起';
-    } else if (isPaused) {
-      statusLead = '下一步：';
-      statusDesc = humanizeAutoReason(auto) || '自动调度已暂停，等待后续安排';
-    } else if (runLow === 'discussion-complete') {
-      statusDesc = '纯讨论已收尾，无代码补丁，无需审批';
-    } else if (runLow === 'patch-unready') {
-      if (staleChanges) statusLead = '下一步：';
-      statusDesc = staleChanges ? '等待独立复核当前补丁' : '需当前补丁的独立复核通过后方可审批';
-    } else if (isDoneState(runState)) {
-      statusDesc = '本工单已收尾';
-    } else if (waitingRaw) {
-      var mapped = mapWaitingLabel(waitingRaw).replace(/^(?:等待|等你|无需等待[（(]?)/, '').replace(/[）)]$/, '');
-      statusLead = '下一步：';
-      statusDesc = mapped || mapWaitingLabel(waitingRaw);
-    } else {
-      statusLead = '下一步：';
-      statusDesc = '交由调度者安排';
+    var overview = d.overview || {};
+    var archived = isDetailArchived(d);
+    var runState = run.state || '';
+    var tone = archived ? 'done' : (overview.statusKind || 'handoff');
+    var stateLabel = archived ? '已归档' : (overview.currentStatus || statusText(runState));
+    var gateReady = !!(tone === 'approval' && d.gate && d.gate.ready && !d.gate.blocked && !decided &&
+      d.readOnlyProject !== true && !archived);
+    var hasQuota5h = !!(!archived && runState === 'paused' && auto && isQuota5h(auto.reasonCode));
+    var waitingFor = !archived && !decided && d.waitingOn && window.SayHiExternalInbox
+      ? window.SayHiExternalInbox.mapWaitingOnLabel(d.waitingOn, agentName, gateReady) : '';
+    var statusLead = waitingFor ? waitingFor + ' · ' : '';
+    var statusDesc = archived ? '可查阅历史记录' : (overview.nextStep || '');
+    var activeLocal = null;
+    var activeChild = null;
+    if (!archived && !decided && runState === 'running') {
+      var actor = overview.activeClient ? agentName(overview.activeClient) : '';
+      if (actor) statusDesc = actor + (overview.activeModel ? ' · ' + overview.activeModel : '') +
+        ' · ' + label(STAGE_LABEL, run.currentStage);
+      else activeLocal = findActiveLocalAttempt(d, evList);
+    } else if (!archived && !decided && !gateReady) {
+      // 关联单的活动只作为补充，不能覆盖当前单的状态。
+      activeChild = findActiveChildRun(d, aggregate, evList);
     }
 
     var otherReadyRun = null;
-    if (!gateReady && hasAggregate(aggregate)) {
+    if (!archived && !gateReady && hasAggregate(aggregate)) {
       for (var r = 0; r < (aggregate.runs || []).length; r += 1) {
         var ar = aggregate.runs[r];
         if (!ar || !ar.run || ar.run.runId === run.runId) continue;
@@ -3940,13 +3800,7 @@
       }
     }
 
-    var activeFailNote = '';
-    if (tone === 'fail') {
-      var autoHuman = humanizeAutoReason(auto);
-      if (autoHuman) activeFailNote = autoHuman;
-      else if (latestFailReason) activeFailNote = latestFailReason;
-      else if (d.gate && d.gate.problems && d.gate.problems.length) activeFailNote = d.gate.problems[0];
-    }
+    var activeFailNote = tone === 'fail' ? overview.blockedReason || '' : '';
 
     return {
       runState: runState,
