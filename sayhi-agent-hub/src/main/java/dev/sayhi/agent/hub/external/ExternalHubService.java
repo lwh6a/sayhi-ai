@@ -1905,11 +1905,31 @@ public class ExternalHubService {
           boolean nativeReceipt = "native-review".equals(source);
           boolean claudeNative = nativeReceipt && "CLAUDE_CODE".equals(runtime);
           boolean agyNative = nativeReceipt && "ANTIGRAVITY".equals(runtime);
-          int turns = claudeNative ? exactInt(n, "turns", -1) : n.path("turns").asInt(-1);
-          int tools = claudeNative ? exactInt(n, "tools", -1) : n.path("tools").asInt(-1);
-          int denied = claudeNative ? exactInt(n, "denied", -1) : n.path("denied").asInt(-1);
-          int exitCode = claudeNative ? exactInt(n, "exitCode", -1) : n.path("exitCode").asInt(-1);
-          int blocking = claudeNative ? exactInt(n, "blocking", -1) : n.path("blocking").asInt(0);
+          boolean codexNative = nativeReceipt && "CODEX_CLI".equals(runtime);
+          boolean strictNative = claudeNative || codexNative;
+          if (codexNative) {
+            boolean verified = false;
+            try {
+              // 列表可能使用补丁统计缓存，授权时始终核对当前文件的真实字节。
+              if (verifiedPatchPath != null && patch != null) {
+                String actualPatchSha = sha256(readBytes(verifiedPatchPath));
+                verified = actualPatchSha.equals(patchSha)
+                    && actualPatchSha.equals(patch.sha256())
+                    && CodexReviewEvidence.verifies(
+                        manifest, n, bytes, actualPatchSha, actualReviewSha);
+              }
+            } catch (RuntimeException ignored) {
+              verified = false;
+            }
+            if (!verified) {
+              problems.add("Codex 独立复核未获当前补丁授权，或原生证据与清单、回执不一致");
+            }
+          }
+          int turns = strictNative ? exactInt(n, "turns", -1) : n.path("turns").asInt(-1);
+          int tools = strictNative ? exactInt(n, "tools", -1) : n.path("tools").asInt(-1);
+          int denied = strictNative ? exactInt(n, "denied", -1) : n.path("denied").asInt(-1);
+          int exitCode = strictNative ? exactInt(n, "exitCode", -1) : n.path("exitCode").asInt(-1);
+          int blocking = strictNative ? exactInt(n, "blocking", -1) : n.path("blocking").asInt(0);
           review =
               new ExternalHubModels.ReviewView(
                   true,
@@ -1927,14 +1947,14 @@ public class ExternalHubService {
                   reviewSha,
                   text(n, "receivedAt"),
                   source);
-          // 旧调度导入与旧 agy 原生规则不变；Claude 只接受本机 native-review，绝不放宽外部导入。
+          // Claude 和 Codex 仅接受本机原生复核，保留原有调度导入规则。
           if (!schedulerReceipt && !nativeReceipt) {
             problems.add("回执来源不可信");
           }
           if (schedulerReceipt && !"ANTIGRAVITY".equals(runtime)) {
             problems.add("调度导入回执 runtime 非 ANTIGRAVITY");
           }
-          if (nativeReceipt && !agyNative && !claudeNative) {
+          if (nativeReceipt && !agyNative && !strictNative) {
             problems.add("本机回执 runtime 不受信任");
           }
           if (!UUID_RE.matcher(sessionId).matches()) {
@@ -1967,9 +1987,9 @@ public class ExternalHubService {
             problems.add("回执归属项目或工单与当前清单错配（HANDOFF_MISMATCH）");
           }
           if (nativeReceipt) {
-            // 本机回执与当前清单逐项对应；Claude 额外绑定项目、run、attempt、显式请求模型和独立会话。
+            // 严格原生回执额外绑定项目、run、attempt、指定模型和独立会话。
             JsonNode rs = manifest.path("stages").path("review");
-            String expectedClient = claudeNative ? "claude" : "agy";
+            String expectedClient = codexNative ? "codex" : (claudeNative ? "claude" : "agy");
             if (!"done".equals(text(rs, "status"))) {
               problems.add("清单复核阶段未完成");
             }
@@ -2005,27 +2025,28 @@ public class ExternalHubService {
                 }
               }
             }
-            if (claudeNative) {
+            if (strictNative) {
+              String label = codexNative ? "Codex" : "Claude";
               String attemptId = text(n, "attemptId");
-              if (!"claude".equals(text(n, "agent"))) {
-                problems.add("Claude 回执 agent 非 claude");
+              if (!expectedClient.equals(text(n, "agent"))) {
+                problems.add(label + " 回执 agent 非 " + expectedClient);
               }
               if (text(manifest, "projectId").isBlank()
                   || !text(manifest, "projectId").equals(text(n, "projectId"))
                   || text(manifest, "runId").isBlank()
                   || !text(manifest, "runId").equals(text(n, "runId"))) {
-                problems.add("Claude 回执未绑定当前项目与 run");
+                problems.add(label + " 回执未绑定当前项目与 run");
               }
               if (!UUID_RE.matcher(attemptId).matches()
                   || !attemptId.equals(text(rs, "attemptId"))) {
-                problems.add("Claude 回执 attempt 与本轮清单不一致");
+                problems.add(label + " 回执 attempt 与本轮清单不一致");
               }
               String requestedModel = text(n, "requestedModel");
               if (requestedModel.isBlank() || !requestedModel.equals(model)) {
-                problems.add("Claude 回执真实模型与显式请求模型不一致");
+                problems.add(label + " 回执真实模型与显式请求模型不一致");
               }
               if (!isExactInt(n, "blocking") || blocking < 0) {
-                problems.add("Claude 回执缺少真实阻断项计数");
+                problems.add(label + " 回执缺少真实阻断项计数");
               }
               if (!isExactInt(rs, "exitCode")) {
                 problems.add("清单复核阶段退出码非真实整数");
@@ -2034,7 +2055,8 @@ public class ExternalHubService {
                 Set<String> reusedStages = new java.util.LinkedHashSet<>();
                 for (String earlier : List.of("design", "develop")) {
                   String earlierSession = text(manifest.path("stages").path(earlier), "sessionId");
-                  if (sessionId.equals(earlierSession)) {
+                  if (sessionId.equals(earlierSession)
+                      || (codexNative && sessionId.equalsIgnoreCase(earlierSession))) {
                     reusedStages.add(earlier);
                   }
                 }
@@ -2050,13 +2072,14 @@ public class ExternalHubService {
                   for (ExternalHubModels.EventView ev : history) {
                     String evStage = stageOf(ev);
                     if (("design".equals(evStage) || "develop".equals(evStage))
-                        && sessionId.equals(ev.sessionId())) {
+                        && (sessionId.equals(ev.sessionId())
+                            || (codexNative && sessionId.equalsIgnoreCase(ev.sessionId())))) {
                       reusedStages.add(evStage);
                     }
                   }
                 }
                 for (String earlier : reusedStages) {
-                  problems.add("Claude 复核复用了本任务" + earlier + "会话");
+                  problems.add(label + " 复核复用了本任务" + earlier + "会话");
                 }
               }
             }
