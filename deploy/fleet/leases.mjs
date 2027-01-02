@@ -9,6 +9,7 @@ function valid(device, body, action) {
 }
 
 // 正在执行或待核对的工单即使租约过期也占用本机和相应写范围。
+// SH-47. 未指定设备的工单由主槽位 pro 优先领取，仅确认 pro 离线超过 60 秒才放开备用领取。
 const claimSql = `
   UPDATE fleet_jobs
   SET status = 'leased', device = ?1, attempt = ?2,
@@ -19,6 +20,10 @@ const claimSql = `
       AND (j.status = 'queued' OR (j.status = 'leased' AND j.lease_until <= unixepoch()))
       AND j.target IN ('', d.device) AND j.base = ?3 AND d.base = j.base
       AND d.seen >= unixepoch() - 60 AND d.busy = 0
+      AND (j.target <> '' OR d.device = 'pro' OR EXISTS (
+        SELECT 1 FROM fleet_devices p
+        WHERE p.device = 'pro' AND p.seen > 0 AND unixepoch() - p.seen > 60
+      ))
       AND EXISTS (SELECT 1 FROM json_each(d.capabilities) WHERE value = j.kind)
       AND NOT EXISTS (
         SELECT 1 FROM fleet_jobs a
