@@ -127,6 +127,30 @@ export type Artifact = {
   createdAt: string;
 };
 
+// 只保留可公开比较的派发参数，原始指令、执行路径与会话凭据不进入快照。
+export type AttemptConfig = {
+  attemptId: string;
+  ordinal: number;
+  startedAt: string;
+  previousAttemptId: string;
+  trigger: string;
+  baseline: string;
+  configVersion: string;
+  patchSha256?: string;
+  role: string;
+  client: string;
+  model: string;
+  permissions: string;
+  quotaPolicy: boolean;
+  split: boolean;
+};
+
+export function snapshotModel(model: string): string {
+  if (model.length > 96 || /\s/.test(model)) return '';
+  const safe = /^(?:gemini-\d+(?:\.\d+)?(?:-(?:neon|carbon|flash|pro|preview))?|(?:minimax\/)?MiniMax-M\d+(?:\.\d+)?|(?:gpt-|kimi-k|glm-?|qwen|deepseek-v)\d+(?:[.-]\d+)?|claude-(?:opus|sonnet|haiku)-\d+(?:[.-]\d+)?|doubao-seed-evolving)(?:-(?:codex|pro|fast|thinking|flash|plus|medium|low|xhigh|high|max|preview|\d{2,8})){0,6}$/i;
+  return safe.test(model) ? model : '';
+}
+
 export type Manifest = {
   version: number;
   namespace: string;
@@ -142,6 +166,8 @@ export type Manifest = {
   updatedAt: string;
   activeAttemptId: string;
   attemptSeq: number;
+  attemptConfigs?: AttemptConfig[];
+  reportedModels?: Record<string, string>;
   pid: number;
   stages: Record<string, StageState>;
   artifacts: Artifact[];
@@ -444,6 +470,13 @@ export function loadManifest(projectId: string, runId: string): Manifest | undef
   const m = readJson<Manifest>(manifestFile(projectId, runId));
   if (!m || m.projectId !== projectId || m.runId !== runId || typeof m.stages !== 'object') return undefined;
   return m;
+}
+
+// 只采集客户端实际输出的模型名。按尝试号关联，晚到的原会话收口不依赖阶段当前指针。
+export function recordReportedModel(m: Manifest, attemptId: string, value: string): void {
+  if (!m.attemptConfigs?.some(item => item.attemptId === attemptId)) return;
+  const observed = snapshotModel(value);
+  if (observed && !m.reportedModels?.[attemptId]) (m.reportedModels ??= {})[attemptId] = observed;
 }
 
 export function saveManifest(m: Manifest): void {

@@ -35,6 +35,8 @@ import {
   removeFile,
   runUrl,
   saveManifest,
+  snapshotModel,
+  recordReportedModel,
   saveProject,
   saveProjectBinding,
   saveSessionBinding,
@@ -1285,6 +1287,37 @@ async function cmdRunStart(args: Args): Promise<void> {
     }
     const previousStageSessionId = st.sessionId;
     const now = new Date().toISOString();
+    if (autonomous) {
+      // 在覆盖阶段指针前保存同阶段的前驱。与启动标记同一份原子写入，重启无需另发请求。
+      const history = manifest.attemptConfigs ??= [];
+      if (history.some(item => item.attemptId === attemptId)) fail('执行尝试已有配置快照，拒绝重复发起');
+      const role = revisionRound >= 2 && stage === 'develop' ? 'revision' : stage;
+      let permissions = 'unknown';
+      if (stage === 'review' || (stage === 'design' && client === 'agy')) permissions = 'no-tools';
+      if (stage === 'design' && client === 'claude') permissions = 'client-default';
+      if (stage === 'design' && client === 'mcode') permissions = 'lightweight';
+      if (designPlainRetry) permissions = 'plain-text';
+      if (stage === 'develop') permissions = client === 'mcode' ? 'smart' : 'workspace-edit';
+      const model = snapshotModel(requestedModel ?? '');
+      const quotaPolicy = proc.env.SAYHI_HUB_QUOTA_FAILOVER === '1';
+      const split = !!splitPlan;
+      // 版本可区分两个不可公开的请求值，只保存摘要和经过白名单处理的名称。
+      const configVersion = digest(JSON.stringify(['v1', role, client, requestedModel, permissions, quotaPolicy, split]));
+      const boundBase = opt(args, 'bound-base') ?? '';
+      const registeredBase = (worktree ?? loadWorktree(projectId, runId))?.baseRevision;
+      const baseline = [registeredBase ?? '', boundBase].find(value => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value)) ?? '';
+      const prior = history.slice().reverse().find(item => item.role === role);
+      const previousAttemptId = UUID_RE.test(st.attemptId) ? st.attemptId : prior?.attemptId ?? '';
+      const patch = stage === 'review' ? latestArtifact(manifest, 'patch')?.sha256 ?? '' : '';
+      const patchSha256 = /^[a-f0-9]{64}$/.test(patch) ? patch : '';
+      const newReview = stage === 'review' && patchSha256 && prior && prior.patchSha256 !== patchSha256;
+      let trigger = previousAttemptId ? 'retry' : 'initial';
+      if (isFreshRevisionDevelop || newReview) trigger = 'revision';
+      if (designPlainRetry) trigger = 'read-denied';
+      if (quotaFailover) trigger = 'quota';
+      history.push({ attemptId, ordinal: manifest.attemptSeq + 1, startedAt: now, previousAttemptId, patchSha256,
+        trigger, baseline, configVersion, role, client, model, permissions, quotaPolicy, split });
+    }
     manifest.attemptSeq += 1;
     manifest.activeAttemptId = attemptId;
     manifest.pid = proc.pid;
@@ -1487,6 +1520,7 @@ async function cmdRunStart(args: Args): Promise<void> {
           (outcome.status === 'failed' && !dispatchedNoTerminal)
         ? 'failed'
         : 'interrupted';
+    recordReportedModel(manifest, attemptId, outcome.observedModel ?? '');
     st.model = outcome.model;
     st.sessionId = outcome.sessionId;
     st.endedAt = new Date().toISOString();
@@ -2461,6 +2495,10 @@ function cmdAutonomyReconcile(args: Args, project: ProjectRecord, runId: string)
       if (needsSync) {
         st.status = nextStatus;
         if (attemptId && (!st.attemptId || !stMatchesAttempt)) st.attemptId = attemptId;
+        if (latestTerminal.provenance === 'live' && latestTerminal.nativeSession && latestTerminal.sessionId &&
+            latestTerminal.attemptId === attemptId && latestTerminal.source.startsWith('cli:')) {
+          recordReportedModel(manifest, attemptId, latestTerminal.model);
+        }
         if (latestTerminal.model && (!st.model || !stMatchesAttempt)) st.model = latestTerminal.model;
         if (latestTerminal.sessionId && (!st.sessionId || !stMatchesAttempt)) st.sessionId = latestTerminal.sessionId;
         else if (!stMatchesAttempt) st.sessionId = '';
@@ -4242,6 +4280,7 @@ async function runSplitReviewAttempt(c: SplitRunContext): Promise<void> {
     && lastOutcome?.quotaExhausted === true;
   if (exhausted) failure = '当前复核分片遇到供应商额度耗尽，已停止，未登记审批回执';
   st.status = completed ? 'done' : interrupted ? 'interrupted' : 'failed';
+  recordReportedModel(c.manifest, c.attemptId, lastOutcome?.observedModel ?? '');
   st.model = lastOutcome?.model ?? '';
   st.sessionId = lastOutcome?.sessionId ?? '';
   st.endedAt = new Date().toISOString();

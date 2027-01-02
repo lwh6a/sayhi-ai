@@ -7881,6 +7881,59 @@
     return count ? '另有 ' + num(count) + ' 条未上报用量，未计入合计。' : '';
   }
 
+  // 只在展开时请求当前工单的历史配置。不会从今天的调度路由反推历史。
+  function attemptConfigPanel(run) {
+    var panel = el('details');
+    panel.appendChild(el('summary', 'drawer-title', '每次派发的配置与实际模型'));
+    var body = panel.appendChild(el('div', 'attempt-config-body'));
+    var roles = { design: '设计', develop: '开发', revision: '修订', review: '独立复核' };
+    var triggers = { initial: '首次', quota: '限额接续', retry: '重试', revision: '退回修订', 'read-denied': '拒权接续' };
+    var modes = { 'no-tools': '禁用工具', lightweight: '轻量单步设计',
+      'plain-text': '纯文本禁工具', 'client-default': '客户端默认', smart: '智能权限', 'workspace-edit': '隔离编辑' };
+    var labels = { role: '角色', client: '客户端', model: '请求模型', permissions: '工具权限',
+      quotaPolicy: '限额策略', split: '分片方式', baseline: 'Git 基线' };
+    var request = 0;
+    async function refreshConfigs() {
+      if (!panel.open) return;
+      var current = ++request;
+      if (!body.hasChildNodes()) body.textContent = '正在读取本工单配置…';
+      try {
+        var path = '/api/external/projects/' + encodeURIComponent(run.projectId) +
+          '/runs/' + encodeURIComponent(run.runId) + '/attempt-configs';
+        var rows = await api(path, { cache: 'no-store' });
+        if (!panel.isConnected || current !== request) return;
+        if (!rows.length) {
+          body.textContent = '本工单尚无派发快照。旧记录不按当前配置补填。';
+          return;
+        }
+        var seen = new Map();
+        var values = rows.map(function (row, i) {
+          var prev = row.previousAttemptId ? seen.get(row.previousAttemptId) : rows[i - 1];
+          var changed = prev && Object.keys(labels).filter(function (k) { return row[k] !== prev[k]; });
+          var diff = prev ? '对比第 ' + prev.ordinal + ' 次 · ' +
+            (changed.length ? changed.map(function (k) { return labels[k]; }).join('、') + '变化' :
+              row.configVersion === prev.configVersion ? '配置相同' : '配置摘要变化') :
+            row.previousAttemptId ? '前驱无快照' : '首份快照';
+          seen.set(row.attemptId, row);
+          return [
+            '第 ' + row.ordinal + ' 次 · ' + (roles[row.role] || '未知') + ' · ' + shortTime(row.startedAt),
+            (triggers[row.trigger] || '未知') + ' · ' + short(row.attemptId),
+            agentName(row.client) + ' · ' + (row.model || '未知'),
+            row.reportedModel || '未知',
+            (modes[row.permissions] || '未知') + (row.quotaPolicy ? ' · 可切换' : '') + (row.split ? ' · 分片' : ''),
+            short(row.configVersion) + ' · ' + (short(row.baseline) || '基线未知'), diff
+          ];
+        });
+        body.replaceChildren(table(['尝试', '发起原因', '请求', '终态报告', '策略', '配置版本 · Git', '变化'], values.reverse()));
+      } catch (_) {
+        if (current === request) body.textContent = '无法读取快照，收起后可重新打开。';
+      }
+    }
+    panel.addEventListener('toggle', refreshConfigs);
+    return { panel: panel, refresh: refreshConfigs };
+  }
+
+  var configPanel = null;
   function renderStages(d) {
     var meta = qs('stagesMeta');
     var ledger = d && d.usage && d.usage.ledger;
@@ -7899,6 +7952,20 @@
       }
     }
     var body = qs('stages').querySelector('.body');
+    if (!body) return;
+    if (d.run && d.run.projectId && d.run.runId) {
+      var key = d.run.projectId + '/' + d.run.runId;
+      var version = JSON.stringify([d.run.updatedAt, d.stages]);
+      if (!configPanel || configPanel.key !== key || !configPanel.panel.isConnected) {
+        if (configPanel) configPanel.panel.remove();
+        configPanel = attemptConfigPanel(d.run);
+        configPanel.key = key;
+        body.before(configPanel.panel);
+      } else if (configPanel.version !== version) {
+        configPanel.refresh();
+      }
+      configPanel.version = version;
+    }
     var designResume = deriveDesignReadDeniedSummary(d, null);
     var sig = JSON.stringify([d.stages, ledgerSig(d.usage && d.usage.ledger), d.eventsTotal, codexSourceText(d), designResume]);
     renderIfChanged('stages', sig, body, function (node) {

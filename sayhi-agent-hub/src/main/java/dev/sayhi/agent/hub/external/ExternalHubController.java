@@ -206,6 +206,16 @@ public class ExternalHubController {
     return autonomyService == null ? base : autonomyService.enrichDetail(base, after);
   }
 
+  @GetMapping("/api/external/projects/{projectId}/runs/{runId}/attempt-configs")
+  public List<ExternalAttemptConfig> attemptConfigs(
+      HttpServletRequest request, @PathVariable String projectId, @PathVariable String runId) {
+    guard(request);
+    service.requireQueueProjectAccess(projectId);
+    var manifest = service.readManifestReadOnly(projectId, runId);
+    if (manifest == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "工单不可读");
+    return ExternalAttemptConfig.history(manifest);
+  }
+
   /** 统一中断恢复操作：只读回查原会话 / 补读原生终态收口 / 经确认的单阶段风险重试。 */
   @PostMapping("/api/external/projects/{projectId}/runs/{runId}/recovery")
   public ExternalHubModels.RecoveryActionResult recover(

@@ -25,6 +25,8 @@ export type Emit = (e: { type: string; title: string; body: string }) => void;
 
 export type Outcome = {
   status: 'succeeded' | 'failed' | 'unknown';
+  /** 仅记录实际原生流里可信的模型字段，失败终态同样可用。 */
+  observedModel?: string;
   exitCode: number | null;
   sessionId: string;
   model: string;
@@ -2225,6 +2227,8 @@ export function runClient(l: Launch, emit: Emit): Promise<Outcome> {
         exitCode,
         sessionId: st.sessionId,
         model: st.model,
+        observedModel: !st.modelConflict && !st.sessionConflict && st.sessionId
+          ? st.resultModel || st.assistantModel || st.initModel : '',
         tokens: st.tokens,
         usage: st.usage,
         terminal: st.terminal,
