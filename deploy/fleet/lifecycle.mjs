@@ -17,7 +17,7 @@ async function matchJob(job, catalog, device) {
   return row
 }
 
-export async function describeJob(job, catalog, device) {
+export async function describeJob(job, catalog, device, hub) {
   if (!job) return {label: '待核对', detail: '缺少云端记录。', href: ''}
   const row = await matchJob(job, catalog, device)
   const show = (label, detail) => ({label, detail, href: row ? '#' + row.id : ''})
@@ -45,10 +45,22 @@ export async function describeJob(job, catalog, device) {
   }
   if (row.state === 'paused') return show('已暂停', '请核对当前阶段的回执。')
   if (row.state === 'approved') {
-    if (typeof row.commit === 'string' && /^[a-f0-9]{40}$/.test(row.commit)) {
-      return show('主线已发布', '本人已同意，云端部署版本需单独核对。')
+    const validCommit = value => typeof value === 'string' && value.length === 40
+      && Array.from(value).every(char => '0123456789abcdef'.includes(char))
+    const commit = row.commit
+    if (!validCommit(commit)) {
+      return show('已同意', '主线提交尚未确认，发布信息可能同步滞后。请在下次同步后刷新原工单核对。云端部署状态未知。')
     }
-    return show('已同意', '主线提交尚未确认。')
+
+    const detail = '本人已同意，主线已发布提交 ' + commit.slice(0, 12) + '。主线发布与云端部署相互独立。'
+    const source = hub?.source
+    if (hub?.platform !== 'cloudflare' || !validCommit(source)) {
+      return show('主线已发布', detail + '云端部署状态未知，请核对云端构建提交。')
+    }
+    if (source === commit) {
+      return show('主线已发布', detail + '云端构建与该提交一致。')
+    }
+    return show('主线已发布', detail + '云端构建提交不同，可能存在后续提交，无法据此判断部署成败。')
   }
   if (row.canDecide === true) return show('待本人审批', '请打开原工单核对代码变更和复核结论。')
   if (row.active || row.bucket === 'running') {
