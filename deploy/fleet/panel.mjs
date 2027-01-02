@@ -21,6 +21,27 @@ function element(tag, text, className = '') {
   return node
 }
 
+// 版本只来自本次云端响应。设备基线和工单的提交号不能说明线上运行的版本。
+function cloud(hub) {
+  const panel = element('section', '', 'sh-hub')
+  panel.append(element('strong', 'Cloudflare Hub'), element('small', '云端队列 · 一次启动许可'))
+  const fields = [
+    ['运行版本', hub?.versionId], ['版本创建时间', hub?.createdAt],
+    ['构建提交', hub?.source], ['部署包摘要', hub?.digest]
+  ]
+  const details = element('details')
+  details.append(element('summary', '查看完整版本信息'))
+  for (const [label, raw] of fields) {
+    const value = typeof raw === 'string' && raw.trim() ? raw : '未报告'
+    const short = label === '版本创建时间' && Number.isFinite(Date.parse(value))
+      ? new Date(value).toLocaleString('zh-CN', {hour12: false}) : value.slice(0, 12)
+    panel.append(element('small', label + '　' + short))
+    if (value !== '未报告') details.append(element('small', label + '　' + value))
+  }
+  if (details.childElementCount > 1) panel.append(details)
+  return panel
+}
+
 function machine(key, {devices, jobs, now}) {
   const info = devices.find(item => item.device === key && item.seen > 0)
   const task = jobs.find(j => j.device === key && (['running', 'reconcile'].includes(j.status)
@@ -30,8 +51,9 @@ function machine(key, {devices, jobs, now}) {
     : task || info.busy ? '忙碌' : '空闲'
   const card = element('section', '', 'sh-machine')
   card.dataset.online = String(online)
+  if (task?.status === 'reconcile') card.dataset.check = 'true'
   const line = element('div', '', 'sh-machine-line')
-  line.append(element('strong', labels[key]), element('span', status))
+  line.append(element('strong', labels[key] + ' · Mac Worker'), element('span', status))
   card.append(line)
   if (!info) {
     card.append(element('p', '尚未收到设备心跳'), element('small', '需要在这台 Mac 上安装并授权 Worker'))
@@ -42,7 +64,7 @@ function machine(key, {devices, jobs, now}) {
   const elapsed = Math.max(0, now - info.seen)
   const age = elapsed < 60 ? elapsed + ' 秒前' : elapsed < 3600 ? Math.floor(elapsed / 60) + ' 分钟前'
     : new Date(info.seen * 1000).toLocaleString('zh-CN')
-  card.append(element('small', '心跳 ' + age + '　·　基线 ' + (info.base?.slice(0, 10) || '未报告')))
+  card.append(element('small', '设备心跳 ' + age + '　·　源码基线 ' + (info.base?.slice(0, 12) || '未报告')))
   return card
 }
 
@@ -52,10 +74,10 @@ function taskRow(job, now) {
   const awaitingUser = job.awaitingUser ?? (job.result === 'awaiting_user')
   const notStarted = job.notStarted ?? (job.result === 'not_started')
   let label = expired ? '等待重新领取' : states[job.status] || '待核对'
-  if (awaitingUser) label = '已交审批'
-  if (notStarted) label = '未启动'
+  if (job.status === 'done' && awaitingUser) label = job.lifecycle?.label ? '已回传' : '已交审批'
+  if (job.status === 'failed' && notStarted) label = '未启动'
   const badge = element('b', label, 'sh-badge')
-  badge.dataset.state = awaitingUser ? 'approval' : expired ? 'queued' : job.status
+  badge.dataset.state = job.status === 'done' && awaitingUser ? 'approval' : expired ? 'queued' : job.status
   const text = element('div', '', 'sh-description')
   text.append(element('strong', job.title))
   const device = labels[job.device] || labels[job.target] || '自动分配'
@@ -63,6 +85,19 @@ function taskRow(job, now) {
   const time = new Date(job.updated * 1000).toLocaleString('zh-CN', {hour12: false})
   text.append(element('small', [device, role, time, job.id.slice(0, 8)].join(' · ')))
   if (job.status === 'reconcile') text.append(element('small', '已保留原执行编号。等待本机补传，云端不会重派。', 'sh-warning'))
+  // 工单决定与租约是两份记录，始终保留上方的原始租约状态与异常。
+  const lifecycle = job.lifecycle
+  if (lifecycle?.label) {
+    const progress = element('div', '', 'sh-lifecycle')
+    if (lifecycle.label !== label) progress.append(element('b', lifecycle.label))
+    if (lifecycle.detail) progress.append(element('small', lifecycle.detail))
+    if (typeof lifecycle.href === 'string' && /^(?:\/\?device=(?:pro|air))?#[a-f0-9]{20}$/.test(lifecycle.href)) {
+      const link = element('a', '查看工单 →')
+      link.href = lifecycle.href
+      progress.append(link)
+    }
+    text.append(progress)
+  }
   const u = job.usage ?? job
   const meter = element('div', '', 'sh-meter')
   let tally = '用量未报告'
@@ -83,9 +118,11 @@ function taskRow(job, now) {
 
 export function renderFleet(root, data) {
   const machines = element('div', '', 'sh-machines')
-  const center = element('div', '', 'sh-hub')
-  center.append(element('strong', 'Cloudflare Hub'), element('small', '云端队列 · 一次启动许可'))
-  machines.append(machine('pro', data), center, machine('air', data))
+  const keys = Object.keys(labels).filter(key => data.devices.some(d => d.device === key)
+    || data.jobs.some(j => j.device === key || j.target === key))
+  machines.append(cloud(data.hub))
+  for (const key of keys) machines.append(machine(key, data))
+  if (!keys.length) machines.append(element('p', '尚无设备接入。工单可在云端排队，等待匹配的 Mac Worker 上线。', 'sh-tip'))
   const header = element('h3', '云端派单记录')
   const list = element('ol', '', 'sh-tasks')
   for (const job of data.jobs) list.append(taskRow(job, data.now))
