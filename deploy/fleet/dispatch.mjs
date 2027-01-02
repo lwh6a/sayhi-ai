@@ -147,6 +147,7 @@ function prepareBatch(jobs, snapshot) {
   const numbers = new Map()
   const targets = new Set()
   const bases = new Set()
+  const autoItems = []
   const count = jobs.length
   for (let index = 0; index < count; index++) {
     const item = {id: null, reasons: [], warnings: []}
@@ -172,17 +173,27 @@ function prepareBatch(jobs, snapshot) {
       if (number !== null && queuedNumbers.has(number)) item.reasons.push('queued_number')
     }
     bases.add(job.base)
+    targets.add(job.target)
     if (!job.target) {
-      item.reasons.push('target_required')
+      item.candidate = null
+      autoItems.push(item)
       continue
     }
-    targets.add(job.target)
     if (devices !== null) {
       try {
         checkBatchDevice(devices, job.target, job.base, item)
       } catch {
         item.reasons.push('invalid_snapshot')
       }
+    }
+  }
+
+  if (autoItems.length && devices !== null && targets.size === 1 && bases.size === 1) {
+    const auto = resolveAutoBatch(snapshot, devices, [...bases][0])
+    for (const item of autoItems) {
+      item.candidate = auto.candidate
+      item.reasons.push(...auto.reasons)
+      item.warnings.push(...auto.warnings)
     }
   }
 
@@ -222,4 +233,77 @@ export async function dispatchBatch(jobs, snapshot, send) {
     }
   }
   return report
+}
+
+// SH-50. 自动主备预检按 D1 时钟判定，主机未确认离线时不检查备用。
+function readDeviceCapabilities(value) {
+  if (typeof value !== 'string') return value
+  try {
+    return JSON.parse(value)
+  } catch {
+    return null
+  }
+}
+
+function inspectHeartbeat(device, now) {
+  if (!Number.isSafeInteger(device.seen) || device.seen <= 0 || device.seen > now) return null
+  const online = now - device.seen <= 60
+  if (device.online !== undefined) {
+    if (device.online !== true && device.online !== 1 && device.online !== false && device.online !== 0) return null
+    if ((device.online === true || device.online === 1) !== online) return null
+  }
+  return online
+}
+
+function checkAutoCandidate(device, base, result) {
+  const capabilities = readDeviceCapabilities(device.capabilities)
+  if (!Array.isArray(capabilities) || !capabilities.includes('develop')) result.reasons.push('develop_unavailable')
+  if (device.base !== base) result.reasons.push('base_mismatch')
+  if (device.busy === true || device.busy === 1) result.warnings.push('device_busy')
+  else if (device.busy !== false && device.busy !== 0) result.reasons.push('invalid_device_state')
+  return result.reasons.length === 0
+}
+
+function resolveAutoBatch(snapshot, devices, base) {
+  const result = {candidate: null, reasons: [], warnings: []}
+  try {
+    const now = snapshot.now
+    if (!Number.isSafeInteger(now) || now <= 0) {
+      result.reasons.push('invalid_snapshot')
+      return result
+    }
+    const primaryMatches = devices.filter(row => row?.device === 'pro')
+    if (primaryMatches.length !== 1) {
+      result.reasons.push(primaryMatches.length ? 'duplicate_device' : 'device_missing')
+      return result
+    }
+    const primaryOnline = inspectHeartbeat(primaryMatches[0], now)
+    if (primaryOnline === null) {
+      result.reasons.push('invalid_device_state')
+      return result
+    }
+    if (primaryOnline) {
+      if (checkAutoCandidate(primaryMatches[0], base, result)) result.candidate = 'pro'
+      return result
+    }
+
+    const backupMatches = devices.filter(row => row?.device === 'air')
+    if (backupMatches.length !== 1) {
+      result.reasons.push(backupMatches.length ? 'duplicate_device' : 'device_missing')
+      return result
+    }
+    const backupOnline = inspectHeartbeat(backupMatches[0], now)
+    if (backupOnline === null) {
+      result.reasons.push('invalid_device_state')
+      return result
+    }
+    if (!backupOnline) {
+      result.reasons.push('device_offline')
+      return result
+    }
+    if (checkAutoCandidate(backupMatches[0], base, result)) result.candidate = 'air'
+    return result
+  } catch {
+    return {candidate: null, reasons: ['invalid_snapshot'], warnings: []}
+  }
 }
