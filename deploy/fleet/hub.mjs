@@ -3,6 +3,9 @@ const project = 'sayhi-ai-zero'
 const devices = ['pro', 'air']
 const actions = ['heartbeat', 'claim', 'start', 'renew', 'report', 'finish']
 const idPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
+const sourcePattern = /^[a-f0-9]{40}$/
+const digestPattern = /^[a-f0-9]{64}$/
+const timestampPattern = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(Z|[+-](\d{2}):(\d{2}))$/
 const bodyLimit = 64 * 1024
 const jobFields = ['id', 'project', 'title', 'brief', 'base', 'scope', 'kind', 'target']
 const secret = /-----BEGIN [^-]*PRIVATE KEY-----|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{12,}|\bBearer\s+[\w.~+/=-]{10,}|(?:api[_-]?key|client[_-]?secret|password|access[_-]?token)\s*[:=]\s*["']?[\w.~+/=-]{8,}/i
@@ -69,9 +72,49 @@ async function enqueue(db, body) {
   return reply({ok: true, id: job.id, status: existing.status, deduplicated: true})
 }
 
+function readField(target, key) {
+  if (!target || typeof target !== 'object' || Array.isArray(target)) return undefined
+  try {
+    return target[key]
+  } catch {
+    return undefined
+  }
+}
+
+function matchField(value, pattern) {
+  return typeof value === 'string' && pattern.test(value) ? value : null
+}
+
+function validTimestamp(value) {
+  if (typeof value !== 'string') return null
+  const m = timestampPattern.exec(value)
+  if (!m) return null
+  const [year, month, day, hour, minute, second] = m.slice(1, 7).map(Number)
+  if (hour > 23 || minute > 59 || second > 59) return null
+  if (m[8] !== undefined && (Number(m[8]) > 23 || Number(m[9]) > 59)) return null
+  const date = new Date(0)
+  date.setUTCFullYear(year, month - 1, day)
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) {
+    return null
+  }
+  return value
+}
+
+// 仅投影平台版本绑定与构建宿主注入的部署元数据，不以心跳、工单、请求参数或当前时间冒充。
+function hubMetadata(env) {
+  const meta = readField(env, 'CF_VERSION_METADATA')
+  return {
+    platform: 'cloudflare',
+    versionId: matchField(readField(meta, 'id'), idPattern),
+    createdAt: validTimestamp(readField(meta, 'timestamp')),
+    source: matchField(readField(env, 'SAYHI_HUB_SOURCE'), sourcePattern),
+    digest: matchField(readField(env, 'SAYHI_HUB_DIGEST'), digestPattern)
+  }
+}
+
 // 仅投影公开给本人的列，过期 running 在只读页面立即显示待核对。
 // 服务端在领单/续约时持久化超期结果，不能因为刷新工作台而启动任务。
-async function overview(db) {
+async function overview(db, env) {
   const [clock, machines, tasks] = await db.batch([
     db.prepare('SELECT unixepoch() AS now'),
     db.prepare('SELECT device, label, capabilities, base, busy, seen FROM fleet_devices ORDER BY device'),
@@ -99,7 +142,7 @@ async function overview(db) {
     job.notStarted = result === 'not_started'
     return job
   })
-  return reply({ok: true, now, devices, jobs})
+  return reply({ok: true, now, devices, jobs, hub: hubMetadata(env)})
 }
 
 export async function fleetFetch(request, env, principal, handlers = {}) {
@@ -110,7 +153,7 @@ export async function fleetFetch(request, env, principal, handlers = {}) {
     if (url.pathname === '/api/fleet') {
       if (principal.role !== 'owner' || Object.hasOwn(principal, 'device')) return reject(403, 'forbidden')
       if (origin !== null && origin !== url.origin) return reject(403, 'cross_origin')
-      if (request.method === 'GET') return await overview(env.DB)
+      if (request.method === 'GET') return await overview(env.DB, env)
       if (request.method !== 'POST') return reject(405, 'method_not_allowed')
       if (origin !== url.origin) return reject(403, 'cross_origin')
       const body = await readJson(request)
