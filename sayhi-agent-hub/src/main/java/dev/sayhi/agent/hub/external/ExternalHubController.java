@@ -270,6 +270,15 @@ public class ExternalHubController {
     return aggregate(request, projectId, runId, "", "", "");
   }
 
+  @GetMapping("/api/external/projects/{projectId}/runs/{runId}/environments")
+  public ExternalEnvironments.View environments(
+      HttpServletRequest request, @PathVariable String projectId, @PathVariable String runId) {
+    guard(request);
+    service.requireQueueProjectAccess(projectId);
+    if (autonomyService == null) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "调度器不可用");
+    return autonomyService.environmentView(projectId, runId);
+  }
+
   @GetMapping("/api/external/projects/{projectId}/runs/{runId}/aggregate")
   public ExternalHubModels.RunAggregate aggregate(
       HttpServletRequest request,

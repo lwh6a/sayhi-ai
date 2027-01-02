@@ -1172,6 +1172,7 @@ export async function prepareWorktree(
   project: ProjectRecord,
   manifest: Manifest,
   gitBin: string,
+  boundBase?: string,
 ): Promise<WorktreeRecord> {
   const root = canonical(project.root);
   if (!root) throw new Error('项目根不可用');
@@ -1187,7 +1188,9 @@ export async function prepareWorktree(
   checkToolTarget('prepare', project, manifest, baseRevision);
   const existing = loadWorktree(project.projectId, manifest.runId);
   if (existing) {
-    if (existing.baseRevision !== baseRevision && manifest.stages.develop?.status !== 'done') {
+    if (boundBase) {
+      if (existing.baseRevision !== boundBase) throw new Error('隔离副本与工单绑定不符');
+    } else if (existing.baseRevision !== baseRevision && manifest.stages.develop?.status !== 'done') {
       throw new Error('原仓库基线已变化且开发尚未完成，保留现场并暂停');
     }
     await verifyWorktree(existing, project, gitBin);
@@ -1196,6 +1199,7 @@ export async function prepareWorktree(
   const parent = path.join(homeRoot(), 'worktrees', project.projectId);
   const cwd = path.join(parent, manifest.runId);
   if (lstatOrNull(cwd)) throw new Error('隔离目录已存在但没有可信登记，拒绝复用');
+  if (boundBase && baseRevision !== boundBase) throw new Error('工单绑定后项目基线发生变化，未新建隔离目录');
   fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
   await gitRepo(gitBin, root, ['worktree', 'add', '--detach', cwd, baseRevision]);
   const realCwd = canonical(cwd);

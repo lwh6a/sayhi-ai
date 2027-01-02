@@ -118,6 +118,7 @@ public class ExternalAutonomyService {
   private final String nodeBin;
   private final String cliBin;
   private final String gitBin;
+  private ExternalEnvironments.Catalog environments = new ExternalEnvironments.Catalog(null, null);
   private final String claudeBin;
   private final String agyBin;
   private final String designModel;
@@ -227,6 +228,7 @@ public class ExternalAutonomyService {
   // 配置只在容器初始化时读取；保留已有的构造器和未启用时的运行路径。
   @Autowired
   void configureStageRoutes(Environment environment) {
+    environments = ExternalEnvironments.read(environment);
     routeMatrix = ExternalAutonomyRouteMatrix.read(environment, neonOnly);
     if (routeMatrix.usesMcode()) {
       mcodeBin = clean(environment.getProperty("sayhi.hub.autonomy.mcode-bin"));
@@ -247,6 +249,44 @@ public class ExternalAutonomyService {
 
   private static String clean(String value) {
     return value == null ? "" : value.trim();
+  }
+
+  private ExternalEnvironments.Check checkEnvironment(String pid, String rid, JsonNode state) {
+    Path project = null;
+    JsonNode worktree = null;
+    String problem = "";
+    if (!allowedProject.equals(pid) || isReadOnlyProject(pid)) {
+      problem = "当前项目不在可派发范围";
+    } else if (!configurationProblem().isEmpty() || !executable(nodeBin) || !executable(gitBin)) {
+      problem = "自主调度、客户端或 Git 依赖未就绪，请检查派发就绪信息";
+    } else {
+      try {
+        JsonNode registered = hubService.readProjectRecord(pid).orElseThrow(IOException::new);
+        if (!pid.equals(registered.path("projectId").asText())) throw new IOException();
+        project = Path.of(registered.path("root").asText(""));
+      } catch (IOException | IllegalArgumentException e) {
+        problem = "项目登记不可读";
+      }
+      Path record = manifestFile(pid, rid).resolveSibling("autonomy-worktree.json");
+      if (!Files.notExists(record, LinkOption.NOFOLLOW_LINKS)) {
+        try {
+          worktree = readJson(record, 262144);
+        } catch (IOException invalidRecord) {
+          worktree = mapper.nullNode(); // 已有登记损坏，仅阻断该单，绝不按没有工作区处理。
+        }
+      }
+    }
+    var location = new ExternalEnvironments.Location(root, project, gitBin, pid, rid, worktree);
+    return ExternalEnvironments.inspect(environments, location, state, problem);
+  }
+
+  ExternalEnvironments.View environmentView(String pid, String rid) {
+    if (!ID.matcher(pid).matches() || !UUID_RE.matcher(rid).matches()
+        || hubService.readManifestReadOnly(pid, rid) == null) {
+      throw new ResponseStatusException(HttpStatus.NOT_FOUND, "工单不可读");
+    }
+    JsonNode state = hubService.readRawAutonomyState(pid, rid);
+    return checkEnvironment(pid, rid, state).view();
   }
 
   private String configurationProblem() {
@@ -3648,6 +3688,11 @@ public class ExternalAutonomyService {
       pause(context, action.stage, "阶段配置已变更，请核对新路线后显式确认接续。未发起新调用。", "CONFIGURATION");
       return;
     }
+    var environment = checkEnvironment(context.projectId, context.runId, context.state);
+    if (!environment.view().blocked().isEmpty()) {
+      pause(context, action.stage, environment.view().blocked(), "ENVIRONMENT_UNAVAILABLE");
+      return;
+    }
     if (!hubAction && routeMatrix.enabled()) {
       var expected = routeMatrix.target(action.stage, action.revisionRound() >= 2);
       boolean allowed = expected.matches(action.client, action.model);
@@ -3738,6 +3783,7 @@ public class ExternalAutonomyService {
     if (!action.quotaFailover() && !QUOTA_5H.equals(currentReasonCode) && !DESIGN_READ_DENIED.equals(currentReasonCode)) {
       state.put("reasonCode", "");
     }
+    ExternalEnvironments.bind(state, environment.candidate());
     saveState(context); // 必须先于 ProcessBuilder.start，崩溃也只会暂停而不会盲目重发。
     if (action.quotaFailover()) {
       JsonNode handoff = state.path("quotaFailovers").path(action.stage);
@@ -3774,12 +3820,12 @@ public class ExternalAutonomyService {
     command.add(cliBin);
     if (hubAction) {
       command.addAll(List.of("autonomy", action.action, "--project", context.projectId, "--run", context.runId,
-          "--git-bin", gitBin));
+          "--git-bin", gitBin, "--bound-base", environment.candidate().baseRevision()));
     } else {
       command.addAll(List.of("run", "start", "--project", context.projectId, "--run", context.runId,
           "--stage", action.stage, "--client", action.client, "--bin", resolvedClientBin,
           "--model", action.model, "--autonomy", "--attempt-id", action.attemptId,
-          "--timeout-ms", Long.toString(timeoutMs)));
+          "--timeout-ms", Long.toString(timeoutMs), "--bound-base", environment.candidate().baseRevision()));
       if (useSplitReview) command.add("--split-review");
       if (passConfirmRetry) command.add("--confirm-retry");
       if (action.designPlainRetry()) command.add("--design-plain-retry");

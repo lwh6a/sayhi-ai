@@ -2585,6 +2585,11 @@
   }
 
   function resetSectionDrawers() {
+    environmentVersion = '';
+    if (qs('environment')) {
+      qs('environment').querySelector('.body').textContent = '';
+      qs('environmentMeta').textContent = '展开检查环境与本单绑定';
+    }
     var list = document.querySelectorAll('details.section-details');
     for (var i = 0; i < list.length; i += 1) {
       var sec = list[i].getAttribute('data-section');
@@ -5660,7 +5665,70 @@
     return grid;
   }
 
+  var environmentVersion = '';
+  function renderEnvironment(d) {
+    var card = qs('environment');
+    if (!card || !d || !d.run) return;
+    var run = d.run;
+    var key = run.projectId + '/' + run.runId;
+    var version = JSON.stringify([key, state.gen, (d.autonomy || {}).updatedAt, run.state]);
+    if (version === environmentVersion) return;
+    environmentVersion = version;
+    var drawer = card.querySelector('details');
+    var body = card.querySelector('.body');
+    var meta = qs('environmentMeta');
+    var serial = 0;
+    body.textContent = '';
+    meta.textContent = '展开检查环境与本单绑定';
+    function current() {
+      return state.viewMode === 'detail' && state.runKey === key && environmentVersion === version;
+    }
+    async function inspect() {
+      if (!current() || !drawer.open) return;
+      var request = ++serial;
+      body.textContent = '正在核对本机配置与工作区…';
+      var url = '/api/external/projects/' + encodeURIComponent(run.projectId) +
+        '/runs/' + encodeURIComponent(run.runId) + '/environments';
+      try {
+        var data = await api(url, { cache: 'no-store' });
+        if (!current() || request !== serial) return;
+        var binding = data.binding;
+        var types = { local: '本机', 'mac-air': 'MacBook Air', server: '远程服务器', 'cloud-sandbox': '云沙箱' };
+        var actions = { design: '设计', worktree: '隔离目录', develop: '开发', review: '复核' };
+        var status = { ready: '就绪', unavailable: '不可用', unknown: '未知',
+          unsupported: '能力不足', not_connected: '未接入', disabled: '已停用' };
+        meta.textContent = data.blocked ? '派发受限' : '已选 ' + data.selected + ' · 环境就绪';
+        body.textContent = '';
+        if (data.blocked) body.appendChild(el('p', 'warn', (data.selected || '未识别环境') + ' · ' + data.blocked));
+        body.appendChild(el('h3', null, binding ? '本单绑定 · ' + (types[binding.type] || '未知') + ' · ' + binding.id : '本单尚无可核实的绑定'));
+        if (binding) {
+          body.appendChild(el('p', null, timeOf(binding.boundAt) + ' · Git 基线 ' + short(binding.baseRevision) +
+            ' · 工作区 ' + short(binding.workspaceId) + (binding.worktreeId ? '（已核实）' : '（已预留）')));
+        }
+        data.entries.forEach(function (entry) {
+          var name = (entry.id === data.selected ? '当前配置 · ' : '') + (types[entry.type] || '未知类型') +
+            ' · ' + entry.id + (entry.enabled ? '' : ' · 未启用');
+          body.appendChild(el('h3', null, name));
+          body.appendChild(el('p', entry.status === 'ready' ? '' : 'muted',
+            (status[entry.status] || '未知') + ' · ' + entry.reason));
+          if (entry.capabilities.length) {
+            var names = entry.capabilities.map(function (cap) { return actions[cap]; });
+            body.appendChild(el('p', 'muted', '声明能力 · ' + names.join('、')));
+          }
+        });
+        body.appendChild(el('p', 'muted', '本次只核对执行环境，模型额度、工具权限及代码审批各自生效。'));
+      } catch (_) {
+        if (!current() || request !== serial) return;
+        meta.textContent = '暂时无法核实';
+        body.textContent = '未取得本单的环境信息。请稍后重新展开核对。';
+      }
+    }
+    drawer.ontoggle = inspect;
+    if (drawer.open) inspect();
+  }
+
   function renderSummary(d, aggregate, evList) {
+    renderEnvironment(d);
     var body = qs('summary').querySelector('.body');
     var sit = computeSituation(d, aggregate, evList);
     var statusBadge = deriveTicketStatusBadge(d, aggregate, evList, sit);

@@ -1179,6 +1179,8 @@ async function cmdRunStart(args: Args): Promise<void> {
     if (worktree) {
       try {
         verifyWorktreeStatic(worktree, project);
+        const boundBase = opt(args, 'bound-base');
+        if (boundBase && worktree.baseRevision !== boundBase) fail('开发目录的基线与工单绑定不符');
       } catch (e) {
         fail(e instanceof Error ? e.message : '自主调度工作目录不是可信隔离副本');
       }
@@ -1791,11 +1793,13 @@ async function cmdAutonomy(args: Args): Promise<void> {
     }
     if (manifest.activeAttemptId) fail('模型调用尚未核实，拒绝隔离操作');
     if (sub === 'prepare') {
-      const record = await prepareWorktree(project, manifest, gitBin);
+      const record = await prepareWorktree(project, manifest, gitBin, opt(args, 'bound-base'));
       out(`隔离副本已核实，基线=${record.baseRevision.slice(0, 12)}（路径不进入公开事件）`);
       return;
     }
     if (manifest.stages.develop?.status !== 'done') fail('开发尚未真实完成，不能登记补丁');
+    const boundBase = opt(args, 'bound-base');
+    if (boundBase && loadWorktree(projectId, runId)?.baseRevision !== boundBase) fail('采集目标与工单基线不符');
     const previous = latestArtifact(manifest, 'patch');
     const historicalPatchShas = new Set(manifest.artifacts.filter((a) => a.kind === 'patch').map((a) => a.sha256));
     let patch: string;
